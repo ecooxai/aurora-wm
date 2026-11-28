@@ -38,8 +38,20 @@ For rollback, verify the host-specific backup hash and currently awake level. St
 
 The [numeric verification record](verification/gpt-6.2-astra-task_breakdown-wtruby-20261128.json) contains per-revision identities and test receipts. The [one-second build/test samples](verification/gpt-6.2-astra-task_breakdown-wtruby-20261128-build-samples.csv) contain aggregate process-group CPU and RSS and system resource context. Raw screenshots, timing, hardware samples and helper logs remain under `.git/gpt-6.2-astra-task_breakdown-wtruby-build/` on Ruby.
 
-## Remaining device checks
+## Final installed hardware observations
 
-The final iPad physical blank/wake and real fullscreen interaction require a quiet interval. An independent Chromium Aquarium session was active during the final rollout. Its GPU process mapped the separate private R62 driver. Preserve that process and the operator's current brightness. The final Ruby physical brightness-only cycle is queued for a quiet interval. Check the verification record for subsequent measured observations.
+The iPad fullscreen client retained the EWMH fullscreen atom and its 1536 × 2048 window and frame. Its top bar was initially hidden, appeared above the client at 1.015 and 9.015 seconds, and moved back below at 11.013 seconds. A final native HiDPI rehearsal retained the same geometry and hid the top bar by 11.007 seconds.
 
-At 09:42 UTC on 2026-11-28, a separate media/WSI test held the device's existing `/run/lock/meakmcp-ipad-gpu-test.lock`. Its lock-holder PID was 274228, its measured browser PID was 274242 and its private R62 GPU process was 274278. Process identities change between experiments. Inspect the current holder and acquire this existing lock nonblocking before a new physical acceptance pass, then release it after cleanup.
+On Ruby the measured raw brightness, actual brightness and power were 3589/3589/0 before blanking, 0/0/4 at 0.763 and 1.214 seconds, and 3589/3589/0 at 1.957 and 3.174 seconds. The recovery guard performed no action. The first harness expected power to remain 0 during blank and returned nonzero. That assumption exceeded the WM's capabilities on this host. Aurora could write raw brightness, while the observed power change came from an unconfirmed writer.
+
+On the iPad the first final test sampled 1149/1149/0 before blanking, 0/0/4 at 0.518 and 0.969 seconds, and 0/0/0 at 1.551 seconds. An independent guard sent a second X saver reset at 1.85 seconds. When checked again, the panel was at 1149/1149/0 and the guard had performed no hardware write.
+
+After the final reload, one-second WM process samples on Ruby had median CPU 0%, peak 10%, and median/peak RSS 18.8 MiB over 1,619 samples. On the iPad, 1,193 samples had median CPU 0%, peak 21%, median RSS 17.1 MiB and peak RSS 24.7 MiB. During the physical iPad fullscreen pointer-gesture and panel test, 15 samples had median CPU 2%, peak 18% and RSS 16.6 MiB. The test used X pointer events on the real iPad display. Each CPU percentage uses one logical core as 100%.
+
+A physical external HDMI monitor was unavailable. The available runtime evidence covers the connected built-in outputs; mode, extend and mirror behavior on a second physical sink still needs a connected display. The exact-100% brightness readback was observed during an operator's sweep. Startup preserved both hosts' current audio levels. No live 100% sound-level sweep was performed.
+
+A polling-only follow-up awaits the existing shared device lock to measure autonomous restoration with a six-second conditional guard.
+
+Use the existing device lock at `/run/lock/meakmcp-ipad-gpu-test.lock` nonblocking before physical iPad WM checks. Release it when the check is complete. Record each acquisition and release, the current display state and the exact action of each recovery guard.
+
+At 10:02 UTC, the existing device lock was held by flock PID 275456, start tick 19403951, with direct shell child 275457. It had been held since approximately 09:54:29 UTC. Neither command declared a release time. All owned test guards, temporary windows, sampling processes and the nested X server had exited. No automatic retry was armed. The one remaining physical check needs a quiet 15-second window with the shared lock. Its bounded six-second, polling-only recovery probe is retained on Ruby at `.git/gpt-6.2-astra-task_breakdown-wtruby-build/candidate-96d6c915/finalqa/ipad-final-wake-check.sh`.

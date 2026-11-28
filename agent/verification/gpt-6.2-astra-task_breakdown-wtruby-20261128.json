@@ -561,5 +561,368 @@
     "Sampling runs at 1 Hz. Subsecond check peaks can be missed.",
     "Physical iPad max 2047 was observed during an external control sweep; the controlled earlier sleep/wake used raw 1149.",
     "No physical HDMI monitor was connected."
-  ]
+  ],
+  "final_ruby_real_saver": {
+    "observations": [
+      {
+        "label": "before",
+        "elapsed": 0.0,
+        "epoch": 1795859152.079883,
+        "idle_ms": 95210,
+        "saver": 0,
+        "brightness": 3589,
+        "actual_brightness": 3589,
+        "bl_power": 0,
+        "max_brightness": 7500
+      },
+      {
+        "label": "blank",
+        "elapsed": 0.763,
+        "epoch": 1795859152.842583,
+        "idle_ms": 95972,
+        "saver": 1,
+        "brightness": 0,
+        "actual_brightness": 0,
+        "bl_power": 4,
+        "max_brightness": 7500
+      },
+      {
+        "label": "held",
+        "elapsed": 1.214,
+        "epoch": 1795859153.2940216,
+        "idle_ms": 96424,
+        "saver": 1,
+        "brightness": 0,
+        "actual_brightness": 0,
+        "bl_power": 4,
+        "max_brightness": 7500
+      },
+      {
+        "label": "wake",
+        "elapsed": 1.957,
+        "epoch": 1795859154.036512,
+        "idle_ms": 500,
+        "saver": 0,
+        "brightness": 3589,
+        "actual_brightness": 3589,
+        "bl_power": 0,
+        "max_brightness": 7500
+      },
+      {
+        "label": "after-guard",
+        "elapsed": 3.174,
+        "epoch": 1795859155.253448,
+        "idle_ms": 1036,
+        "saver": 0,
+        "brightness": 3589,
+        "actual_brightness": 3589,
+        "bl_power": 0,
+        "max_brightness": 7500
+      }
+    ],
+    "guard": {
+      "epoch": 1795859155.2172532,
+      "before_guard": {
+        "brightness": 3589,
+        "actual_brightness": 3589,
+        "bl_power": 0,
+        "max_brightness": 7500
+      },
+      "action": "none",
+      "after": {
+        "brightness": 3589,
+        "actual_brightness": 3589,
+        "bl_power": 0,
+        "max_brightness": 7500
+      }
+    },
+    "interpretation": "The original harness expected bl_power to remain 0 and returned nonzero. The real panel did blank to raw and actual 0, then restore its exact original state with no guard action. The WM account cannot write bl_power. The observed 4 while blank is unattributed."
+  },
+  "final_ipad_fullscreen": [
+    {
+      "label": "initial",
+      "elapsed": 0.012,
+      "client": "0xe00001",
+      "geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "fullscreen": true,
+      "bar_above": false
+    },
+    {
+      "label": "1s",
+      "elapsed": 1.015,
+      "client": "0xe00001",
+      "geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "fullscreen": true,
+      "bar_above": true
+    },
+    {
+      "label": "9s",
+      "elapsed": 9.015,
+      "client": "0xe00001",
+      "geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "fullscreen": true,
+      "bar_above": true
+    },
+    {
+      "label": "11s",
+      "elapsed": 11.013,
+      "client": "0xe00001",
+      "geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "fullscreen": true,
+      "bar_above": false
+    }
+  ],
+  "final_nested_hidpi_fullscreen": [
+    {
+      "label": "initial",
+      "elapsed": 0.005,
+      "client": "0x600001",
+      "geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "fullscreen": true,
+      "bar_above": false
+    },
+    {
+      "label": "1s",
+      "elapsed": 1.005,
+      "client": "0x600001",
+      "geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "fullscreen": true,
+      "bar_above": true
+    },
+    {
+      "label": "9s",
+      "elapsed": 9.005,
+      "client": "0x600001",
+      "geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "fullscreen": true,
+      "bar_above": true
+    },
+    {
+      "label": "11s",
+      "elapsed": 11.007,
+      "client": "0x600001",
+      "geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1536,
+        2048
+      ],
+      "fullscreen": true,
+      "bar_above": false
+    }
+  ],
+  "final_ipad_real_saver_first_run": {
+    "observations": [
+      {
+        "label": "before",
+        "elapsed": 0.0,
+        "epoch": 1795859488.739648,
+        "saver": 0,
+        "brightness": 1149,
+        "actual_brightness": 1149,
+        "max_brightness": 2047,
+        "bl_power": 0
+      },
+      {
+        "label": "asleep",
+        "elapsed": 0.518,
+        "epoch": 1795859489.2571523,
+        "saver": 1,
+        "brightness": 0,
+        "actual_brightness": 0,
+        "max_brightness": 2047,
+        "bl_power": 4
+      },
+      {
+        "label": "held",
+        "elapsed": 0.969,
+        "epoch": 1795859489.707903,
+        "saver": 1,
+        "brightness": 0,
+        "actual_brightness": 0,
+        "max_brightness": 2047,
+        "bl_power": 4
+      },
+      {
+        "label": "awake",
+        "elapsed": 1.551,
+        "epoch": 1795859490.2900329,
+        "saver": 0,
+        "brightness": 0,
+        "actual_brightness": 0,
+        "max_brightness": 2047,
+        "bl_power": 0
+      }
+    ],
+    "guard": "Independent second X saver reset at +1.85 seconds. Guard found hardware restored on its later check and performed no sysfs write. A later read showed 1149/1149/0. This run does not time an autonomous restore.",
+    "ownership": [
+      "Acquired existing device test flock at 2026-11-28 09:51:14 UTC, input idle 261298 ms",
+      "Released existing device test flock at 2026-11-28 09:51:30 UTC"
+    ]
+  },
+  "final_wm_resources": {
+    "ruby": {
+      "post_reload_full_meter": {
+        "samples": 1619,
+        "first_epoch": 1795858338.461,
+        "last_epoch": 1795859957.962,
+        "median_cpu_pct": 0.0,
+        "mean_cpu_pct": 0.13,
+        "p95_cpu_pct": 0.0,
+        "max_cpu_pct": 10.0,
+        "median_rss_mib": 18.8,
+        "peak_rss_mib": 18.8
+      },
+      "post_reload_15_to_75_seconds": {
+        "samples": 60,
+        "first_epoch": 1795858352.461,
+        "last_epoch": 1795858411.461,
+        "median_cpu_pct": 0.0,
+        "mean_cpu_pct": 0.08,
+        "p95_cpu_pct": 0.0,
+        "max_cpu_pct": 5.0,
+        "median_rss_mib": 18.8,
+        "peak_rss_mib": 18.8
+      },
+      "panel_qa_window": {
+        "samples": 5,
+        "first_epoch": 1795859151.962,
+        "last_epoch": 1795859155.962,
+        "median_cpu_pct": 0.0,
+        "mean_cpu_pct": 0.0,
+        "p95_cpu_pct": 0.0,
+        "max_cpu_pct": 0.0,
+        "median_rss_mib": 18.8,
+        "peak_rss_mib": 18.8
+      }
+    },
+    "ipad": {
+      "post_reload_full_meter": {
+        "samples": 1193,
+        "first_epoch": 1795858165.461,
+        "last_epoch": 1795859357.435,
+        "median_cpu_pct": 0.0,
+        "mean_cpu_pct": 2.31,
+        "p95_cpu_pct": 14.0,
+        "max_cpu_pct": 21.0,
+        "median_rss_mib": 17.1,
+        "peak_rss_mib": 24.7
+      },
+      "post_reload_15_to_75_seconds": {
+        "samples": 60,
+        "first_epoch": 1795858179.433,
+        "last_epoch": 1795858238.434,
+        "median_cpu_pct": 0.0,
+        "mean_cpu_pct": 0.07,
+        "p95_cpu_pct": 0.05,
+        "max_cpu_pct": 2.0,
+        "median_rss_mib": 8.7,
+        "peak_rss_mib": 9.2
+      },
+      "fullscreen_and_panel_qa_window": {
+        "samples": 15,
+        "first_epoch": 1795859475.966,
+        "last_epoch": 1795859489.968,
+        "median_cpu_pct": 2.0,
+        "mean_cpu_pct": 4.67,
+        "p95_cpu_pct": 17.3,
+        "max_cpu_pct": 18.0,
+        "median_rss_mib": 16.6,
+        "peak_rss_mib": 16.6
+      }
+    },
+    "units": "WM process CPU percent, 100% = one busy logical core. RSS in MiB; post-reload minute is an elapsed time slice, not a guarantee of no user input."
+  },
+  "pending_final_ipad_restore": {
+    "as_of_utc": "2026-11-28T10:02:09Z",
+    "lock": "/run/lock/meakmcp-ipad-gpu-test.lock",
+    "holder_pid": 275456,
+    "holder_start_ticks": 19403951,
+    "direct_child_pid": 275457,
+    "declared_lifetime": null,
+    "remaining": "One normal X saver wake must restore exact raw/actual/power before the independent conditional guard. A locked, quiet, awake 15-second window is required. No automated retry remains scheduled."
+  }
 }
