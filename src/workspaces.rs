@@ -443,6 +443,7 @@ impl Aurora {
             return Ok(());
         }
         self.settings.tab = tab;
+        self.settings.list = Default::default();
         self.settings.scroll = 0;
         self.settings.display_dropdown_open = false;
         self.settings_visible = true;

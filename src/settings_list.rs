@@ -1,0 +1,486 @@
+//! Settings lists use the exact rows last painted for pointer and keyboard input.
+use crate::*;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub(crate) enum RowAction {
+    Details,
+    Reveal(i32),
+    App(DefaultAppKind, String),
+    Wifi(String),
+}
+
+pub(crate) struct Entry {
+    pub(crate) section: &'static str,
+    pub(crate) title: String,
+    pub(crate) subtitle: String,
+    pub(crate) right: String,
+    notes: Vec<String>,
+    searchable: String,
+    action: RowAction,
+}
+
+pub(crate) type Entries = Vec<Arc<Entry>>;
+
+impl Entry {
+    pub(crate) fn new(section: &'static str, title: impl Into<String>, subtitle: impl Into<String>,
+        right: String, notes: Vec<String>, action: RowAction) -> Arc<Self> {
+        let title = title.into();
+        let subtitle = subtitle.into();
+        let searchable = [section, &title, &subtitle, &right, &notes.join(" ")].join(" ").to_lowercase();
+        Arc::new(Self { section, title, subtitle, right, notes, searchable, action })
+    }
+}
+
+pub(crate) fn inventory_entries(data: startup_inventory::Inventory) -> Entries {
+    let mut rows = Vec::new();
+    let no_ports = data.listener_error.as_deref().unwrap_or("No attributed TCP/UDP endpoint");
+    for (name, scope) in [("Current user services", data.user), ("System services", data.system)] {
+        let empty = scope.units.is_empty() && scope.errors.is_empty();
+        for (title, unit) in scope.units {
+            let status = unit.status();
+            let right = match (unit.listeners.first(), unit.listeners.len()) {
+                (Some(first), 1) => first.clone(),
+                (Some(first), len) => format!("{first}  +{}", len - 1),
+                _ => "—".into(),
+            };
+            let mut notes = vec![unit.description];
+            if unit.listeners.is_empty() { notes.push(no_ports.to_owned()); }
+            notes.extend(unit.listeners);
+            rows.push(Entry::new(name, title, status, right, notes, RowAction::Details));
+        }
+        for error in scope.errors { rows.push(Entry::new(name, error, "Inventory status", String::new(), vec![], RowAction::Details)); }
+        if empty { rows.push(Entry::new(name, "No services reported", "", String::new(), vec![], RowAction::Details)); }
+    }
+    if let Some(error) = data.listener_error {
+        rows.push(Entry::new("Listening endpoints", error, "", String::new(), vec![], RowAction::Details));
+    }
+    for endpoint in data.other_listeners {
+        rows.push(Entry::new("Other listening endpoints", "Unattributed listener", "No visible service owner",
+            endpoint.clone(), vec![endpoint], RowAction::Details));
+    }
+    for app in data.apps {
+        rows.push(Entry::new("Desktop autostart apps", app, "Desktop entry", String::new(), vec![], RowAction::Details));
+    }
+    rows
+}
+
+enum Line {
+    Heading(&'static str, usize),
+    Item(Arc<Entry>),
+}
+
+fn project(items: &[Arc<Entry>], query: &str) -> Vec<Line> {
+    let needle = query.trim().to_lowercase();
+    let mut lines = Vec::new();
+    let mut last = None;
+    let mut heading = 0;
+    for item in items.iter().filter(|item| needle.is_empty() || item.searchable.contains(&needle)) {
+        if last != Some(item.section) {
+            last = Some(item.section);
+            heading = lines.len();
+            lines.push(Line::Heading(item.section, 0));
+        }
+        if let Line::Heading(_, count) = &mut lines[heading] { *count += 1; }
+        lines.push(Line::Item(item.clone()));
+    }
+    lines
+}
+
+#[derive(Default)]
+pub(crate) struct ListState {
+    pub(crate) search_open: bool,
+    pub(crate) query: String,
+    lines: Vec<Line>,
+    offset: usize,
+    cursor: Option<usize>,
+    detail: Option<Arc<Entry>>,
+    detail_lines: Vec<String>,
+    detail_offset: usize,
+    pub(crate) reveal_y: Option<i32>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Viewport {
+    pub(crate) top: i32,
+    pub(crate) step: i32,
+    pub(crate) rows: usize,
+}
+
+impl Viewport {
+    pub(crate) fn new(top: i32, bottom: i32, step: i32) -> Self {
+        Self { top, step, rows: (bottom.saturating_sub(top).max(0) / step) as usize }
+    }
+
+    pub(crate) fn max_offset(self, count: usize) -> usize { count.saturating_sub(self.rows.max(1)) }
+
+    pub(crate) fn hit(self, offset: usize, count: usize, y: i32) -> Option<usize> {
+        if y < self.top { return None; }
+        let slot = ((y - self.top) / self.step) as usize;
+        let index = offset.min(self.max_offset(count)) + slot;
+        (slot < self.rows && index < count).then_some(index)
+    }
+
+    pub(crate) fn rail(self, c: &mut Canvas, x: i32, offset: usize, count: usize) {
+        if self.rows == 0 || count <= self.rows { return; }
+        let track = self.rows as i32 * self.step;
+        let handle = (track as f32 * self.rows as f32 / count as f32).round() as i32;
+        let handle = handle.clamp(10.min(track), track);
+        let pos = offset.min(self.max_offset(count)) * (track - handle) as usize / self.max_offset(count);
+        c.draw_round_rect(x, self.top, 4, track, 2, Color::rgb(216, 229, 232));
+        c.draw_round_rect(x, self.top + pos as i32, 4, handle, 2, Color::rgb(111, 166, 164));
+    }
+
+    pub(crate) fn rail_offset(self, count: usize, y: i32) -> usize {
+        let track = (self.rows as i32 * self.step - 1).max(1);
+        (y - self.top).clamp(0, track) as usize * self.max_offset(count) / track as usize
+    }
+}
+
+pub(crate) fn fit(font: &Font<'static>, text: &str, size: f32, width: i32) -> String {
+    if width <= 4 { return String::new(); }
+    if measure_text(font, text, size) <= width { return text.into(); }
+    let ends: Vec<_> = text.char_indices().map(|(i, _)| i).collect();
+    let room = width - measure_text(font, "…", size);
+    let n = ends.partition_point(|i| measure_text(font, &text[..*i], size) <= room);
+    format!("{}…", &text[..ends[n.saturating_sub(1)]])
+}
+
+fn wrapped(font: &Font<'static>, text: &str, width: i32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for c in text.chars() {
+        line.push(c);
+        if measure_text(font, &line, 13.0) > width && line.len() > c.len_utf8() {
+            line.pop();
+            let tail = match line.rfind(char::is_whitespace) {
+                Some(space) => line.split_off(space).trim_start().to_string(), None => String::new(),
+            };
+            lines.push(std::mem::replace(&mut line, tail));
+            line.push(c);
+        }
+    }
+    if !line.is_empty() { lines.push(line); }
+    lines
+}
+
+impl Aurora {
+    pub(crate) fn browse_list(&self) -> bool {
+        self.settings.tab == SettingsTab::Startup || self.settings.list.search_open || self.settings.list.detail.is_some()
+    }
+
+    fn list_view(&self) -> Viewport {
+        let h = i32::from(self.settings_geometry().3);
+        let detail = self.settings.list.detail.is_some();
+        let top = if detail { 96 } else if self.settings.list.search_open { 115 } else { 87 };
+        Viewport::new(top, h - 30, if detail { 24 } else { 39 })
+    }
+
+    pub(crate) fn draw_settings_list(&mut self, c: &mut Canvas) {
+        let state = &self.settings.list;
+        let sx = SIDEBAR_WIDTH + 24;
+        let right = i32::from(c.width) - 24;
+        let width = right - sx;
+        let view = self.list_view();
+        let title = self.settings.tab.title();
+        c.draw_text(&self.bold, title, sx, 22, 24.0, INK);
+        if let Some(item) = state.detail.clone() {
+            c.draw_text(&self.bold, "‹  Back", sx, 59, 14.0, MINT_DARK);
+            c.draw_text(&self.regular, item.section, sx + 71, 60, 12.0, MUTED);
+            let mut parts = vec![item.title.as_str(), item.subtitle.as_str()];
+            if !item.right.is_empty() && item.notes.is_empty() { parts.push(&item.right); }
+            parts.extend(item.notes.iter().map(String::as_str));
+            let lines: Vec<_> = parts.into_iter().filter(|s| !s.is_empty())
+                .flat_map(|s| wrapped(&self.regular, s, width - 38)).collect();
+            let offset = state.detail_offset.min(view.max_offset(lines.len()));
+            draw_card(c, sx, view.top - 8, width, view.rows as i32 * view.step + 14);
+            for (slot, text) in lines.iter().skip(offset).take(view.rows).enumerate() {
+                c.draw_text(&self.regular, text, sx + 14, view.top + slot as i32 * view.step, 13.0, INK);
+            }
+            view.rail(c, right - 7, offset, lines.len());
+            self.settings.list.detail_lines = lines;
+            self.settings.list.detail_offset = offset;
+            return;
+        }
+
+        let startup = self.settings.tab == SettingsTab::Startup;
+        let entries = if startup { None } else { Some(self.current_tab_entries()) };
+        let items = entries.as_ref().or(self.settings_cache.startup.as_ref());
+        let lines = items.map(|v| project(v, &state.query)).unwrap_or_default();
+        let offset = state.offset.min(view.max_offset(lines.len()));
+        let old_item = state.cursor.and_then(|i| state.lines.get(i)).and_then(|line| match line { Line::Item(e) => Some(e), _ => None });
+        let cursor = old_item.and_then(|old| lines.iter().position(|line| matches!(line, Line::Item(e) if e.section == old.section && e.title == old.title && e.subtitle == old.subtitle)));
+        let count = lines.iter().filter(|line| matches!(line, Line::Item(_))).count();
+        if startup && !state.search_open {
+            c.draw_text(&self.regular, "Service state", sx + 14, 58, 12.0, MUTED);
+            c.draw_text_right(&self.regular, "Listening TCP / UDP", right - 14, 58, 12.0, MUTED);
+        }
+        draw_card(c, sx, view.top - 6, width, (view.rows as i32 * view.step + 12).max(35));
+        if lines.is_empty() {
+            let hint = if startup && items.is_none() { "Reading services and listening endpoints…" }
+                else if state.query.is_empty() { "No items in this tab" } else { "No matching items in this tab" };
+            c.draw_text(&self.regular, hint, sx + 14, view.top + 14, 13.0, MUTED);
+        }
+        for (slot, line) in lines.iter().skip(offset).take(view.rows).enumerate() {
+            let y = view.top + slot as i32 * view.step;
+            match line {
+                Line::Heading(name, n) => {
+                    c.draw_round_rect(sx + 6, y + 3, width - 20, 30, 6, Color::rgb(227, 239, 241));
+                    c.draw_text(&self.bold, name, sx + 14, y + 10, 13.0, MINT_DARK);
+                    c.draw_text_right(&self.regular, &n.to_string(), right - 23, y + 11, 12.0, MUTED);
+                }
+                Line::Item(item) => {
+                    if cursor == Some(offset + slot) {
+                        c.draw_round_rect(sx + 6, y, width - 20, view.step - 1, 5, Color::rgb(200, 234, 225));
+                    }
+                    let has_right = !item.right.is_empty();
+                    let left_w = if has_right { (width * 54 / 100 - 18).max(30) } else { width - 42 };
+                    let left = fit(&self.bold, &item.title, 13.0, left_w);
+                    c.draw_text(&self.bold, &left, sx + 14, y + 4, 13.0, INK);
+                    c.draw_text(&self.regular, &fit(&self.regular, &item.subtitle, 11.0, left_w), sx + 14, y + 22, 11.0, MUTED);
+                    if has_right {
+                        let shown = fit(&self.regular, &item.right, 11.5, width - left_w - 55);
+                        c.draw_text_right(&self.regular, &shown, right - 21, y + 11, 11.5, MINT_DARK);
+                    }
+                }
+            }
+        }
+        view.rail(c, right - 7, offset, lines.len());
+        if !lines.is_empty() {
+            let footer = format!("{count} item{}  ·  {}–{} of {} rows", if count == 1 { "" } else { "s" }, offset + 1, (offset + view.rows).min(lines.len()), lines.len());
+            c.draw_text(&self.regular, &footer, sx + 5, i32::from(c.height) - 22, 10.5, MUTED);
+        }
+        self.settings.list.offset = offset;
+        self.settings.list.cursor = cursor;
+        self.settings.list.lines = lines;
+    }
+
+    pub(crate) fn draw_settings_search_button(&self, c: &mut Canvas) {
+        let right = i32::from(c.width) - 24;
+        let state = &self.settings.list;
+        c.draw_round_rect(right - 81, 18, 81, 31, 9, if state.search_open { MINT_DARK } else { Color::rgb(218, 235, 237) });
+        let color = if state.search_open { Color::rgb(255,255,255) } else { MINT_DARK };
+        c.draw_text_center(&self.bold, "Search", right - 40, 26, 13.0, color);
+        if state.search_open && state.detail.is_none() {
+            let sx = SIDEBAR_WIDTH + 24;
+            let w = (right - sx).min(360);
+            let x = right - w;
+            c.draw_round_rect(x, 55, w, 42, 10, Color::rgb(101, 167, 161));
+            c.draw_round_rect(x + 1, 56, w - 2, 40, 9, Color::rgb(255, 255, 255));
+            let placeholder = format!("Search {}", self.settings.tab.title());
+            let shown = if state.query.is_empty() { &placeholder } else { &state.query };
+            let input_w = w - 58;
+            let mut start = 0;
+            while start < shown.len() && measure_text(&self.regular, &shown[start..], 14.0) > input_w {
+                start += shown[start..].chars().next().unwrap().len_utf8();
+            }
+            let shown = &shown[start..];
+            c.draw_text(&self.regular, shown, x + 12, 68, 14.0, if state.query.is_empty() { MUTED } else { INK });
+            let caret = if state.query.is_empty() { 0 } else { measure_text(&self.regular, shown, 14.0) };
+            c.draw_rect(x + 12 + caret, 64, 1, 23, MINT_DARK);
+            if !state.query.is_empty() { c.draw_text_center(&self.bold, "×", right - 19, 64, 20.0, MUTED); }
+        }
+    }
+}
+
+impl SettingsTab {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Display => "Display", Self::Power => "Power", Self::Wallpaper => "Wallpaper",
+            Self::Audio => "Audio", Self::Network => "Network", Self::Bluetooth => "Bluetooth",
+            Self::Startup => "Startup", Self::Apps => "Apps", Self::Shortcuts => "Shortcuts",
+            Self::Multitask => "Multitask", Self::About => "About",
+        }
+    }
+}
+
+impl Aurora {
+    fn focus_settings_list(&self) -> AnyResult<()> {
+        self.conn.set_input_focus(InputFocus::POINTER_ROOT, self.ui.settings, CURRENT_TIME)?;
+        Ok(())
+    }
+
+    fn toggle_tab_search(&mut self) -> AnyResult<()> {
+        let open = !self.settings.list.search_open || self.settings.list.detail.is_some();
+        self.settings.list = ListState { search_open: open, ..ListState::default() };
+        if open {
+            self.settings.wifi_password_editing = false;
+            self.settings.terminal_editing = false;
+            self.settings.auto_power_saver_editing = false;
+            self.settings.auto_power_saver_slider_dragging = false;
+            self.settings.display_dropdown_open = false;
+            self.settings.shortcut_capture = None;
+        }
+        self.focus_settings_list()?;
+        self.redraw_settings()
+    }
+
+    pub(crate) fn select_network_row(&mut self, ssid: &str) -> AnyResult<()> {
+        let Some(index) = self.settings.wifi_networks.iter().position(|n| n.ssid == ssid)
+            else { return self.redraw_settings(); };
+        if self.settings.wifi_selected.as_deref() != Some(ssid) { self.settings.wifi_password.clear(); }
+        self.settings.wifi_selected = Some(ssid.to_owned());
+        self.settings.wifi_password_editing = true;
+        self.settings.wifi_disconnect_confirm = false;
+        self.settings.wifi_status = Some(format!("Selected {ssid}"));
+        let view = self.wifi_layout().list;
+        let n = self.settings.wifi_networks.len();
+        self.settings.wifi_scroll = self.settings.wifi_scroll.min(index).max(index.saturating_add(1).saturating_sub(view.rows)).min(view.max_offset(n));
+        self.focus_settings_list()?;
+        self.redraw_settings()
+    }
+
+    fn open_settings_row(&mut self, index: usize) -> AnyResult<()> {
+        let Some(Line::Item(item)) = self.settings.list.lines.get(index) else { return Ok(()); };
+        let entry = item.clone();
+        self.settings.list.cursor = Some(index);
+        match &entry.action {
+            RowAction::Details => {
+                self.settings.list.detail = Some(entry);
+                self.settings.list.detail_offset = 0;
+            }
+            RowAction::Wifi(ssid) => {
+                self.settings.list = ListState::default();
+                return self.select_network_row(ssid);
+            }
+            RowAction::App(kind, command) => {
+                let apps = self.available_apps(*kind);
+                let Some(row) = apps.iter().position(|app| app.command == *command && app.name == entry.title) else { return self.redraw_settings(); };
+                let first = row.min(apps.len().saturating_sub(6));
+                self.settings.app_kind = *kind;
+                self.settings.scroll = first as i32 * 29;
+                self.settings.list = ListState { reveal_y: Some(181 + (row - first) as i32 * 29), ..ListState::default() };
+            }
+            RowAction::Reveal(y) => self.settings.list = ListState { reveal_y: Some(*y), ..ListState::default() },
+        }
+        self.focus_settings_list()?;
+        self.redraw_settings()
+    }
+
+    pub(crate) fn settings_list_click(&mut self, x: i32, y: i32) -> AnyResult<bool> {
+        let right = i32::from(self.settings_geometry().2) - 24;
+        let sx = SIDEBAR_WIDTH + 24;
+        if (right - 81..right).contains(&x) && (18..49).contains(&y) {
+            self.toggle_tab_search()?;
+            return Ok(true);
+        }
+        if x < SIDEBAR_WIDTH { return Ok(false); }
+        if !self.browse_list() { self.settings.list.reveal_y = None; return Ok(false); }
+        self.focus_settings_list()?;
+        let view = self.list_view();
+        if self.settings.list.detail.is_some() {
+            if (sx..sx + 69).contains(&x) && (50..86).contains(&y) {
+                self.settings.list.detail = None;
+                self.redraw_settings()?;
+            } else if (right - 17..right).contains(&x) && (view.top..view.top + view.step * view.rows as i32).contains(&y) {
+                self.settings.list.detail_offset = view.rail_offset(self.settings.list.detail_lines.len(), y);
+                self.redraw_settings()?;
+            }
+            return Ok(true);
+        }
+        if self.settings.list.search_open && (55..98).contains(&y) {
+            if (right - 36..right).contains(&x) {
+                self.settings.list.query.clear();
+                self.settings.list.cursor = None;
+                self.settings.list.offset = 0;
+                self.redraw_settings()?;
+            }
+            return Ok(true);
+        }
+        let n = self.settings.list.lines.len();
+        if (right - 17..right).contains(&x) && (view.top..view.top + view.rows as i32 * view.step).contains(&y) {
+            self.settings.list.offset = view.rail_offset(n, y);
+            self.settings.list.cursor = None;
+            self.redraw_settings()?;
+        } else if (sx..right - 12).contains(&x) {
+            if let Some(index) = view.hit(self.settings.list.offset, n, y) { self.open_settings_row(index)?; }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn scroll_settings_list(&mut self, down: bool) -> AnyResult<()> {
+        let view = self.list_view();
+        let state = &mut self.settings.list;
+        let (offset, count) = if state.detail.is_some() { (&mut state.detail_offset, state.detail_lines.len()) }
+            else { (&mut state.offset, state.lines.len()) };
+        let old = *offset;
+        *offset = if down { offset.saturating_add(2).min(view.max_offset(count)) } else { offset.saturating_sub(2) };
+        if *offset != old { self.redraw_settings()?; }
+        Ok(())
+    }
+
+    pub(crate) fn settings_list_key(&mut self, keysym: u32, ctrl: bool, alt: bool, command: bool) -> AnyResult<bool> {
+        if !self.browse_list() { return Ok(false); }
+        let view = self.list_view();
+        let state = &mut self.settings.list;
+        if state.detail.is_some() {
+            let last = view.max_offset(state.detail_lines.len());
+            state.detail_offset = match keysym {
+                0xff1b | 0xff08 | 0xff0d => { state.detail = None; 0 }
+                0xff50 => 0, 0xff57 => last,
+                0xff52 => state.detail_offset.saturating_sub(1),
+                0xff54 => (state.detail_offset + 1).min(last),
+                0xff55 => state.detail_offset.saturating_sub(view.rows),
+                0xff56 => (state.detail_offset + view.rows).min(last),
+                _ => return Ok(state.search_open),
+            };
+        } else if matches!(keysym, 0xff50 | 0xff57 | 0xff52 | 0xff54 | 0xff55 | 0xff56) {
+            let n = state.lines.len();
+            let page = view.rows.max(1);
+            let anchor = state.cursor.unwrap_or(state.offset);
+            let target = match keysym {
+                0xff50 => 0, 0xff57 => n.saturating_sub(1),
+                0xff52 => anchor.saturating_sub(1), 0xff54 => if state.cursor.is_some() {anchor + 1} else {anchor},
+                0xff55 => anchor.saturating_sub(page), _ => anchor.saturating_add(page),
+            }.min(n.saturating_sub(1));
+            let down = matches!(keysym, 0xff50 | 0xff54 | 0xff56);
+            let before = (0..=target).rev().find(|i| matches!(state.lines.get(*i), Some(Line::Item(_))));
+            let after = (target..n).find(|i| matches!(state.lines.get(*i), Some(Line::Item(_))));
+            state.cursor = if down { after.or(before) } else { before.or(after) };
+            if let Some(pos) = state.cursor {
+                state.offset = state.offset.min(pos).max((pos + 1).saturating_sub(page)).min(view.max_offset(n));
+                if keysym == 0xff50 { state.offset = 0; }
+            }
+        } else if keysym == 0xff0d {
+            if let Some(index) = state.cursor.or_else(|| state.lines.iter().position(|l| matches!(l, Line::Item(_)))) {
+                self.open_settings_row(index)?;
+            }
+            return Ok(true);
+        } else if state.search_open {
+            match keysym {
+                0xff1b => { self.settings.list = ListState::default(); self.redraw_settings()?; return Ok(true); }
+                0xff08 => { state.query.pop(); }
+                0x75 | 0x55 if ctrl => state.query.clear(),
+                _ if !ctrl && !alt && !command && state.query.chars().count() < 128 => {
+                    let v = if keysym >= 0x01000000 { keysym - 0x01000000 } else if keysym <= 0xff { keysym } else { 0 };
+                    if let Some(c) = char::from_u32(v).filter(|c| !c.is_control()) { state.query.push(c); } else { return Ok(true); }
+                }
+                _ => return Ok(true),
+            }
+            state.cursor = None;
+            state.offset = 0;
+        } else { return Ok(false); }
+        self.redraw_settings()?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn filtered_hit_at_the_bottom_resolves_the_exact_identity() {
+        let items: Entries = (0..47).map(|n| {
+            let id = format!("{}-{n}", if n % 2 == 0 { "LAB" } else { "Elsewhere" });
+            Entry::new("Wi-Fi", id.clone(), "", String::new(), vec![], RowAction::Wifi(id))
+        }).collect();
+        let lines = project(&items, "lAb");
+        let viewport = Viewport::new(115, 240, 39);
+        assert_eq!(lines.len(), 25);
+        let offset = viewport.max_offset(lines.len());
+        let hit = viewport.hit(offset, lines.len(), 115 + 2 * 39 + 38).unwrap();
+        assert!(matches!(&lines[hit], Line::Item(row) if matches!(&row.action, RowAction::Wifi(id) if id == "LAB-46")));
+        assert!(viewport.hit(offset, lines.len(), 115 + 3 * 39).is_none());
+        assert!(project(&items, "no such SSID").is_empty());
+    }
+}

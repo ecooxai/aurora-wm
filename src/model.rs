@@ -256,6 +256,7 @@ pub(crate) fn topbar_icon_shown(x: i32) -> bool {
 }
 
 pub(crate) struct SettingsState {
+    pub(crate) list: crate::settings_list::ListState,
     pub(crate) tab: SettingsTab,
     pub(crate) topbar_icons: TopbarIcons,
     pub(crate) sleep_after_secs: u32,
@@ -323,6 +324,7 @@ impl Default for SettingsState {
             read_bool_setting("auto_power_saver_enabled", auto_power_saver_minutes > 0);
         Self {
             tab: SettingsTab::Display,
+            list: Default::default(),
             sleep_after_secs: read_u32_setting("sleep_after_secs", 600).min(7200),
             brightness_percent: read_u32_setting("brightness_percent", 100).clamp(10, 100) as u8,
             gdk_scale: saved_gdk_scale(),
@@ -1103,7 +1105,8 @@ pub(crate) struct SettingsDataCache {
     pub(crate) audio_inputs: Option<Vec<AudioDevice>>,
     pub(crate) network_details: Option<Vec<String>>,
     pub(crate) bluetooth_devices: Option<Vec<String>>,
-    pub(crate) autostart_apps: Option<Vec<String>>,
+    pub(crate) startup: Option<crate::settings_list::Entries>,
+    pub(crate) startup_updated: Option<Instant>,
     pub(crate) gpu_usage: Option<Vec<GpuUsage>>,
 }
 
@@ -1126,7 +1129,7 @@ pub(crate) enum SettingsData {
     },
     Network(Vec<String>),
     Bluetooth(Vec<String>),
-    Autostart(Vec<String>),
+    Startup(crate::startup_inventory::Inventory),
     GpuUsage(Vec<GpuUsage>),
 }
 

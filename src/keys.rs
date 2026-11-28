@@ -79,6 +79,11 @@ impl Aurora {
             .get(keysym_column)
             .copied()
             .unwrap_or(base_keysym);
+        let settings_focus = self.settings_visible &&
+            (ev.event == self.ui.settings || (self.settings_front && ev.event == self.root &&
+                self.conn.get_input_focus()?.reply()?.focus == self.ui.settings));
+        if settings_focus && self.settings_list_key(keysym, ctrl, alt, command)? { return Ok(()); }
+        if settings_focus && !command && !ctrl && !alt && self.wifi_navigation_key(keysym)? { return Ok(()); }
         if self.recording_menu_visible {
             if keysym == 0xff1b {
                 self.hide_recording_menu()?;

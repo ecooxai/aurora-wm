@@ -912,6 +912,7 @@ impl Aurora {
     }
 
     pub(crate) fn draw_network_tab(&self, c: &mut Canvas) {
+        let g = self.wifi_layout();
         let sx = SIDEBAR_WIDTH + 24;
         let card_w = i32::from(c.width) - sx - 24;
         c.draw_text(&self.bold, "Network", sx, 22, 24.0, INK);
@@ -924,7 +925,7 @@ impl Aurora {
             13.0,
             MUTED,
         );
-        draw_card(c, sx, 86, card_w, 154);
+        draw_card(c, sx, 86, card_w, 58 + 24 * g.status_rows as i32);
         c.draw_text(&self.bold, "Current status", sx + 16, 106, 15.0, INK);
         // Total throughput sits in the header: sparklines, then the totals on the right.
         let spark_span = card_w - 150 - 190 - 12;
@@ -964,7 +965,7 @@ impl Aurora {
                 MUTED,
             );
         }
-        for (idx, line) in details.iter().skip(start).take(4).enumerate() {
+        for (idx, line) in details.iter().skip(start).take(g.status_rows).enumerate() {
             let y = 134 + idx as i32 * 24;
             c.draw_text(
                 &self.regular,
@@ -988,8 +989,8 @@ impl Aurora {
             }
         }
 
-        draw_card(c, sx, 258, card_w, 288);
-        c.draw_text(&self.bold, "Wi-Fi", sx + 16, 278, 15.0, INK);
+        draw_card(c, sx, g.card_y, card_w, i32::from(c.height) - g.card_y - 17);
+        c.draw_text(&self.bold, "Wi-Fi", sx + 16, g.card_y + 20, 15.0, INK);
 
         let connected_wifi = self.settings.wifi_connected.clone().flatten();
         let wifi_enabled = self.settings.wifi_radio_enabled.unwrap_or(true);
@@ -999,21 +1000,21 @@ impl Aurora {
             Color::rgba(120, 120, 120, 170)
         };
 
-        c.draw_round_rect(sx + 75, 273, 58, 24, 7, Color::rgba(234, 244, 248, 220));
-        c.draw_text_center(&self.bold, "Refresh", sx + 104, 281, 10.0, MINT_DARK);
-        c.draw_round_rect(sx + 141, 273, 78, 24, 7, Color::rgba(234, 244, 248, 220));
+        c.draw_round_rect(sx + 75, g.card_y + 15, 58, 24, 7, Color::rgba(234, 244, 248, 220));
+        c.draw_text_center(&self.bold, "Refresh", sx + 104, g.card_y + 23, 10.0, MINT_DARK);
+        c.draw_round_rect(sx + 141, g.card_y + 15, 78, 24, 7, Color::rgba(234, 244, 248, 220));
         c.draw_text_center(
             &self.bold,
             "Disconnect",
             sx + 180,
-            281,
+            g.card_y + 23,
             10.0,
             disconnect_color,
         );
 
         // Beautiful Premium 40x24 Sliding On/Off Switch
         let tx = sx + 227;
-        let ty = 273;
+        let ty = g.card_y + 15;
         if wifi_enabled {
             c.draw_round_rect(tx, ty, 40, 24, 12, Color::rgba(160, 238, 220, 200));
             c.draw_circle(tx + 28, ty + 12, 8, Color::rgb(255, 255, 255));
@@ -1022,14 +1023,14 @@ impl Aurora {
             c.draw_circle(tx + 12, ty + 12, 8, Color::rgb(255, 255, 255));
         }
 
-        let mut list_start_y = 344;
+        let list_start_y = g.list.top + 4;
         if let Some(wifi) = connected_wifi.as_ref() {
-            c.draw_text(&self.bold, "Connected", sx + 16, 302, 11.0, MINT_DARK);
+            c.draw_text(&self.bold, "Connected", sx + 16, g.card_y + 44, 11.0, MINT_DARK);
             c.draw_text(
                 &self.bold,
                 &compact(&wifi.ssid, 44),
                 sx + 16,
-                318,
+                g.card_y + 60,
                 13.0,
                 INK,
             );
@@ -1037,13 +1038,12 @@ impl Aurora {
                 &self.regular,
                 wifi.ip.as_deref().unwrap_or("no ip"),
                 sx + 16,
-                334,
+                g.card_y + 76,
                 12.0,
                 MUTED,
             );
-            list_start_y = 376;
         } else {
-            c.draw_text(&self.regular, "Not connected", sx + 16, 302, 12.0, MUTED);
+            c.draw_text(&self.regular, "Not connected", sx + 16, g.card_y + 44, 12.0, MUTED);
         }
 
         let status_y = list_start_y - 22;
@@ -1133,8 +1133,8 @@ impl Aurora {
                 .settings
                 .wifi_networks
                 .iter()
-                .skip(self.settings.wifi_scroll)
-                .take(5)
+                .skip(self.settings.wifi_scroll.min(g.list.max_offset(self.settings.wifi_networks.len())))
+                .take(g.list.rows)
                 .enumerate()
             {
                 let y = list_start_y + idx as i32 * 24;
@@ -1164,12 +1164,14 @@ impl Aurora {
             }
         }
 
+        g.list.rail(c, sx + card_w - 10, self.settings.wifi_scroll, self.settings.wifi_networks.len());
+
         if let Some(ssid) = self.settings.wifi_selected.as_deref() {
             c.draw_text(
                 &self.bold,
                 &compact(&format!("Password for {ssid}"), 42),
                 sx + 16,
-                492,
+                g.password_y - 19,
                 13.0,
                 INK,
             );
@@ -1177,7 +1179,7 @@ impl Aurora {
             let button_w = 34; // 34x34 icon button
             let gap = 12;
             let input_w = (card_w - 32 - button_w - gap).max(132);
-            let input_y = 508;
+            let input_y = g.password_y;
             c.draw_round_rect(
                 input_x,
                 input_y,
@@ -1276,52 +1278,6 @@ impl Aurora {
             12.0,
             MUTED,
         );
-    }
-
-    pub(crate) fn draw_startup_tab(&self, c: &mut Canvas) {
-        let sx = SIDEBAR_WIDTH + 24;
-        c.draw_text(&self.bold, "Startup", sx, 22, 24.0, INK);
-        c.draw_text(
-            &self.regular,
-            "Autostart apps for this desktop.",
-            sx,
-            54,
-            13.0,
-            MUTED,
-        );
-        draw_card(c, sx, 86, i32::from(c.width) - sx - 24, 394);
-        let apps_loaded = self.settings_cache.autostart_apps.is_some();
-        let apps = self
-            .settings_cache
-            .autostart_apps
-            .clone()
-            .unwrap_or_default();
-        if apps.is_empty() {
-            c.draw_text(
-                &self.regular,
-                if apps_loaded {
-                    "No autostart entries"
-                } else {
-                    "Loading autostart entries..."
-                },
-                sx + 16,
-                116,
-                12.0,
-                MUTED,
-            );
-        } else {
-            let start = (self.settings.scroll / 28).max(0) as usize;
-            for (idx, app) in apps.iter().skip(start).take(12).enumerate() {
-                c.draw_text(
-                    &self.regular,
-                    &compact(app, 54),
-                    sx + 16,
-                    116 + idx as i32 * 28,
-                    13.0,
-                    INK,
-                );
-            }
-        }
     }
 
     pub(crate) fn draw_apps_tab(&self, c: &mut Canvas) {

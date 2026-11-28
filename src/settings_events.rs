@@ -109,11 +109,12 @@ impl Aurora {
                 }
             }
             SettingsTab::Startup => {
-                if self.settings_data_pending & settings_pending::AUTOSTART == 0 {
+                if self.settings_data_pending & settings_pending::AUTOSTART == 0
+                    && self.settings_cache.startup_updated.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
                     self.settings_data_pending |= settings_pending::AUTOSTART;
                     let tx = self.settings_data_tx.clone();
                     thread::spawn(move || {
-                        let _ = tx.send(SettingsData::Autostart(read_autostart_apps()));
+                        let _ = tx.send(SettingsData::Startup(crate::startup_inventory::read()));
                     });
                 }
             }
@@ -181,9 +182,10 @@ impl Aurora {
                     self.settings_cache.bluetooth_devices = Some(devices);
                     redraw_tabs[2] = true;
                 }
-                Ok(SettingsData::Autostart(apps)) => {
+                Ok(SettingsData::Startup(snapshot)) => {
                     self.settings_data_pending &= !settings_pending::AUTOSTART;
-                    self.settings_cache.autostart_apps = Some(apps);
+                    self.settings_cache.startup = Some(crate::settings_list::inventory_entries(snapshot));
+                    self.settings_cache.startup_updated = Some(Instant::now());
                     redraw_tabs[3] = true;
                 }
                 Ok(SettingsData::GpuUsage(usage)) => {
@@ -249,6 +251,7 @@ impl Aurora {
     }
 
     pub(crate) fn handle_settings_click(&mut self, x: i32, y: i32) -> AnyResult<()> {
+        if self.settings_list_click(x, y)? { return Ok(()); }
         if self.settings.tab == SettingsTab::Power && self.settings.auto_power_saver_editing {
             let sx = SIDEBAR_WIDTH + 24;
             let input_x = sx + 16;
@@ -279,6 +282,7 @@ impl Aurora {
             };
             if let Some(tab) = tab {
                 self.settings.tab = tab;
+                self.settings.list = Default::default();
                 self.settings.scroll = 0;
                 self.settings.display_dropdown_open = false;
                 if tab == SettingsTab::Display {
@@ -319,6 +323,7 @@ impl Aurora {
         if x <= SIDEBAR_WIDTH {
             return Ok(());
         }
+        if self.browse_list() { return self.scroll_settings_list(button == 5); }
         if self.settings.tab == SettingsTab::Network
             && self.handle_wifi_list_scroll(button, x, y)?
         {
@@ -332,9 +337,10 @@ impl Aurora {
                     .as_ref()
                     .map(Vec::len)
                     .unwrap_or(0);
-                (lines.saturating_sub(4) * 24) as i32
+                (lines.saturating_sub(self.wifi_layout().status_rows) * 24) as i32
             }
-            SettingsTab::Startup | SettingsTab::About => 180,
+            SettingsTab::Startup => 0,
+            SettingsTab::About => 180,
             SettingsTab::Shortcuts | SettingsTab::Multitask => 0,
             SettingsTab::Audio | SettingsTab::Wallpaper => 80,
             SettingsTab::Apps => self
@@ -354,7 +360,7 @@ impl Aurora {
             36
         };
         if button == 4 {
-            self.settings.scroll = self.settings.scroll.saturating_sub(step);
+            self.settings.scroll = self.settings.scroll.saturating_sub(step).max(0);
         } else {
             self.settings.scroll = (self.settings.scroll + step).min(max_scroll);
         }
@@ -371,21 +377,11 @@ impl Aurora {
         }
         let sx = SIDEBAR_WIDTH + 24;
         let card_w = i32::from(self.settings_geometry().2) - sx - 24;
-        let list_start_y = if self
-            .settings
-            .wifi_connected
-            .as_ref()
-            .is_some_and(Option::is_some)
-        {
-            376
-        } else {
-            344
-        };
-        let list_end_y = list_start_y + 5 * 24;
-        if x < sx + 12 || x > sx + card_w - 12 || y < list_start_y || y >= list_end_y {
+        let g = self.wifi_layout();
+        if self.settings.wifi_disconnect_confirm || x < sx || x > sx + card_w || y < g.card_y {
             return Ok(false);
         }
-        let max_scroll = self.settings.wifi_networks.len().saturating_sub(5);
+        let max_scroll = g.list.max_offset(self.settings.wifi_networks.len());
         let old_scroll = self.settings.wifi_scroll;
         if button == 4 {
             self.settings.wifi_scroll = self.settings.wifi_scroll.saturating_sub(1);
@@ -551,6 +547,7 @@ impl Aurora {
     }
 
     pub(crate) fn handle_network_click(&mut self, x: i32, y: i32) -> AnyResult<()> {
+        let g = self.wifi_layout();
         let sx = SIDEBAR_WIDTH + 24;
         let card_w = i32::from(self.settings_geometry().2) - sx - 24;
 
@@ -562,7 +559,7 @@ impl Aurora {
         }
 
         // Clicks on the Refresh text button next to Wi-Fi title
-        if y >= 273 && y <= 297 && x >= sx + 75 && x <= sx + 133 {
+        if (g.card_y + 15..=g.card_y + 39).contains(&y) && x >= sx + 75 && x <= sx + 133 {
             self.settings.wifi_disconnect_confirm = false;
             self.start_wifi_refresh(true);
             self.redraw_settings()?;
@@ -570,7 +567,7 @@ impl Aurora {
         }
 
         // Clicks on the Disconnect text button next to Wi-Fi title
-        if y >= 273 && y <= 297 && x >= sx + 141 && x <= sx + 219 {
+        if (g.card_y + 15..=g.card_y + 39).contains(&y) && x >= sx + 141 && x <= sx + 219 {
             if self
                 .settings
                 .wifi_connected
@@ -585,7 +582,7 @@ impl Aurora {
         }
 
         // Clicks on the new On/Off toggle switch next to Wi-Fi title
-        if y >= 273 && y <= 297 && x >= sx + 227 && x <= sx + 267 {
+        if (g.card_y + 15..=g.card_y + 39).contains(&y) && x >= sx + 227 && x <= sx + 267 {
             let current_enabled = self.settings.wifi_radio_enabled.unwrap_or(true);
             if let Err(e) = set_wifi_radio_enabled(!current_enabled) {
                 self.settings.wifi_status = Some(format!("Error setting Wi-Fi radio: {e}"));
@@ -610,16 +607,7 @@ impl Aurora {
         }
 
         if self.settings.wifi_disconnect_confirm {
-            let list_start_y = if self
-                .settings
-                .wifi_connected
-                .as_ref()
-                .is_some_and(Option::is_some)
-            {
-                376
-            } else {
-                344
-            };
+            let list_start_y = g.list.top + 4;
             if y >= list_start_y + 8
                 && y <= list_start_y + 36
                 && x >= sx + card_w - 194
@@ -642,33 +630,16 @@ impl Aurora {
             return Ok(());
         }
 
-        // Dynamic Wi-Fi list coordinates
-        let list_start_y = if self
-            .settings
-            .wifi_connected
-            .as_ref()
-            .is_some_and(Option::is_some)
-        {
-            376
-        } else {
-            344
-        };
-        let list_end_y = list_start_y + 5 * 24;
-        if y >= list_start_y && y < list_end_y {
-            let idx = self.settings.wifi_scroll + ((y - list_start_y) / 24) as usize;
-            if let Some(network) = self.settings.wifi_networks.get(idx) {
-                self.settings.wifi_selected = Some(network.ssid.clone());
-                self.settings.wifi_password.clear();
-                self.settings.wifi_password_editing = true;
-                self.settings.wifi_disconnect_confirm = false;
-                self.settings.wifi_status = Some(format!("Selected {}", network.ssid));
-                self.conn.set_input_focus(
-                    InputFocus::POINTER_ROOT,
-                    self.ui.settings,
-                    CURRENT_TIME,
-                )?;
-                self.redraw_settings()?;
-                return Ok(());
+        let count = self.settings.wifi_networks.len();
+        if (sx + card_w - 16..sx + card_w).contains(&x)
+            && (g.list.top..g.list.top + g.list.step * g.list.rows as i32).contains(&y) {
+            self.settings.wifi_scroll = g.list.rail_offset(count, y);
+            return self.redraw_settings();
+        }
+        if (sx + 12..sx + card_w - 16).contains(&x) {
+            if let Some(index) = g.list.hit(self.settings.wifi_scroll, count, y) {
+                let ssid = self.settings.wifi_networks[index].ssid.clone();
+                return self.select_network_row(&ssid);
             }
         }
 
@@ -677,7 +648,7 @@ impl Aurora {
             let button_w = 34; // Updated button_w to 34
             let gap = 12;
             let input_w = (card_w - 32 - button_w - gap).max(132);
-            let input_y = 508;
+            let input_y = g.password_y;
             let inside_input =
                 y >= input_y && y <= input_y + 34 && x >= input_x && x <= input_x + input_w;
             let button_x = input_x + input_w + gap;

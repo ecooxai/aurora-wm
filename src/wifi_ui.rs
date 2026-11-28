@@ -139,7 +139,7 @@ impl Aurora {
         match result.networks {
             Some(Ok(networks)) => {
                 self.settings.wifi_networks = networks;
-                self.settings.wifi_scroll = 0;
+                self.settings.wifi_scroll = self.settings.wifi_scroll.min(self.wifi_layout().list.max_offset(self.settings.wifi_networks.len()));
                 self.settings.wifi_status = Some(format!(
                     "Found {} Wi-Fi network{}",
                     self.settings.wifi_networks.len(),
@@ -199,4 +199,45 @@ impl Aurora {
         self.redraw_settings()
     }
 
+}
+
+pub(crate) struct WifiLayout {
+    pub(crate) card_y: i32,
+    pub(crate) status_rows: usize,
+    pub(crate) list: crate::settings_list::Viewport,
+    pub(crate) password_y: i32,
+}
+
+impl WifiLayout {
+    fn new(height: i32, connected: bool, selected: bool) -> Self {
+        // Short windows give space back from interface rows before shrinking the network list.
+        let status_rows = ((height - 424) / 24).clamp(1, 4) as usize;
+        let card_y = 258 - (4 - status_rows as i32) * 24;
+        let list_top = card_y + if connected { 114 } else { 82 };
+        let password_y = height - 65;
+        let bottom = if selected { password_y - 26 } else { height - 29 };
+        Self { card_y, status_rows, list: crate::settings_list::Viewport::new(list_top, bottom, 24), password_y }
+    }
+}
+
+impl Aurora {
+    pub(crate) fn wifi_layout(&self) -> WifiLayout {
+        WifiLayout::new(i32::from(self.settings_geometry().3),
+            self.settings.wifi_connected.as_ref().is_some_and(Option::is_some), self.settings.wifi_selected.is_some())
+    }
+
+    pub(crate) fn wifi_navigation_key(&mut self, key: u32) -> AnyResult<bool> {
+        if self.settings.tab != SettingsTab::Network || self.settings.wifi_password_editing ||
+            self.settings.wifi_disconnect_confirm || self.settings.wifi_networks.is_empty() { return Ok(false); }
+        let view = self.wifi_layout().list;
+        let max = view.max_offset(self.settings.wifi_networks.len());
+        self.settings.wifi_scroll = match key {
+            0xff50 => 0, 0xff57 => max, 0xff52 => self.settings.wifi_scroll.saturating_sub(1),
+            0xff54 => (self.settings.wifi_scroll + 1).min(max),
+            0xff55 => self.settings.wifi_scroll.saturating_sub(view.rows),
+            0xff56 => (self.settings.wifi_scroll + view.rows).min(max), _ => return Ok(false),
+        };
+        self.redraw_settings()?;
+        Ok(true)
+    }
 }

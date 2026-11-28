@@ -808,6 +808,9 @@ impl Aurora {
         );
         self.draw_settings_sidebar(&mut c);
 
+        if self.browse_list() {
+            self.draw_settings_list(&mut c);
+        } else {
         match self.settings.tab {
             SettingsTab::Multitask => self.draw_multitask_tab(&mut c),
             SettingsTab::Display => self.draw_display_tab(&mut c),
@@ -816,11 +819,16 @@ impl Aurora {
             SettingsTab::Audio => self.draw_audio_tab(&mut c),
             SettingsTab::Network => self.draw_network_tab(&mut c),
             SettingsTab::Bluetooth => self.draw_bluetooth_tab(&mut c),
-            SettingsTab::Startup => self.draw_startup_tab(&mut c),
+            SettingsTab::Startup => unreachable!(),
             SettingsTab::Apps => self.draw_apps_tab(&mut c),
             SettingsTab::Shortcuts => self.draw_shortcuts_tab(&mut c),
             SettingsTab::About => self.draw_about_tab(&mut c),
         }
+            if let Some(y) = self.settings.list.reveal_y {
+                c.draw_round_rect(SIDEBAR_WIDTH + 24, y - 9, 4, 23, 2, MINT_DARK);
+            }
+        }
+        self.draw_settings_search_button(&mut c);
         self.upload_canvas(self.ui.settings, &c)
     }
 
