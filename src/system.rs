@@ -839,19 +839,16 @@ pub(crate) fn scan_wifi_networks(rescan: bool) -> Result<Vec<WifiNetwork>, Strin
         return Err(compact(&format!("Wi-Fi scan failed: {}", err.trim()), 70));
     }
 
-    let mut networks = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let ssid = unescape_nmcli_field(line.trim());
-        if ssid.is_empty()
-            || networks
-                .iter()
-                .any(|network: &WifiNetwork| network.ssid == ssid)
-        {
-            continue;
-        }
-        networks.push(WifiNetwork { ssid });
-    }
-    Ok(networks)
+    Ok(parse_wifi_scan(&String::from_utf8_lossy(&output.stdout)))
+}
+
+fn parse_wifi_scan(text: &str) -> Vec<WifiNetwork> {
+    let mut seen = HashSet::new();
+    text.lines().filter_map(|line| {
+        let [ssid]: [String; 1] = split_nmcli_line(line).try_into().ok()?;
+        if ssid.is_empty() || !seen.insert(ssid.clone()) { return None; }
+        Some(WifiNetwork { ssid })
+    }).collect()
 }
 
 pub(crate) fn connect_wifi_network(ssid: &str, password: &str) -> Result<(), String> {
@@ -920,14 +917,7 @@ pub(crate) fn read_connected_wifi() -> Option<WifiConnection> {
         .output()
         .ok()
         .filter(|output| output.status.success())
-        .and_then(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .find_map(|line| {
-                    let parts = split_nmcli_line(line);
-                    (parts.len() >= 2 && parts[0] == "yes").then(|| parts[1].clone())
-                })
-        })
+        .and_then(|output| active_wifi_ssid(&String::from_utf8_lossy(&output.stdout)))
         .unwrap_or_else(|| device.clone());
     let ip = Command::new("ip")
         .args(["-o", "-4", "addr", "show", "dev", &device])
@@ -944,27 +934,50 @@ pub(crate) fn read_connected_wifi() -> Option<WifiConnection> {
     Some(WifiConnection { ssid, device, ip })
 }
 
-pub(crate) fn unescape_nmcli_field(value: &str) -> String {
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in value.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else {
-            out.push(ch);
-        }
-    }
-    if escaped {
-        out.push('\\');
-    }
-    out
+fn active_wifi_ssid(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let [active, ssid]: [String; 2] = split_nmcli_line(line).try_into().ok()?;
+        (active == "yes").then_some(ssid)
+    })
 }
 
-pub(crate) fn split_nmcli_line(line: &str) -> Vec<String> {
-    line.split(':').map(unescape_nmcli_field).collect()
+// In terse output only colons and backslashes are escaped. Spaces belong to the field.
+fn split_nmcli_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ':' => fields.push(std::mem::take(&mut field)),
+            '\\' if matches!(chars.peek(), Some(':' | '\\')) => field.push(chars.next().unwrap()),
+            _ => field.push(ch),
+        }
+    }
+    fields.push(field);
+    fields
+}
+
+#[cfg(test)]
+mod nmcli_tests {
+    use super::*;
+
+    #[test]
+    fn terse_fields_keep_literal_separators_backslashes_spaces_and_empty_fields() {
+        assert_eq!(split_nmcli_line(r"yes: QA\:Last :lab\\east::"), ["yes", " QA:Last ", r"lab\east", "", ""]);
+        assert_eq!(split_nmcli_line(r"lab\\:east"), [r"lab\", "east"]);
+        assert_eq!(split_nmcli_line(""), [""]);
+    }
+
+    #[test]
+    fn scan_and_active_connection_decode_identical_ssids() {
+        let scan = ["Cafe", " Cafe ", r"lab\:east", r"lab\\east", " ", "", "Cafe"].join("\n");
+        let networks: Vec<_> = parse_wifi_scan(&scan).into_iter().map(|network| network.ssid).collect();
+        assert_eq!(networks, ["Cafe", " Cafe ", "lab:east", r"lab\east", " "]);
+        for (encoded, expected) in [(r" QA\:Last ", " QA:Last "), (r"lab\\east", r"lab\east")] {
+            assert_eq!(active_wifi_ssid(&format!("no:Cafe\nyes:{encoded}")).as_deref(), Some(expected));
+            assert_eq!(parse_wifi_scan(encoded)[0].ssid, expected);
+        }
+    }
 }
 
 pub(crate) fn read_wifi_radio_enabled() -> bool {
@@ -1008,8 +1021,8 @@ pub(crate) fn read_bluetooth_devices() -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn read_autostart_apps() -> Vec<String> {
-    let mut apps = Vec::new();
+pub(crate) fn read_autostart_apps() -> Vec<(String, String)> {
+    let mut apps = HashMap::new();
     for dir in [
         home_dir().join(".config/autostart"),
         PathBuf::from("/etc/xdg/autostart"),
@@ -1026,11 +1039,11 @@ pub(crate) fn read_autostart_apps() -> Vec<String> {
                 .lines()
                 .find_map(|line| line.strip_prefix("Name=").map(str::to_string))
                 .unwrap_or_else(|| entry.file_name().to_string_lossy().to_string());
-            apps.push(name);
+            apps.entry(entry.file_name().to_string_lossy().into_owned()).or_insert(name);
         }
     }
-    apps.sort();
-    apps.dedup();
+    let mut apps: Vec<_> = apps.into_iter().collect();
+    apps.sort_by(|(id_a, name_a), (id_b, name_b)| name_a.cmp(name_b).then(id_a.cmp(id_b)));
     apps
 }
 

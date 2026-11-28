@@ -3,11 +3,11 @@ use crate::*;
 use crate::settings_list::{Entries, Entry, RowAction};
 
 fn control(rows: &mut Entries, section: &'static str, name: &str, value: impl Into<String>, y: i32) {
-    rows.push(Entry::new(section, name, value, String::new(), vec![], RowAction::Reveal(y)));
+    rows.push(Entry::new(section, name, name, value, String::new(), vec![], RowAction::Reveal(y)));
 }
 
 fn info(rows: &mut Entries, section: &'static str, name: &str, value: impl Into<String>) {
-    rows.push(Entry::new(section, name, value, String::new(), vec![], RowAction::Details));
+    rows.push(Entry::new(section, name, name, value, String::new(), vec![], RowAction::Details));
 }
 
 impl Aurora {
@@ -27,7 +27,10 @@ impl Aurora {
                 control(&mut rows, "Display settings", "Compositor", on(s.compositor_enabled), 286);
                 control(&mut rows, "Display settings", "Brightness", format!("{}%", s.brightness_percent), 357);
                 control(&mut rows, "Display settings", "Sleep after", format!("{} seconds", s.sleep_after_secs), 419);
-                for mode in &self.display_modes { control(&mut rows, "Resolution modes", &mode.label(), "Resolution · refresh rate", 111); }
+                for mode in &self.display_modes {
+                    let id = format!("{}/{}", mode.output.as_deref().unwrap_or_default(), mode.randr_id);
+                    rows.push(Entry::new("Resolution modes", id, mode.label(), "Resolution · refresh rate", String::new(), vec![], RowAction::Reveal(111)));
+                }
                 if let Some(status) = &s.display_status { info(&mut rows, "Status", "Display status", status); }
             }
             SettingsTab::Power => {
@@ -46,7 +49,11 @@ impl Aurora {
                 for (group, devices, y) in [("Output devices", &cache.audio_outputs, 247), ("Input devices", &cache.audio_inputs, 418)] {
                     control(&mut rows, group, group, "Audio device", y);
                     for dev in devices.iter().flatten() {
-                        info(&mut rows, group, &dev.label, format!("{}{}", dev.name, if dev.is_default { " · Default" } else { "" }));
+                        let id = match dev.backend {
+                            AudioBackend::Pulse => format!("pulse:{}", dev.name),
+                            AudioBackend::WirePlumber => format!("wireplumber:{}", dev.id),
+                        };
+                        rows.push(Entry::new(group, id, &dev.label, format!("{}{}", dev.name, if dev.is_default { " · Default" } else { "" }), String::new(), vec![], RowAction::Details));
                     }
                 }
                 if let Some(status) = &s.audio_status { info(&mut rows, "Status", "Audio status", status); }
@@ -57,25 +64,31 @@ impl Aurora {
                 control(&mut rows, "Network settings", "Wi-Fi radio", s.wifi_radio_enabled.map(on).unwrap_or("Unknown"), g.card_y + 26);
                 control(&mut rows, "Network settings", "Refresh Wi-Fi", "Scan nearby wireless networks", g.card_y + 26);
                 if let Some(wifi) = s.wifi_connected.as_ref().and_then(Option::as_ref) {
-                    info(&mut rows, "Current connection", &wifi.ssid, format!("Connected · {} · {}", wifi.device, wifi.ip.as_deref().unwrap_or("No IP address")));
+                    rows.push(Entry::new("Current connection", &wifi.ssid, &wifi.ssid, format!("Connected · {} · {}", wifi.device, wifi.ip.as_deref().unwrap_or("No IP address")), String::new(), vec![], RowAction::Details));
                     control(&mut rows, "Current connection", "Disconnect", &wifi.ssid, g.card_y + 26);
                 }
                 for network in &s.wifi_networks {
-                    rows.push(Entry::new("Wi-Fi networks", &network.ssid, "Nearby Wi-Fi network", String::new(), vec![], RowAction::Wifi(network.ssid.clone())));
+                    rows.push(Entry::new("Wi-Fi networks", &network.ssid, &network.ssid, "Nearby Wi-Fi network", String::new(), vec![], RowAction::Wifi));
                 }
-                for line in cache.network_details.iter().flatten() { info(&mut rows, "Network interfaces", line, "Current status"); }
+                for line in cache.network_details.iter().flatten() {
+                    let interface = line.split_once("  ").map_or(line.as_str(), |(name, _)| name);
+                    rows.push(Entry::new("Network interfaces", interface, line, "Current status", String::new(), vec![], RowAction::Details));
+                }
                 if let Some(status) = &s.wifi_status { info(&mut rows, "Status", "Wi-Fi status", status); }
             }
             SettingsTab::Bluetooth => {
                 control(&mut rows, "Bluetooth settings", "Add device", "Open Bluetooth manager", 251);
                 control(&mut rows, "Bluetooth settings", "Connected devices", "Bluetooth devices", 116);
-                for device in cache.bluetooth_devices.iter().flatten() { info(&mut rows, "Connected devices", device, "Bluetooth"); }
+                for device in cache.bluetooth_devices.iter().flatten() {
+                    let address = device.split_once(' ').map_or(device.as_str(), |(address, _)| address);
+                    rows.push(Entry::new("Connected devices", address, device, "Bluetooth", String::new(), vec![], RowAction::Details));
+                }
             }
             SettingsTab::Apps => {
                 for kind in [DefaultAppKind::Terminal, DefaultAppKind::Browser, DefaultAppKind::Photo, DefaultAppKind::Video] {
                     control(&mut rows, kind.label(), &format!("Default {}", kind.label()), "Default apps", 109);
                     for app in self.available_apps(kind) {
-                        rows.push(Entry::new(kind.label(), &app.name, &app.command, String::new(), vec![], RowAction::App(kind, app.command.clone())));
+                        rows.push(Entry::new(kind.label(), &app.command, &app.name, &app.command, String::new(), vec![], RowAction::App(kind)));
                     }
                 }
                 control(&mut rows, "App settings", "Terminal command", &s.terminal_command, 435);

@@ -6,12 +6,13 @@ use std::sync::Arc;
 pub(crate) enum RowAction {
     Details,
     Reveal(i32),
-    App(DefaultAppKind, String),
-    Wifi(String),
+    App(DefaultAppKind),
+    Wifi,
 }
 
 pub(crate) struct Entry {
     pub(crate) section: &'static str,
+    id: String,
     pub(crate) title: String,
     pub(crate) subtitle: String,
     pub(crate) right: String,
@@ -23,12 +24,17 @@ pub(crate) struct Entry {
 pub(crate) type Entries = Vec<Arc<Entry>>;
 
 impl Entry {
-    pub(crate) fn new(section: &'static str, title: impl Into<String>, subtitle: impl Into<String>,
+    pub(crate) fn new(section: &'static str, id: impl Into<String>, title: impl Into<String>, subtitle: impl Into<String>,
         right: String, notes: Vec<String>, action: RowAction) -> Arc<Self> {
         let title = title.into();
         let subtitle = subtitle.into();
         let searchable = [section, &title, &subtitle, &right, &notes.join(" ")].join(" ").to_lowercase();
-        Arc::new(Self { section, title, subtitle, right, notes, searchable, action })
+        Arc::new(Self { section, id: id.into(), title, subtitle, right, notes, searchable, action })
+    }
+
+    fn same_item(&self, other: &Self) -> bool {
+        self.section == other.section && self.id == other.id
+            && std::mem::discriminant(&self.action) == std::mem::discriminant(&other.action)
     }
 }
 
@@ -47,20 +53,20 @@ pub(crate) fn inventory_entries(data: startup_inventory::Inventory) -> Entries {
             let mut notes = vec![unit.description];
             if unit.listeners.is_empty() { notes.push(no_ports.to_owned()); }
             notes.extend(unit.listeners);
-            rows.push(Entry::new(name, title, status, right, notes, RowAction::Details));
+            rows.push(Entry::new(name, title.clone(), title, status, right, notes, RowAction::Details));
         }
-        for error in scope.errors { rows.push(Entry::new(name, error, "Inventory status", String::new(), vec![], RowAction::Details)); }
-        if empty { rows.push(Entry::new(name, "No services reported", "", String::new(), vec![], RowAction::Details)); }
+        for (probe, error) in scope.errors { rows.push(Entry::new(name, probe, error, "Inventory status", String::new(), vec![], RowAction::Details)); }
+        if empty { rows.push(Entry::new(name, "empty", "No services reported", "", String::new(), vec![], RowAction::Details)); }
     }
     if let Some(error) = data.listener_error {
-        rows.push(Entry::new("Listening endpoints", error, "", String::new(), vec![], RowAction::Details));
+        rows.push(Entry::new("Listening endpoints", "listener-probe", error, "", String::new(), vec![], RowAction::Details));
     }
     for endpoint in data.other_listeners {
-        rows.push(Entry::new("Other listening endpoints", "Unattributed listener", "No visible service owner",
+        rows.push(Entry::new("Other listening endpoints", endpoint.clone(), "Unattributed listener", "No visible service owner",
             endpoint.clone(), vec![endpoint], RowAction::Details));
     }
-    for app in data.apps {
-        rows.push(Entry::new("Desktop autostart apps", app, "Desktop entry", String::new(), vec![], RowAction::Details));
+    for (desktop_id, app) in data.apps {
+        rows.push(Entry::new("Desktop autostart apps", desktop_id, app, "Desktop entry", String::new(), vec![], RowAction::Details));
     }
     rows
 }
@@ -91,6 +97,7 @@ fn project(items: &[Arc<Entry>], query: &str) -> Vec<Line> {
 pub(crate) struct ListState {
     pub(crate) search_open: bool,
     pub(crate) query: String,
+    filter_changed: bool,
     lines: Vec<Line>,
     offset: usize,
     cursor: Option<usize>,
@@ -98,6 +105,60 @@ pub(crate) struct ListState {
     detail_lines: Vec<String>,
     detail_offset: usize,
     pub(crate) reveal_y: Option<i32>,
+}
+
+impl ListState {
+    fn replace_lines(&mut self, lines: Vec<Line>, view: Viewport) {
+        let previous = self.cursor;
+        let selected = previous.and_then(|index| self.lines.get(index));
+        self.cursor = match selected {
+            Some(Line::Item(old)) => lines.iter().position(|line| {
+                matches!(line, Line::Item(item) if item.same_item(old))
+            }),
+            _ => None,
+        };
+        let keep_visible = self.filter_changed || previous.is_some_and(|old| {
+            (self.offset..self.offset + view.rows).contains(&old)
+        });
+        if self.filter_changed {
+            self.offset = 0;
+            self.filter_changed = false;
+        }
+        if let Some(new) = self.cursor.filter(|_| keep_visible) {
+            self.offset = self.offset.min(new).max((new + 1).saturating_sub(view.rows.max(1)));
+        }
+        self.offset = self.offset.min(view.max_offset(lines.len()));
+        self.lines = lines;
+    }
+
+    fn navigate(&mut self, keysym: u32, view: Viewport) {
+        let n = self.lines.len();
+        let page = view.rows.max(1);
+        let anchor = self.cursor.unwrap_or(self.offset);
+        let target = match keysym {
+            0xff50 => 0, 0xff57 => n.saturating_sub(1),
+            0xff52 => anchor.saturating_sub(1), 0xff54 => if self.cursor.is_some() {anchor + 1} else {anchor},
+            0xff55 => anchor.saturating_sub(page), _ => anchor.saturating_add(page),
+        }.min(n.saturating_sub(1));
+        let down = matches!(keysym, 0xff50 | 0xff54 | 0xff56);
+        let before = (0..=target).rev().find(|i| matches!(self.lines.get(*i), Some(Line::Item(_))));
+        let after = (target..n).find(|i| matches!(self.lines.get(*i), Some(Line::Item(_))));
+        self.cursor = if down { after.or(before) } else { before.or(after) };
+        if let Some(pos) = self.cursor {
+            self.offset = self.offset.min(pos).max((pos + 1).saturating_sub(page)).min(view.max_offset(n));
+            if keysym == 0xff50 { self.offset = 0; }
+        }
+    }
+
+    // Pointer input supplies a painted row. Enter uses the current selection or the first result.
+    fn activate(&mut self, clicked: Option<usize>) -> Option<Arc<Entry>> {
+        let index = clicked.or(self.cursor).or_else(|| {
+            self.lines.iter().position(|line| matches!(line, Line::Item(_)))
+        })?;
+        let Line::Item(item) = self.lines.get(index)? else { return None; };
+        self.cursor = Some(index);
+        Some(item.clone())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -207,9 +268,11 @@ impl Aurora {
         let entries = if startup { None } else { Some(self.current_tab_entries()) };
         let items = entries.as_ref().or(self.settings_cache.startup.as_ref());
         let lines = items.map(|v| project(v, &state.query)).unwrap_or_default();
-        let offset = state.offset.min(view.max_offset(lines.len()));
-        let old_item = state.cursor.and_then(|i| state.lines.get(i)).and_then(|line| match line { Line::Item(e) => Some(e), _ => None });
-        let cursor = old_item.and_then(|old| lines.iter().position(|line| matches!(line, Line::Item(e) if e.section == old.section && e.title == old.title && e.subtitle == old.subtitle)));
+        self.settings.list.replace_lines(lines, view);
+        let state = &self.settings.list;
+        let lines = &state.lines;
+        let offset = state.offset;
+        let cursor = state.cursor;
         let count = lines.iter().filter(|line| matches!(line, Line::Item(_))).count();
         if startup && !state.search_open {
             c.draw_text(&self.regular, "Service state", sx + 14, 58, 12.0, MUTED);
@@ -250,9 +313,6 @@ impl Aurora {
             let footer = format!("{count} item{}  ·  {}–{} of {} rows", if count == 1 { "" } else { "s" }, offset + 1, (offset + view.rows).min(lines.len()), lines.len());
             c.draw_text(&self.regular, &footer, sx + 5, i32::from(c.height) - 22, 10.5, MUTED);
         }
-        self.settings.list.offset = offset;
-        self.settings.list.cursor = cursor;
-        self.settings.list.lines = lines;
     }
 
     pub(crate) fn draw_settings_search_button(&self, c: &mut Canvas) {
@@ -330,22 +390,20 @@ impl Aurora {
         self.redraw_settings()
     }
 
-    fn open_settings_row(&mut self, index: usize) -> AnyResult<()> {
-        let Some(Line::Item(item)) = self.settings.list.lines.get(index) else { return Ok(()); };
-        let entry = item.clone();
-        self.settings.list.cursor = Some(index);
+    fn open_settings_row(&mut self, clicked: Option<usize>) -> AnyResult<()> {
+        let Some(entry) = self.settings.list.activate(clicked) else { return Ok(()); };
         match &entry.action {
             RowAction::Details => {
                 self.settings.list.detail = Some(entry);
                 self.settings.list.detail_offset = 0;
             }
-            RowAction::Wifi(ssid) => {
+            RowAction::Wifi => {
                 self.settings.list = ListState::default();
-                return self.select_network_row(ssid);
+                return self.select_network_row(&entry.id);
             }
-            RowAction::App(kind, command) => {
+            RowAction::App(kind) => {
                 let apps = self.available_apps(*kind);
-                let Some(row) = apps.iter().position(|app| app.command == *command && app.name == entry.title) else { return self.redraw_settings(); };
+                let Some(row) = apps.iter().position(|app| app.command == entry.id) else { return self.redraw_settings(); };
                 let first = row.min(apps.len().saturating_sub(6));
                 self.settings.app_kind = *kind;
                 self.settings.scroll = first as i32 * 29;
@@ -381,8 +439,7 @@ impl Aurora {
         if self.settings.list.search_open && (55..98).contains(&y) {
             if (right - 36..right).contains(&x) {
                 self.settings.list.query.clear();
-                self.settings.list.cursor = None;
-                self.settings.list.offset = 0;
+                self.settings.list.filter_changed = true;
                 self.redraw_settings()?;
             }
             return Ok(true);
@@ -393,7 +450,7 @@ impl Aurora {
             self.settings.list.cursor = None;
             self.redraw_settings()?;
         } else if (sx..right - 12).contains(&x) {
-            if let Some(index) = view.hit(self.settings.list.offset, n, y) { self.open_settings_row(index)?; }
+            if let Some(index) = view.hit(self.settings.list.offset, n, y) { self.open_settings_row(Some(index))?; }
         }
         Ok(true)
     }
@@ -425,26 +482,9 @@ impl Aurora {
                 _ => return Ok(state.search_open),
             };
         } else if matches!(keysym, 0xff50 | 0xff57 | 0xff52 | 0xff54 | 0xff55 | 0xff56) {
-            let n = state.lines.len();
-            let page = view.rows.max(1);
-            let anchor = state.cursor.unwrap_or(state.offset);
-            let target = match keysym {
-                0xff50 => 0, 0xff57 => n.saturating_sub(1),
-                0xff52 => anchor.saturating_sub(1), 0xff54 => if state.cursor.is_some() {anchor + 1} else {anchor},
-                0xff55 => anchor.saturating_sub(page), _ => anchor.saturating_add(page),
-            }.min(n.saturating_sub(1));
-            let down = matches!(keysym, 0xff50 | 0xff54 | 0xff56);
-            let before = (0..=target).rev().find(|i| matches!(state.lines.get(*i), Some(Line::Item(_))));
-            let after = (target..n).find(|i| matches!(state.lines.get(*i), Some(Line::Item(_))));
-            state.cursor = if down { after.or(before) } else { before.or(after) };
-            if let Some(pos) = state.cursor {
-                state.offset = state.offset.min(pos).max((pos + 1).saturating_sub(page)).min(view.max_offset(n));
-                if keysym == 0xff50 { state.offset = 0; }
-            }
+            state.navigate(keysym, view);
         } else if keysym == 0xff0d {
-            if let Some(index) = state.cursor.or_else(|| state.lines.iter().position(|l| matches!(l, Line::Item(_)))) {
-                self.open_settings_row(index)?;
-            }
+            self.open_settings_row(None)?;
             return Ok(true);
         } else if state.search_open {
             match keysym {
@@ -457,8 +497,7 @@ impl Aurora {
                 }
                 _ => return Ok(true),
             }
-            state.cursor = None;
-            state.offset = 0;
+            state.filter_changed = true;
         } else { return Ok(false); }
         self.redraw_settings()?;
         Ok(true)
@@ -472,15 +511,77 @@ mod tests {
     fn filtered_hit_at_the_bottom_resolves_the_exact_identity() {
         let items: Entries = (0..47).map(|n| {
             let id = format!("{}-{n}", if n % 2 == 0 { "LAB" } else { "Elsewhere" });
-            Entry::new("Wi-Fi", id.clone(), "", String::new(), vec![], RowAction::Wifi(id))
+            Entry::new("Wi-Fi", id.clone(), id, "", String::new(), vec![], RowAction::Wifi)
         }).collect();
         let lines = project(&items, "lAb");
         let viewport = Viewport::new(115, 240, 39);
         assert_eq!(lines.len(), 25);
         let offset = viewport.max_offset(lines.len());
         let hit = viewport.hit(offset, lines.len(), 115 + 2 * 39 + 38).unwrap();
-        assert!(matches!(&lines[hit], Line::Item(row) if matches!(&row.action, RowAction::Wifi(id) if id == "LAB-46")));
+        assert!(matches!(&lines[hit], Line::Item(row) if matches!(row.action, RowAction::Wifi) && row.id == "LAB-46"));
         assert!(viewport.hit(offset, lines.len(), 115 + 3 * 39).is_none());
         assert!(project(&items, "no such SSID").is_empty());
     }
+    #[test]
+    fn enter_opens_the_third_endpoint_after_redraw_and_inventory_refresh() {
+        fn endpoints(addresses: &[&str]) -> Entries {
+            inventory_entries(startup_inventory::Inventory {
+                other_listeners: addresses.iter().map(|address| (*address).to_owned()).collect(),
+                ..Default::default()
+            })
+        }
+        let view = Viewport::new(0, 78, 39);
+        let tcp = "TCP 127.0.0.1:48131";
+        let tcp2 = "TCP 127.0.0.1:48132";
+        let udp = "UDP [::]:48133";
+        let first = endpoints(&[tcp, tcp2, udp]);
+        let mut state = ListState::default();
+        state.replace_lines(project(&first, "Unattributed"), view);
+        for key in [0xff50, 0xff54, 0xff54] {
+            state.navigate(key, view);
+            state.replace_lines(project(&first, "Unattributed"), view);
+        }
+        assert_eq!(state.activate(None).unwrap().right, udp);
+
+        let refreshed = endpoints(&[tcp2, udp, tcp]);
+        state.replace_lines(project(&refreshed, "4813"), view);
+        let detail = state.activate(None).unwrap();
+        assert_eq!(detail.right, udp);
+        assert_eq!(detail.notes, [udp]);
+    }
+
+    #[test]
+    fn service_selection_survives_status_changes_and_stays_in_its_scope() {
+        fn snapshot(system_status: &str) -> Entries {
+            let mut data = startup_inventory::Inventory::default();
+            for (scope, status) in [(&mut data.user, "active/running"), (&mut data.system, system_status)] {
+                scope.units.entry("qa-same.service".into()).or_default().runtime = status.into();
+            }
+            inventory_entries(data)
+        }
+        let view = Viewport::new(0, 156, 39);
+        let mut state = ListState::default();
+        state.replace_lines(project(&snapshot("active/running"), "qa-same"), view);
+        state.navigate(0xff57, view);
+        state.replace_lines(project(&snapshot("failed/failed"), "qa-same"), view);
+        let detail = state.activate(None).unwrap();
+        assert_eq!(detail.section, "System services");
+        assert_eq!(detail.id, "qa-same.service");
+        assert_eq!(detail.subtitle, "failed/failed");
+    }
+
+    #[test]
+    fn filtered_wifi_activation_preserves_the_exact_ssid() {
+        let rows: Entries = ["Cafe", " Cafe "].into_iter().map(|ssid| {
+            Entry::new("Wi-Fi networks", ssid, ssid, "", String::new(), vec![], RowAction::Wifi)
+        }).collect();
+        let view = Viewport::new(0, 156, 39);
+        let mut state = ListState::default();
+        state.replace_lines(project(&rows, ""), view);
+        state.navigate(0xff57, view);
+        state.filter_changed = true;
+        state.replace_lines(project(&rows, "cafe"), view);
+        assert_eq!(state.activate(None).unwrap().id, " Cafe ");
+    }
+
 }

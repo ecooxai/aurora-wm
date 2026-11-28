@@ -10,13 +10,13 @@ pub(crate) struct Inventory {
     pub(crate) system: ServiceScope,
     pub(crate) other_listeners: Vec<String>,
     pub(crate) listener_error: Option<String>,
-    pub(crate) apps: Vec<String>,
+    pub(crate) apps: Vec<(String, String)>,
 }
 
 #[derive(Default)]
 pub(crate) struct ServiceScope {
     pub(crate) units: BTreeMap<String, Unit>,
-    pub(crate) errors: Vec<String>,
+    pub(crate) errors: Vec<(&'static str, String)>,
 }
 
 #[derive(Default)]
@@ -61,15 +61,15 @@ fn list_scope(user: bool) -> ServiceScope {
     let mut data = ServiceScope::default();
     match ctl(&["list-units", "--all", "--type=service"]) {
         Ok(text) => data.add_loaded(&text),
-        Err(e) => data.errors.push(format!("Runtime states unavailable · {e}")),
+        Err(e) => data.errors.push(("list-units", format!("Runtime states unavailable · {e}"))),
     }
     match ctl(&["list-unit-files", "--type=service"]) {
         Ok(text) => data.add_files(&text),
-        Err(e) => data.errors.push(format!("Installed unit files unavailable · {e}")),
+        Err(e) => data.errors.push(("list-unit-files", format!("Installed unit files unavailable · {e}"))),
     }
     match ctl(&["list-sockets", "--show-types"]) {
         Ok(text) => data.add_sockets(&text),
-        Err(e) => data.errors.push(format!("Socket activation unavailable · {e}")),
+        Err(e) => data.errors.push(("list-sockets", format!("Socket activation unavailable · {e}"))),
     }
     data
 }

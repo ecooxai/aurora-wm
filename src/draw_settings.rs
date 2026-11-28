@@ -1517,7 +1517,6 @@ pub(crate) const DISPLAY_PAGE_ROWS: usize = 7;
 /// Display tab geometry shared by drawing and hit testing.
 pub(crate) struct DisplayLayout {
     pub(crate) card_w: i32,
-    pub(crate) right: i32,
     pub(crate) dd_x: i32,
     pub(crate) dd_y: i32,
     pub(crate) dd_w: i32,
@@ -1558,7 +1557,6 @@ impl DisplayLayout {
         let seg_w = 280.min(right - (sx + 16 + 96)).max(5 * 34);
         Self {
             card_w: width - sx - 24,
-            right,
             dd_x,
             dd_y: 98,
             dd_w: (right - dd_x).max(140),
