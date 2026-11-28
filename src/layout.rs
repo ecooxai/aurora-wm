@@ -70,11 +70,7 @@ impl Aurora {
         }
         self.screen_width = geom.width;
         self.screen_height = geom.height;
-        self.display_modes =
-            read_display_modes(&self.display, self.screen_width, self.screen_height);
-        if let Some(current) = self.display_modes.iter().position(|mode| mode.current) {
-            self.settings.selected_mode = current;
-        }
+        self.refresh_outputs_at = Some(Instant::now() + Duration::from_millis(100));
         self.wallpaper_cache = vec![None; WALLPAPERS.len()];
         self.wallpaper_pixels = std::sync::Arc::new(render_wallpaper_pixels(
             WALLPAPERS[self.wallpaper_index].bytes,
@@ -259,16 +255,15 @@ impl Aurora {
     }
 
     pub(crate) fn raise_chrome(&self) -> AnyResult<()> {
-        // Keep the dock above app windows at all times so nothing can cover it (a covering
-        // window would otherwise leave the dock area unpainted / black without a compositor).
-        self.conn.configure_window(
-            self.ui.dock,
-            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-        )?;
-        self.conn.configure_window(
-            self.ui.topbar,
-            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-        )?;
+        let fullscreen = self.front_fullscreen();
+        for (window, above) in [(self.ui.dock, fullscreen.is_none()), (self.ui.topbar, self.topbar_revealed())] {
+            let stack = if let Some((_, frame)) = fullscreen.filter(|_| !above) {
+                ConfigureWindowAux::new().sibling(frame).stack_mode(StackMode::BELOW)
+            } else {
+                ConfigureWindowAux::new().stack_mode(StackMode::ABOVE)
+            };
+            self.conn.configure_window(window, &stack)?;
+        }
         if self.app_menu_visible {
             self.conn.configure_window(
                 self.ui.app_menu,
@@ -748,6 +743,7 @@ impl Aurora {
             || window == self.ui.dock_more_menu
             || window == self.ui.title_menu
             || window == self.ui.hold_menu
+            || window == self.ui.welcome
             || window == self.ui.confirm_dialog
             || window == self.ui.tooltip
             || self.ui.media.contains(&window)

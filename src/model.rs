@@ -85,6 +85,7 @@ pub(crate) struct WallpaperAsset {
 
 #[derive(Clone)]
 pub(crate) struct DisplayMode {
+    pub(crate) randr_id: u32,
     pub(crate) output: Option<String>,
     pub(crate) width: u16,
     pub(crate) height: u16,
@@ -95,14 +96,25 @@ pub(crate) struct DisplayMode {
 impl DisplayMode {
     pub(crate) fn label(&self) -> String {
         match self.refresh {
-            Some(rate) => format!("{}x{}  {:.0} Hz", self.width, self.height, rate),
+            Some(rate) => format!("{}x{}  {rate:.2} Hz", self.width, self.height),
             None => format!("{}x{}", self.width, self.height),
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AudioBackend { Pulse, WirePlumber }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AudioTarget {
+    Pulse(String),
+    WirePlumber(String),
+    Alsa { card: String, control: String, min: i64, max: i64 },
+}
+
 #[derive(Clone)]
 pub(crate) struct AudioDevice {
+    pub(crate) backend: AudioBackend,
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) label: String,
@@ -113,6 +125,15 @@ pub(crate) struct AudioDevice {
 pub(crate) enum AudioDeviceKind {
     Output,
     Input,
+}
+
+impl AudioDevice {
+    pub(crate) fn target(&self) -> AudioTarget {
+        match self.backend {
+            AudioBackend::Pulse => AudioTarget::Pulse(self.name.clone()),
+            AudioBackend::WirePlumber => AudioTarget::WirePlumber(self.id.clone()),
+        }
+    }
 }
 
 impl AudioDeviceKind {
@@ -253,6 +274,7 @@ pub(crate) struct SettingsState {
     pub(crate) auto_power_saver_editing: bool,
     pub(crate) auto_power_saver_slider_dragging: bool,
     pub(crate) selected_mode: usize,
+    pub(crate) display_page: usize,
     pub(crate) scroll: i32,
     pub(crate) app_kind: DefaultAppKind,
     pub(crate) terminal_command: String,
@@ -323,6 +345,7 @@ impl Default for SettingsState {
             auto_power_saver_editing: false,
             auto_power_saver_slider_dragging: false,
             selected_mode: 0,
+            display_page: 0,
             scroll: 0,
             app_kind: DefaultAppKind::Terminal,
             terminal_command: read_app_command(DefaultAppKind::Terminal),
@@ -515,6 +538,7 @@ pub(crate) struct UiWindows {
     pub(crate) hold_menu: Window,
     pub(crate) title_menu: Window,
     pub(crate) confirm_dialog: Window,
+    pub(crate) welcome: Window,
     pub(crate) tooltip: Window,
 }
 
@@ -1073,6 +1097,8 @@ pub(crate) struct WifiRefreshResult {
 #[derive(Default)]
 pub(crate) struct SettingsDataCache {
     pub(crate) audio_volume: Option<Option<u8>>,
+    pub(crate) audio_muted: bool,
+    pub(crate) audio_target: Option<AudioTarget>,
     pub(crate) audio_outputs: Option<Vec<AudioDevice>>,
     pub(crate) audio_inputs: Option<Vec<AudioDevice>>,
     pub(crate) network_details: Option<Vec<String>>,
@@ -1083,8 +1109,18 @@ pub(crate) struct SettingsDataCache {
 
 /// Message from a settings background-loader thread.
 pub(crate) enum SettingsData {
+    Brightness { version: u64, result: Result<u8, String> },
+    AudioApplied { version: u64, status: Result<String, String> },
+    Displays {
+        brightness_version: u64,
+        outputs: Result<Vec<crate::outputs::Output>, String>,
+        status: Option<String>,
+    },
     Audio {
+        version: u64,
+        target: Option<AudioTarget>,
         volume: Option<u8>,
+        muted: bool,
         outputs: Vec<AudioDevice>,
         inputs: Vec<AudioDevice>,
     },
@@ -1100,6 +1136,7 @@ pub(crate) mod settings_pending {
     pub(crate) const BLUETOOTH: u8 = 4;
     pub(crate) const AUTOSTART: u8 = 8;
     pub(crate) const GPU: u8 = 16;
+    pub(crate) const DISPLAYS: u8 = 32;
 }
 
 pub(crate) struct Aurora {
@@ -1120,6 +1157,18 @@ pub(crate) struct Aurora {
     pub(crate) compositor_active: bool,
     /// Screen-sleep is active (X screensaver blanked, backlight off).
     pub(crate) screen_asleep: bool,
+    pub(crate) panel_seat: Option<crate::panel::PanelSeat>,
+    pub(crate) sleeping_panel: crate::panel::PanelSleep,
+    pub(crate) panel_gate: std::sync::Arc<std::sync::Mutex<()>>,
+    pub(crate) brightness_writes: crate::levels::Writes,
+    pub(crate) audio_queue: crate::audio_queue::AudioQueue,
+    pub(crate) outputs: Vec<crate::outputs::Output>,
+    pub(crate) output_name: Option<String>,
+    pub(crate) refresh_outputs_at: Option<Instant>,
+    pub(crate) output_failures: u32,
+    pub(crate) queued_output: Option<(String, DisplayMode, Option<crate::outputs::Layout>)>,
+    pub(crate) fullscreen_gesture: crate::welcome::FullscreenGesture,
+    pub(crate) welcome_visible: bool,
     /// Black full-screen cover shown while asleep (eats the wake tap).
     pub(crate) sleep_cover: Option<Window>,
     pub(crate) shape_supported: bool,

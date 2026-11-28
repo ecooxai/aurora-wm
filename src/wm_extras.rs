@@ -433,7 +433,9 @@ impl Aurora {
         self.publish_net_wm_state(&info)?;
         self.send_synthetic_configure(&info)?;
         if info.fullscreen {
-            // A fullscreen window covers the WM chrome by design.
+            if self.client_on_active_workspace(&info) { self.active_client = Some(client); }
+            self.fullscreen_gesture = Default::default();
+            // A fullscreen window covers the WM chrome until a top-edge gesture.
             self.conn.configure_window(
                 info.frame,
                 &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
@@ -1123,6 +1125,7 @@ impl Aurora {
                 (TITLE_MENU_ROW_H * TITLE_MENU_ITEMS as i32 + 14) as u16,
             ),
             (self.ui.confirm_dialog, CONFIRM_W, CONFIRM_H),
+            (self.ui.welcome, 1, 1),
         ] {
             self.conn.create_window(
                 self.depth,
@@ -1257,46 +1260,5 @@ impl Aurora {
             self.redraw_settings()?;
         }
         Ok(())
-    }
-
-    // -------------------------------------------------------------- brightness
-
-    /// Apply brightness through the hardware backlight when available,
-    /// falling back to xrandr's software gamma.
-    pub(crate) fn apply_brightness_all(&self, percent: u8) -> Result<(), String> {
-        let percent = percent.clamp(10, 100);
-        // Write the backlight directly (the session user is in group video);
-        // brightnessctl only when sysfs is not writable.
-        let mut wrote = false;
-        if let Ok(entries) = fs::read_dir("/sys/class/backlight") {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(max) = fs::read_to_string(path.join("max_brightness"))
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                else {
-                    continue;
-                };
-                // Perceptual curve: equal slider steps look like equal changes.
-                let frac = f64::from(percent) / 100.0;
-                let level = ((max as f64) * (0.03 + 0.97 * frac * frac)).round().max(1.0) as u64;
-                if fs::write(path.join("brightness"), format!("{level}\n")).is_ok() {
-                    wrote = true;
-                }
-            }
-        }
-        if wrote {
-            return Ok(());
-        }
-        let has_backlight = fs::read_dir("/sys/class/backlight")
-            .map(|mut entries| entries.next().is_some())
-            .unwrap_or(false);
-        if has_backlight && command_exists("brightnessctl") {
-            let mut cmd = Command::new("brightnessctl");
-            cmd.args(["set", &format!("{percent}%")]);
-            spawn_detached(cmd);
-            return Ok(());
-        }
-        apply_xrandr_brightness(&self.display, self.current_display_output(), percent)
     }
 }

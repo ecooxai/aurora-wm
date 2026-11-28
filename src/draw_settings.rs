@@ -141,15 +141,24 @@ impl Aurora {
         let sx = SIDEBAR_WIDTH + 24;
         let l = DisplayLayout::new(i32::from(c.width));
         c.draw_text(&self.bold, "Display", sx, 22, 24.0, INK);
-        c.draw_text(
-            &self.regular,
-            "Resolution, rotation, brightness, and idle sleep.",
-            sx,
-            54,
-            13.0,
-            MUTED,
-        );
-
+        let external = self.current_external_layout().is_some();
+        let output_w = l.output_w();
+        let name = self.current_display_output().unwrap_or("No connected output");
+        c.draw_round_rect(sx, 51, output_w, 30, 8, Color::rgb(226, 240, 245));
+        let suffix = if self.outputs.len() > 1 { "  ›" } else { "" };
+        let name = compact(name, ((output_w - 60) / 7).max(5) as usize);
+        c.draw_text(&self.bold, &format!("Output  {name}{suffix}"), sx + 9, 58, 12.5, INK);
+        if external {
+            let actual = self.current_display_output().and_then(|n| crate::outputs::layout(&self.outputs, n));
+            for (i, layout, label) in [(0, crate::outputs::Layout::Extend, "Extend"), (1, crate::outputs::Layout::Mirror, "Mirror")] {
+                let (x, w) = l.layout_button(i);
+                let fill = if actual == Some(layout) { Color::rgb(171, 233, 216) } else { Color::rgb(232, 240, 243) };
+                c.draw_round_rect(x, 51, w, 30, 8, fill);
+                c.draw_text_center(&self.bold, label, x + w / 2, 58, 12.5, INK);
+            }
+        } else if self.outputs.len() > 1 {
+            c.draw_text(&self.regular, "Main display", sx + output_w + 12, 58, 12.0, MUTED);
+        }
         // Resolution: the panel's real modes (xrandr). Scale below it is GTK's
         // GDK_SCALE (1, 2 or 3); scale does not change the panel mode.
         draw_card(c, sx, 86, l.card_w, 0);
@@ -167,10 +176,10 @@ impl Aurora {
         let selected_mode = self.display_modes.get(self.settings.selected_mode);
         let shown = selected_mode
             .map(|m| format!("{} × {}", m.width, m.height))
-            .unwrap_or_else(|| format!("{native_w} × {native_h}"));
+            .unwrap_or_else(|| "Unavailable".to_owned());
         c.draw_text(&self.bold, &shown, l.dd_x + 12, l.dd_y + 7, 13.0, INK);
         if let Some(rate) = selected_mode.and_then(|m| m.refresh) {
-            c.draw_text_right(&self.regular, &format!("{rate:.0} Hz"), l.dd_x + l.dd_w - 30, l.dd_y + 8, 12.0, MUTED);
+            c.draw_text_right(&self.regular, &format!("{rate:.2} Hz"), l.dd_x + l.dd_w - 30, l.dd_y + 8, 12.0, MUTED);
         }
         draw_chevron(c, l.dd_x + l.dd_w - 16, l.dd_y + l.dd_h / 2, open, SOFT_INK);
 
@@ -275,10 +284,10 @@ impl Aurora {
             .get(self.settings.selected_mode)
             .and_then(|m| m.refresh)
             .unwrap_or(60.0);
-        c.draw_text(&self.bold, &format!("{refresh:.0} Hz"), sx + 16, l.refresh_y + 22, 12.0, MINT_DARK);
+        c.draw_text(&self.bold, &format!("{refresh:.2} Hz"), sx + 16, l.refresh_y + 22, 12.0, MINT_DARK);
         c.draw_text(
             &self.regular,
-            &format!("native {native_w}×{native_h}"),
+            &format!("desktop {native_w}×{native_h}"),
             sx + 60,
             l.refresh_y + 23,
             11.0,
@@ -345,27 +354,46 @@ impl Aurora {
         c.draw_text_center(&self.bold, "+", l.plus_x + 14, l.sleep_y + 2, 18.0, MINT_DARK);
 
         if let Some(status) = self.settings.display_status.as_deref() {
-            c.draw_text(&self.regular, &compact(status, 60), sx + 16, l.status_y, 11.0, BLUE);
+            let mut line = String::new();
+            let mut y = l.status_y;
+            for word in status.split_whitespace() {
+                let next = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
+                if !line.is_empty() && measure_text(&self.regular, &next, 11.5) > l.card_w - 26 {
+                    c.draw_text(&self.regular, &line, sx + 12, y, 11.5, BLUE);
+                    y += 15;
+                    line = word.to_owned();
+                } else { line = next; }
+            }
+            c.draw_text(&self.regular, &line, sx + 12, y, 11.5, BLUE);
         }
 
         // The open list floats over the cards below the button: the panel's modes.
         if open {
-            let (lx, ly, lw, lh) = l.list_rect(self.display_modes.len());
+            let start = self.settings.display_page * DISPLAY_PAGE_ROWS;
+            let rows = self.display_modes.len().saturating_sub(start).min(DISPLAY_PAGE_ROWS);
+            let paged = self.display_modes.len() > DISPLAY_PAGE_ROWS;
+            let (lx, ly, lw, lh) = l.list_rect(rows + usize::from(paged));
             c.draw_round_rect(lx - 1, ly - 1, lw + 2, lh + 4, 11, Color::rgba(40, 60, 80, 40));
             c.draw_round_rect(lx, ly, lw, lh, 10, Color::rgb(250, 253, 255));
-            for (idx, mode) in self.display_modes.iter().enumerate() {
-                let ry = l.list_row_y(idx);
+            if paged {
+                let y = l.list_row_y(rows);
+                c.draw_text(&self.bold, "‹ Previous", lx + 12, y + 5, 12.0, MINT_DARK);
+                c.draw_text_right(&self.bold, "Next ›", lx + lw - 12, y + 5, 12.0, MINT_DARK);
+            }
+            for (row, mode) in self.display_modes.iter().skip(start).take(rows).enumerate() {
+                let idx = start + row;
+                let ry = l.list_row_y(row);
                 let selected = idx == self.settings.selected_mode;
                 if selected {
                     c.draw_round_rect(lx + 4, ry, lw - 8, DISPLAY_LIST_ROW_H - 2, 7, Color::rgba(116, 213, 198, 90));
                 }
                 let color = if selected { MINT_DARK } else { INK };
                 c.draw_text(&self.regular, &format!("{} × {}", mode.width, mode.height), lx + 12, ry + 5, 12.5, color);
-                if mode.width == native_w && mode.height == native_h {
-                    c.draw_text(&self.regular, "panel native", lx + 104, ry + 6, 11.0, MUTED);
+                if mode.current {
+                    c.draw_text(&self.regular, "active", lx + 104, ry + 6, 11.0, MUTED);
                 }
                 if let Some(rate) = mode.refresh {
-                    c.draw_text_right(&self.regular, &format!("{rate:.0} Hz"), lx + lw - 12, ry + 6, 11.0, if selected { MINT_DARK } else { MUTED });
+                    c.draw_text_right(&self.regular, &format!("{rate:.2} Hz"), lx + lw - 12, ry + 6, 11.0, if selected { MINT_DARK } else { MUTED });
                 }
             }
         }
@@ -752,7 +780,7 @@ impl Aurora {
         );
         c.draw_text(
             &self.regular,
-            &volume.map(|pct| format!("{pct}%")).unwrap_or_else(|| {
+            &volume.map(|pct| if self.settings_cache.audio_muted { format!("{pct}% · muted") } else { format!("{pct}%") }).unwrap_or_else(|| {
                 if loaded {
                     "unavailable".to_string()
                 } else {
@@ -1528,6 +1556,8 @@ pub(crate) fn multitask_icon_items(icons: TopbarIcons) -> [(&'static str, bool);
     ]
 }
 
+pub(crate) const DISPLAY_PAGE_ROWS: usize = 7;
+
 /// Display tab geometry shared by drawing and hit testing.
 pub(crate) struct DisplayLayout {
     pub(crate) card_w: i32,
@@ -1601,6 +1631,14 @@ impl DisplayLayout {
             plus_x: right - 28,
             status_y: 452,
         }
+    }
+
+    pub(crate) fn output_w(&self) -> i32 {
+        self.card_w - 145
+    }
+
+    pub(crate) fn layout_button(&self, i: i32) -> (i32, i32) {
+        (SIDEBAR_WIDTH + 24 + self.output_w() + 7 + i * 69, 64)
     }
 
     /// The open resolution list: one row per panel mode.

@@ -62,133 +62,6 @@ use crate::textutil::*;
 use crate::procutil::*;
 use crate::files::*;
 
-pub(crate) fn read_display_modes(display: &str, current_width: u16, current_height: u16) -> Vec<DisplayMode> {
-    let mut modes = Vec::new();
-    if let Ok(output) = Command::new("xrandr")
-        .env("DISPLAY", display)
-        .arg("--query")
-        .output()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut current_output: Option<String> = None;
-        for line in text.lines() {
-            if !line.chars().next().is_some_and(char::is_whitespace) {
-                let mut parts = line.split_whitespace();
-                let Some(name) = parts.next() else {
-                    continue;
-                };
-                current_output = parts
-                    .next()
-                    .is_some_and(|state| state == "connected")
-                    .then(|| name.to_string());
-                continue;
-            }
-            let trimmed = line.trim_start();
-            let Some(first) = trimmed.split_whitespace().next() else {
-                continue;
-            };
-            let Some((w, h)) = first.split_once('x') else {
-                continue;
-            };
-            let (Ok(width), Ok(height)) = (w.parse::<u16>(), h.parse::<u16>()) else {
-                continue;
-            };
-            let tokens = trimmed.split_whitespace().collect::<Vec<_>>();
-            let current = tokens.iter().any(|token| token.contains('*'));
-            let refresh = tokens
-                .iter()
-                .skip(1)
-                .find_map(|token| token.trim_end_matches(['*', '+']).parse::<f32>().ok())
-                .filter(|rate| *rate >= 1.0);
-            let output_name = current_output.clone();
-            if !modes.iter().any(|m: &DisplayMode| {
-                m.output == output_name && m.width == width && m.height == height
-            }) {
-                modes.push(DisplayMode {
-                    output: output_name,
-                    width,
-                    height,
-                    refresh,
-                    current,
-                });
-            }
-        }
-    }
-    if !modes.iter().any(|mode| mode.current) {
-        for mode in &mut modes {
-            mode.current = mode.width == current_width && mode.height == current_height;
-        }
-    }
-    modes.sort_by(|a, b| {
-        b.current.cmp(&a.current).then_with(|| {
-            (u32::from(b.width) * u32::from(b.height))
-                .cmp(&(u32::from(a.width) * u32::from(a.height)))
-        })
-    });
-    if modes.is_empty() {
-        modes.push(DisplayMode {
-            output: None,
-            width: current_width,
-            height: current_height,
-            refresh: Some(60.0),
-            current: true,
-        });
-        modes.push(DisplayMode {
-            output: None,
-            width: 1366,
-            height: 768,
-            refresh: Some(60.0),
-            current: false,
-        });
-        modes.push(DisplayMode {
-            output: None,
-            width: 1600,
-            height: 900,
-            refresh: Some(60.0),
-            current: false,
-        });
-        modes.push(DisplayMode {
-            output: None,
-            width: 1920,
-            height: 1080,
-            refresh: Some(60.0),
-            current: false,
-        });
-    }
-    modes
-}
-
-pub(crate) fn apply_xrandr_mode(display: &str, mode: &DisplayMode) -> Result<(), String> {
-    let size = format!("{}x{}", mode.width, mode.height);
-    if let Some(output) = mode.output.as_deref() {
-        let mut cmd = Command::new("xrandr");
-        cmd.env("DISPLAY", display)
-            .args(["--output", output, "--mode", &size]);
-        if let Some(rate) = mode.refresh {
-            cmd.args(["--rate", &format!("{rate:.2}")]);
-        }
-        if command_status_success(&mut cmd) {
-            return Ok(());
-        }
-
-        let mut without_rate = Command::new("xrandr");
-        without_rate
-            .env("DISPLAY", display)
-            .args(["--output", output, "--mode", &size]);
-        if command_status_success(&mut without_rate) {
-            return Ok(());
-        }
-    }
-
-    let mut by_size = Command::new("xrandr");
-    by_size.env("DISPLAY", display).args(["-s", &size]);
-    if command_status_success(&mut by_size) {
-        return Ok(());
-    }
-
-    Err(format!("Could not switch to {size} with xrandr"))
-}
-
 pub(crate) fn apply_xrandr_brightness(
     display: &str,
     output: Option<&str>,
@@ -203,7 +76,7 @@ pub(crate) fn apply_xrandr_brightness(
             "--brightness",
             &format!("{brightness:.2}"),
         ]);
-        if command_status_success(&mut cmd) {
+        if control_output(&mut cmd).is_some_and(|o| o.status.success()) {
             return Ok(());
         }
         return Err(format!("Could not set brightness for {output}"));
@@ -632,6 +505,7 @@ pub(crate) fn read_pactl_audio_devices(kind: AudioDeviceKind, default_name: Opti
             };
             let is_default = default_name.is_some_and(|default| default == name || default == id);
             devices.push(AudioDevice {
+                backend: AudioBackend::Pulse,
                 id: id.clone(),
                 name: name.clone(),
                 label: display,
@@ -679,6 +553,7 @@ pub(crate) fn read_pactl_short_audio_devices(
             let name = parts.next()?.to_string();
             let is_default = default_name.is_some_and(|default| default == name || default == id);
             Some(AudioDevice {
+                backend: AudioBackend::Pulse,
                 id,
                 label: prettify_audio_name(&name),
                 name,
@@ -748,6 +623,7 @@ pub(crate) fn read_wpctl_audio_devices(kind: AudioDeviceKind) -> Vec<AudioDevice
             continue;
         }
         devices.push(AudioDevice {
+            backend: AudioBackend::WirePlumber,
             id: id.to_string(),
             name: id.to_string(),
             label: label.to_string(),
@@ -765,26 +641,80 @@ pub(crate) fn prettify_audio_name(name: &str) -> String {
         .replace(['_', '.'], " ")
 }
 
-pub(crate) fn read_audio_volume_percent() -> Option<u8> {
-    if let Some(output) = pulse_command_output("pactl", &["get-sink-volume", "@DEFAULT_SINK@"]) {
+struct AlsaLevel {
+    min: i64,
+    max: i64,
+    current: i64,
+    muted: bool,
+}
+
+fn alsa_level(text: &str) -> Option<AlsaLevel> {
+    let mut range = text.lines().find_map(|l| l.trim().strip_prefix("Limits: Playback "))?.split_whitespace();
+    let min: i64 = range.next()?.parse().ok()?;
+    if range.next()? != "-" { return None; }
+    let max: i64 = range.next()?.parse().ok()?;
+    if max <= min { return None; }
+    let channels: Vec<_> = text.lines().filter_map(|line| {
+        let (channel, raw) = line.trim().split_once(": Playback ")?;
+        if matches!(channel, "Limits" | "Capabilities" | "Playback channels") { return None; }
+        let raw = raw.trim();
+        if !raw.contains('[') { return None; }
+        let value: i64 = raw.split_whitespace().next()?.parse().ok()?;
+        Some((value.clamp(min, max), raw.contains("[off]")))
+    }).collect();
+    let current = channels.iter().map(|(n, _)| n).sum::<i64>().checked_div(channels.len() as i64)?;
+    Some(AlsaLevel { min, max, current, muted: channels.iter().all(|(_, off)| *off) })
+}
+
+fn read_alsa_mixer() -> Option<(AudioTarget, AlsaLevel)> {
+    let info = control_output(Command::new("amixer").arg("info"))?;
+    if !info.status.success() { return None; }
+    let text = String::from_utf8_lossy(&info.stdout);
+    let id = text.lines().find(|line| line.starts_with("Card "))?.split('\'').nth(1)?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') { return None; }
+    // Resolve "default" once; future writes name this exact ALSA card and control.
+    let card = format!("hw:{id}");
+    for name in ["Master", "Speaker", "PCM"] {
+        let output = control_output(Command::new("amixer").args(["-D", &card, "sget", name]))?;
         if output.status.success() {
-            if let Some(percent) = parse_first_percent(&String::from_utf8_lossy(&output.stdout)) {
-                return Some(percent);
-            }
-        }
-    }
-    if let Some(output) = pulse_command_output("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"]) {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            if let Some(value) = text
-                .split_whitespace()
-                .find_map(|token| token.parse::<f32>().ok())
-            {
-                return Some((value * 100.0).round().clamp(0.0, 100.0) as u8);
+            if let Some(level) = alsa_level(&String::from_utf8_lossy(&output.stdout)) {
+                let target = AudioTarget::Alsa { card, control: name.into(), min: level.min, max: level.max };
+                return Some((target, level));
             }
         }
     }
     None
+}
+
+/// Read the volume and mute status of the named sink. ALSA exposes a native
+/// integer range; Pulse and WirePlumber use 100% and 1.0 respectively.
+pub(crate) fn read_audio_level(device: Option<&AudioDevice>) -> (Option<AudioTarget>, Option<u8>, bool) {
+    if let Some(device) = device {
+        let target = device.target();
+        let (level, muted) = match &target {
+            AudioTarget::Pulse(name) => {
+                let value = pulse_command_output("pactl", &["get-sink-volume", name])
+                    .filter(|o| o.status.success()).and_then(|o| parse_first_percent(&String::from_utf8_lossy(&o.stdout)));
+                let muted = pulse_command_output("pactl", &["get-sink-mute", name])
+                    .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim().ends_with("yes"));
+                (value, muted)
+            }
+            AudioTarget::WirePlumber(id) => {
+                let text = pulse_command_output("wpctl", &["get-volume", id]).filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+                let value = text.split_whitespace().find_map(|t| t.parse::<f32>().ok())
+                    .map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8);
+                (value, text.contains("[MUTED]"))
+            }
+            AudioTarget::Alsa { .. } => unreachable!(),
+        };
+        return (Some(target), level, muted);
+    }
+    if let Some((target, level)) = read_alsa_mixer() {
+        let percent = ((level.current - level.min) * 100 + (level.max - level.min) / 2) / (level.max - level.min);
+        return (Some(target), Some(percent.clamp(0, 100) as u8), level.muted);
+    }
+    (None, None, false)
 }
 
 pub(crate) fn parse_first_percent(text: &str) -> Option<u8> {
@@ -798,82 +728,58 @@ pub(crate) fn parse_first_percent(text: &str) -> Option<u8> {
     })
 }
 
-pub(crate) fn set_audio_volume_percent(percent: u8) -> Result<(), String> {
-    let percent = percent.min(100);
-    let pactl_percent = format!("{percent}%");
-    let mut pactl = Command::new("pactl");
-    pactl.args(["set-sink-volume", "@DEFAULT_SINK@", &pactl_percent]);
-    apply_pulse_env_defaults(&mut pactl);
-    if command_status_success(&mut pactl) {
-        let mut unmute = Command::new("pactl");
-        unmute.args(["set-sink-mute", "@DEFAULT_SINK@", "0"]);
-        apply_pulse_env_defaults(&mut unmute);
-        let _ = command_status_success(&mut unmute);
-        return Ok(());
-    }
-
-    let wpctl_value = format!("{:.2}", f32::from(percent) / 100.0);
-    let mut wpctl = Command::new("wpctl");
-    wpctl.args(["set-volume", "@DEFAULT_AUDIO_SINK@", &wpctl_value]);
-    apply_pulse_env_defaults(&mut wpctl);
-    if command_status_success(&mut wpctl) {
-        let mut unmute = Command::new("wpctl");
-        unmute.args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"]);
-        apply_pulse_env_defaults(&mut unmute);
-        let _ = command_status_success(&mut unmute);
-        return Ok(());
-    }
-
-    let mut amixer = Command::new("amixer");
-    amixer.args(["-D", "pulse", "sset", "Master", &pactl_percent]);
-    if command_status_success(&mut amixer) {
-        return Ok(());
-    }
-
-    Err("Could not set audio volume".to_string())
+fn audio_command(program: &str, args: &[&str]) -> bool {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    apply_pulse_env_defaults(&mut cmd);
+    control_output(&mut cmd).is_some_and(|o| o.status.success())
 }
 
-pub(crate) fn set_default_audio_device(kind: AudioDeviceKind, device: &AudioDevice) -> Result<(), String> {
-    let mut pactl = Command::new("pactl");
-    pactl.args([kind.pactl_set_default_command(), &device.name]);
-    apply_pulse_env_defaults(&mut pactl);
-    if command_status_success(&mut pactl) {
-        move_current_audio_streams(kind, &device.name);
-        return Ok(());
-    }
+pub(crate) fn set_audio_volume_percent(target: &AudioTarget, percent: u8, current: &impl Fn() -> bool) -> Result<(), String> {
+    set_target_volume_with(target, percent, current, audio_command)
+}
 
-    if !device.id.is_empty() {
-        let mut wpctl = Command::new("wpctl");
-        wpctl.args(["set-default", &device.id]);
-        apply_pulse_env_defaults(&mut wpctl);
-        if command_status_success(&mut wpctl) {
-            return Ok(());
+fn set_target_volume_with(
+    target: &AudioTarget, percent: u8, current: &impl Fn() -> bool, mut run: impl FnMut(&str, &[&str]) -> bool,
+) -> Result<(), String> {
+    if !current() { return Err("Volume selection changed.".into()); }
+    let percent = percent.min(100);
+    // Exactly one matching backend can write this endpoint, without a default-device alias.
+    let ok = match target {
+        AudioTarget::Pulse(name) => run("pactl", &["set-sink-volume", name, &format!("{percent}%")]),
+        AudioTarget::WirePlumber(id) => run("wpctl", &["set-volume", id, &format!("{:.2}", f32::from(percent) / 100.0)]),
+        AudioTarget::Alsa { card, control, min, max } => {
+            let raw = min + ((max - min) * i64::from(percent) + 50) / 100;
+            run("amixer", &["-D", card, "sset", control, "playback", &raw.to_string()])
+        }
+    };
+    if ok { Ok(()) } else { Err("Could not adjust the selected audio output.".into()) }
+}
+
+pub(crate) fn set_default_audio_device(kind: AudioDeviceKind, device: &AudioDevice, current: &impl Fn() -> bool) -> Result<(), String> {
+    if !current() { return Err("Audio device selection changed.".into()); }
+    let ok = match device.backend {
+        AudioBackend::Pulse => audio_command("pactl", &[kind.pactl_set_default_command(), &device.name]),
+        AudioBackend::WirePlumber => audio_command("wpctl", &["set-default", &device.id]),
+    };
+    if !ok { return Err(format!("Could not switch to {}.", device.label)); }
+    if device.backend == AudioBackend::Pulse {
+        let (list_arg, move_arg) = match kind {
+            AudioDeviceKind::Output => ("sink-inputs", "move-sink-input"),
+            AudioDeviceKind::Input => ("source-outputs", "move-source-output"),
+        };
+        if !current() { return Ok(()); }
+        if let Some(output) = pulse_command_output("pactl", &["list", "short", list_arg]).filter(|o| o.status.success()) {
+            let end = Instant::now() + Duration::from_secs(4);
+            for id in String::from_utf8_lossy(&output.stdout).lines().filter_map(|s| s.split_whitespace().next()) {
+                if !current() { break; }
+                if Instant::now() >= end || !audio_command("pactl", &[move_arg, id, &device.name]) {
+                    return Err(format!("Switched to {}. Some existing streams could not be moved.", device.label));
+                }
+            }
         }
     }
-
-    Err(format!("Could not set {} as default", device.label))
-}
-
-pub(crate) fn move_current_audio_streams(kind: AudioDeviceKind, device_name: &str) {
-    let (list_arg, move_arg) = match kind {
-        AudioDeviceKind::Output => ("sink-inputs", "move-sink-input"),
-        AudioDeviceKind::Input => ("source-outputs", "move-source-output"),
-    };
-    let Some(output) = pulse_command_output("pactl", &["list", "short", list_arg]) else {
-        return;
-    };
-    if !output.status.success() {
-        return;
-    }
-    for stream_id in String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-    {
-        let mut cmd = Command::new("pactl");
-        cmd.args([move_arg, stream_id, device_name]);
-        apply_pulse_env_defaults(&mut cmd);
-        let _ = command_status_success(&mut cmd);
-    }
+    Ok(())
 }
 
 pub(crate) fn read_network_details() -> Vec<String> {
@@ -1942,5 +1848,39 @@ pub(crate) fn format_cpu_clock(mhz: u32) -> String {
         format!("{:.2} GHz", f64::from(mhz) / 1000.0)
     } else {
         format!("{mhz} MHz")
+    }
+}
+
+
+#[cfg(test)]
+mod audio_calibration_tests {
+    use super::*;
+
+    #[test]
+    fn failed_endpoint_a_has_no_default_or_alternate_backend_write() {
+        let target = AudioTarget::Pulse("speaker-A".into());
+        let mut calls = Vec::new();
+        let current = std::cell::Cell::new(true);
+        let result = set_target_volume_with(&target, 59, &|| current.get(), |program, args| {
+            calls.push((program.to_owned(), args.join(" ")));
+            current.set(false); // UI now selects B while this command fails.
+            false
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, vec![("pactl".to_owned(), "set-sink-volume speaker-A 59%".to_owned())]);
+        let result = set_target_volume_with(&target, 80, &|| false, |_, _| panic!("obsolete operation wrote a device"));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn reads_native_playback_limits_and_muted_channels() {
+        let level = alsa_level("Limits: Playback 16 - 127\nFront Left: Playback 75 [off]\nFront Right: Playback 77 [off]").unwrap();
+        assert_eq!((level.min, level.max, level.current, level.muted), (16, 127, 76, true));
+        assert!(alsa_level("Limits: Playback 0 - 0").is_none());
+        assert!(alsa_level("Limits: Playback 16 - 127").is_none());
+        let mono = alsa_level("Limits: Playback 0 - 127\nMono: Playback 127 [100%] [off]").unwrap();
+        assert_eq!((mono.current, mono.muted), (127, true));
+        let mixed = alsa_level("Limits: Playback 0 - 127\nFront Left: Playback 100 [on]\nFront Right: Playback 50 [off]").unwrap();
+        assert_eq!((mixed.current, mixed.muted), (75, false));
     }
 }

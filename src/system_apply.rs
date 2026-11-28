@@ -63,44 +63,141 @@ use crate::procutil::*;
 use crate::files::*;
 
 impl Aurora {
-    pub(crate) fn apply_display_mode(&mut self, idx: usize) {
-        let Some(mode) = self.display_modes.get(idx).cloned() else {
-            return;
-        };
-        let label = mode.label();
-        let (native_w, native_h) = self.native_screen_size();
-        if (mode.width, mode.height) != (native_w, native_h) {
-            // Refused: on this build a live size change segfaults Xorg
-            // (2026-11-26: "Allocate new frame buffer", then SIGSEGV, X restarted).
-            self.settings.display_status =
-                Some(format!("{label}: size change is off, it crashes Xorg here"));
+    pub(crate) fn refresh_outputs(&mut self) {
+        if self.settings_data_pending & settings_pending::DISPLAYS != 0 {
+            self.refresh_outputs_at = Some(Instant::now() + Duration::from_millis(200));
             return;
         }
-        match apply_xrandr_mode(&self.display, &mode) {
-            Ok(()) => {
-                self.settings.display_status = Some(format!("Requested {label}"));
-                self.display_modes =
-                    read_display_modes(&self.display, self.screen_width, self.screen_height);
-                self.settings.selected_mode = self
-                    .display_modes
-                    .iter()
-                    .position(|candidate| {
-                        candidate.width == mode.width && candidate.height == mode.height
-                    })
-                    .unwrap_or(idx.min(self.display_modes.len().saturating_sub(1)));
+        self.start_output_worker(None);
+    }
+
+    fn start_output_worker(&mut self, change: Option<(String, DisplayMode, Option<crate::outputs::Layout>)>) {
+        self.settings_data_pending |= settings_pending::DISPLAYS;
+        let display = self.display.clone();
+        let brightness_version = self.brightness_writes.version();
+        let tx = self.settings_data_tx.clone();
+        thread::spawn(move || {
+            let status = change.map(|(name, mode, layout)| {
+                match crate::outputs::apply(&display, &name, &mode, layout) {
+                    Ok(()) => format!("{name} · {}", mode.label()),
+                    Err(error) => error,
+                }
+            });
+            let outputs = crate::outputs::query(&display);
+            let _ = tx.send(SettingsData::Displays { outputs, status, brightness_version });
+        });
+    }
+
+    pub(crate) fn accept_outputs(&mut self, result: Result<Vec<crate::outputs::Output>, String>, status: Option<String>, brightness_version: u64) {
+        let fresh_level = self.brightness_writes.version() == brightness_version && !self.brightness_writes.busy();
+        self.settings_data_pending &= !settings_pending::DISPLAYS;
+        if let Some(status) = status { self.settings.display_status = Some(status); }
+        if let Some(delay) = output_query_retry(&mut self.output_failures, result.is_ok()) {
+            self.refresh_outputs_at = Some(Instant::now() + delay);
+        }
+        match result {
+            Ok(outputs) => {
+                self.outputs = outputs;
+                let name = self.output_name.as_deref()
+                    .and_then(|name| self.outputs.iter().find(|o| o.name == name))
+                    .or_else(|| crate::outputs::main_output(&self.outputs))
+                    .or_else(|| self.outputs.first())
+                    .map(|o| o.name.clone());
+                self.select_output(name);
+                if fresh_level { self.read_selected_brightness(); }
+                if self.screen_asleep || self.sleeping_panel.pending() { self.keep_backlight_awake(); }
             }
-            Err(err) => {
-                self.settings.display_status = Some(err);
+            Err(error) => {
+                // Previous connector data is unsafe for panel writes after a failed query.
+                self.outputs.clear();
+                self.select_output(None);
+                self.settings.display_status = Some(error);
             }
+        }
+        if let Some(change) = self.queued_output.take() {
+            self.start_output_worker(Some(change));
+        }
+    }
+
+    pub(crate) fn select_output(&mut self, name: Option<String>) {
+        self.display_modes = name.as_deref()
+            .and_then(|name| self.outputs.iter().find(|o| o.name == name))
+            .map(|o| o.modes.clone()).unwrap_or_default();
+        self.settings.selected_mode = self.display_modes.iter().position(|m| m.current).unwrap_or(0);
+        if self.output_name != name { self.brightness_writes.invalidate(); }
+        self.output_name = name;
+        self.settings.display_page = self.settings.selected_mode / DISPLAY_PAGE_ROWS;
+    }
+
+    pub(crate) fn current_external_layout(&self) -> Option<crate::outputs::Layout> {
+        let name = self.current_display_output()?;
+        let main = crate::outputs::main_output(&self.outputs)?;
+        (main.name != name).then(|| crate::outputs::layout(&self.outputs, name)
+            .unwrap_or(crate::outputs::Layout::Extend))
+    }
+
+    pub(crate) fn change_output_layout(&mut self, layout: crate::outputs::Layout) {
+        let mut index = self.settings.selected_mode;
+        if self.display_modes.is_empty() {
+            self.settings.display_status = Some("This output reported no available modes.".into());
+            return;
+        }
+        if layout == crate::outputs::Layout::Mirror {
+            let Some(main) = crate::outputs::main_output(&self.outputs) else { return };
+            let common = |m: &DisplayMode| crate::outputs::can_mirror(main, m);
+            if !self.display_modes.get(index).is_some_and(common) {
+                let preferred = main.modes.iter().find(|m| m.current)
+                    .and_then(|m| self.display_modes.iter().position(|o| (o.width, o.height) == (m.width, m.height) && common(o)));
+                let Some(found) = preferred.or_else(|| self.display_modes.iter().position(common)) else {
+                    self.settings.display_status = Some(format!("No common resolution with {}. Choose Extend to use both displays.", main.name));
+                    return;
+                };
+                index = found;
+            }
+        }
+        self.apply_output_mode(index, Some(layout));
+    }
+
+    pub(crate) fn subscribe_output_changes(&self) {
+        use x11rb::protocol::randr::{ConnectionExt as _, NotifyMask};
+        if let Ok(cookie) = self.conn.randr_select_input(self.root, NotifyMask::OUTPUT_CHANGE
+            | NotifyMask::CRTC_CHANGE | NotifyMask::SCREEN_CHANGE | NotifyMask::OUTPUT_PROPERTY) {
+            let _ = cookie.check();
+        }
+    }
+
+    pub(crate) fn apply_output_mode(&mut self, idx: usize, layout: Option<crate::outputs::Layout>) {
+        let Some(name) = self.output_name.clone() else { return };
+        let Some(mode) = self.display_modes.get(idx).cloned() else { return };
+        self.settings.display_status = Some(format!("Applying settings for {name}…"));
+        let change = (name, mode, layout);
+        if self.settings_data_pending & settings_pending::DISPLAYS == 0 {
+            self.start_output_worker(Some(change));
+        } else {
+            self.queued_output = Some(change);
         }
     }
 
     pub(crate) fn current_display_output(&self) -> Option<&str> {
-        self.display_modes
-            .iter()
-            .find(|mode| mode.current)
-            .or_else(|| self.display_modes.get(self.settings.selected_mode))
-            .and_then(|mode| mode.output.as_deref())
+        self.output_name.as_deref()
+    }
+
+    pub(crate) fn panel_path(&self) -> Option<PathBuf> {
+        self.panel_seat.as_ref()?.backlight(&self.outputs)
+    }
+
+    pub(crate) fn read_selected_brightness(&mut self) {
+        if self.brightness_writes.busy() || self.sleeping_panel.pending() || self.screen_asleep { return; }
+        let Some(name) = self.current_display_output() else { return };
+        let hardware = crate::panel::internal(name).then(|| self.panel_path()).flatten();
+        let percent = if let Some(path) = hardware {
+            crate::panel::percent_from_level(&path)
+        } else {
+            self.outputs.iter().find(|o| o.name == name).and_then(|o| o.brightness)
+        };
+        if let Some(percent) = percent {
+            self.settings.brightness_percent = percent;
+        }
     }
 
     pub(crate) fn apply_sleep_timeout(&self) {
@@ -149,54 +246,17 @@ impl Aurora {
         eprintln!("aurora-wm: restart failed: {err}");
     }
 
-    /// Enter/leave screen sleep: backlight fully off (brightness 0 plus
-    /// bl_power powerdown) while blanked; restore the user's level on wake.
-    /// Waking always re-powers the backlight, even when we already think we
-    /// are awake: a forced OFF (xset s reset, omarchy-powerd after a button)
-    /// must never leave a powered-down panel behind.
     pub(crate) fn set_screen_asleep(&mut self, asleep: bool) {
-        if asleep && self.screen_asleep {
-            return;
-        }
-        let was_asleep = self.screen_asleep;
+        if self.screen_asleep == asleep { return; }
         self.screen_asleep = asleep;
-        let mut wrote = Vec::new();
-        if let Ok(entries) = fs::read_dir("/sys/class/backlight") {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let mut put = |file: &str, value: &str| {
-                    let res = fs::write(path.join(file), value);
-                    wrote.push(format!(
-                        "{file}={}{}",
-                        value.trim(),
-                        res.err().map(|e| format!(" (FAILED: {e})")).unwrap_or_default()
-                    ));
-                };
-                if asleep {
-                    put("brightness", "0\n");
-                    put("bl_power", "4\n");
-                } else {
-                    put("bl_power", "0\n");
-                }
-            }
+        self.brightness_writes.invalidate();
+        if self.outputs.is_empty() && self.settings_data_pending & settings_pending::DISPLAYS == 0 {
+            self.refresh_outputs_at = Some(Instant::now());
         }
-        if asleep {
-            self.show_sleep_cover();
-        } else {
-            if let Some(cover) = self.sleep_cover {
-                let _ = self.conn.unmap_window(cover);
-            }
-            if let Err(e) = self.apply_brightness_all(self.settings.brightness_percent) {
-                wrote.push(format!("brightness FAILED: {e}"));
-            }
-        }
-        sleep_log(&format!(
-            "screen {} (was {}): {}; now {}",
-            if asleep { "asleep" } else { "awake" },
-            if was_asleep { "asleep" } else { "awake" },
-            wrote.join(", "),
-            backlight_summary()
-        ));
+        if asleep { self.show_sleep_cover(); }
+        else if let Some(cover) = self.sleep_cover { let _ = self.conn.unmap_window(cover); }
+        self.keep_backlight_awake();
+        sleep_log(&format!("screensaver {} (panel bound: {})", if asleep { "on" } else { "off" }, self.panel_seat.is_some()));
         let _ = self.conn.flush();
     }
 
@@ -217,40 +277,18 @@ impl Aurora {
     /// bl_power write and the driver restores powerdown: black screen with
     /// the session awake. Checked every couple of seconds from the run loop.
     pub(crate) fn keep_backlight_awake(&mut self) {
-        if self.screen_asleep {
-            // Asleep we wrote brightness 0. Lit again by someone else
-            // (omarchy-powerd on Power/Home/Smart Cover, which X never sees):
-            // end the X screensaver so ScreensaverNotify OFF wakes us fully.
-            let lit = fs::read_dir("/sys/class/backlight").is_ok_and(|entries| {
-                entries.flatten().any(|e| {
-                    fs::read_to_string(e.path().join("brightness"))
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                        .is_some_and(|v| v > 0)
-                })
-            });
-            if lit {
-                sleep_log(&format!("panel lit while screen asleep ({}); forcing screensaver off", backlight_summary()));
-                let _ = self.conn.force_screen_saver(ScreenSaver::RESET);
-                let _ = self.conn.flush();
-            }
-            return;
-        }
-        let mut fixed = false;
-        if let Ok(entries) = fs::read_dir("/sys/class/backlight") {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let off = fs::read_to_string(path.join("bl_power"))
-                    .is_ok_and(|v| v.trim() != "0");
-                if off && fs::write(path.join("bl_power"), "0\n").is_ok() {
-                    fixed = true;
-                }
-            }
-        }
-        if fixed {
-            sleep_log("backlight was powered down while awake; powered it up");
-            let _ = self.apply_brightness_all(self.settings.brightness_percent);
+        let gate = self.panel_gate.clone();
+        // The helper owns this gate only while writing the physical device.
+        // A busy helper must never stall X event handling. Retry next tick.
+        let Ok(_guard) = gate.try_lock() else { return };
+        let path = self.panel_path();
+        let before = self.sleeping_panel.pending();
+        if self.sleeping_panel.sync(self.screen_asleep, path.as_deref(), self.settings.brightness_percent) {
+            let _ = self.conn.force_screen_saver(ScreenSaver::RESET);
             let _ = self.conn.flush();
+        }
+        if before && !self.sleeping_panel.pending() {
+            self.read_selected_brightness();
         }
     }
 
@@ -620,16 +658,12 @@ pub(crate) fn sleep_log(msg: &str) {
     );
 }
 
-/// "bl_power=N brightness=N" of every backlight.
-pub(crate) fn backlight_summary() -> String {
-    let mut out = Vec::new();
-    if let Ok(entries) = fs::read_dir("/sys/class/backlight") {
-        for entry in entries.flatten() {
-            let read = |f: &str| {
-                fs::read_to_string(entry.path().join(f)).map(|v| v.trim().to_string()).unwrap_or_else(|_| "?".into())
-            };
-            out.push(format!("bl_power={} brightness={}", read("bl_power"), read("brightness")));
-        }
-    }
-    out.join("; ")
+
+/// Startup can race Xorg's first mode list with Settings closed. Retry until
+/// success, independently of UI visibility and without spinning.
+pub(crate) fn output_query_retry(failures: &mut u32, succeeded: bool) -> Option<Duration> {
+    if succeeded { *failures = 0; return None; }
+    let seconds = (1u64 << (*failures).min(5)).min(30);
+    *failures = failures.saturating_add(1);
+    Some(Duration::from_secs(seconds))
 }

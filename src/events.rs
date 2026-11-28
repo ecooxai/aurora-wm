@@ -82,6 +82,9 @@ impl Aurora {
             }
         }
         match event {
+            Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_) => {
+                self.refresh_outputs_at = Some(Instant::now() + Duration::from_millis(100));
+            }
             Event::Expose(ev) => self.handle_expose(ev)?,
             Event::ScreensaverNotify(ev) => {
                 sleep_log(&format!("ScreensaverNotify state={:?} forced={}", ev.state, ev.forced));
@@ -265,7 +268,9 @@ impl Aurora {
             self.conn.flush()?;
             return Ok(());
         }
-        if ev.window == self.ui.topbar {
+        if ev.window == self.ui.welcome && self.welcome_visible {
+            self.redraw_welcome()?;
+        } else if ev.window == self.ui.topbar {
             self.redraw_topbar()?;
         } else if ev.window == self.ui.dock {
             self.redraw_dock()?;
@@ -324,6 +329,8 @@ impl Aurora {
 
     pub(crate) fn handle_button_press(&mut self, ev: ButtonPressEvent) -> AnyResult<()> {
         self.last_pointer_activity = Instant::now();
+        if self.welcome_press(ev)? { self.conn.flush()?; return Ok(()); }
+        self.observe_fullscreen_pointer(Some(ev.root_y))?;
         // Touch keyboard: the root grab reports the press on root first;
         // replaying it delivers it to the keyboard window, whose implicit
         // grab then carries the motion and release (dragging, key repeat).
@@ -489,7 +496,7 @@ impl Aurora {
                 return Ok(());
             }
         }
-        let topbar_root_click = ev.root_y >= 0 && ev.root_y < TOPBAR_HEIGHT as i16;
+        let topbar_root_click = self.topbar_revealed() && ev.root_y >= 0 && ev.root_y < TOPBAR_HEIGHT as i16;
         if self.clipboard_menu_visible
             && ev.event != self.ui.topbar
             && ev.event != self.ui.clipboard_menu
@@ -688,6 +695,7 @@ impl Aurora {
     }
 
     pub(crate) fn handle_motion_notify(&mut self, ev: MotionNotifyEvent) -> AnyResult<bool> {
+        self.observe_fullscreen_pointer(Some(ev.root_y))?;
         self.last_pointer_activity = Instant::now();
         if self.osk.is_window(ev.event) {
             self.handle_touch_keyboard_motion(ev)?;
@@ -936,7 +944,8 @@ impl Aurora {
         Ok(())
     }
 
-    pub(crate) fn handle_enter_notify(&mut self, _ev: EnterNotifyEvent) -> AnyResult<()> {
+    pub(crate) fn handle_enter_notify(&mut self, ev: EnterNotifyEvent) -> AnyResult<()> {
+        self.observe_fullscreen_pointer(Some(ev.root_y))?;
         Ok(())
     }
 
@@ -1363,7 +1372,7 @@ impl Aurora {
             return Ok(());
         }
         let pointer = self.conn.query_pointer(self.root)?.reply()?;
-        if pointer.root_y >= 0
+        if self.topbar_revealed() && pointer.root_y >= 0
             && pointer.root_y < TOPBAR_HEIGHT as i16
             && self.handle_topbar_press_x(i32::from(pointer.root_x))?
         {

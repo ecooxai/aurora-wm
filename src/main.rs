@@ -94,6 +94,11 @@ const FONT_TERMINAL_BOLD: &[u8] = include_bytes!("../fonts/NotoSansMono-Bold.ttf
 mod canvas;
 mod wm_extras;
 mod model;
+mod outputs;
+mod panel;
+mod levels;
+mod audio_queue;
+mod welcome;
 mod wm_core;
 mod events;
 mod clients;
@@ -162,6 +167,9 @@ fn main() {
 
 fn run() -> AnyResult<()> {
     let args: Vec<String> = env::args().collect();
+    if args.len() == 2 && args[1] == outputs::TIMING_PROBE {
+        return outputs::write_protocol_modes();
+    }
 
     // Ask the running aurora-wm on this display to do something; the X server is not touched.
     if args.len() >= 2 && matches!(args[1].as_str(), "--toggle-keyboard" | "--home-button" | "--restart-wm") {
@@ -363,6 +371,7 @@ fn run() -> AnyResult<()> {
     let mut app = Aurora::new(conn, display, &logical_screen, screen_num, compositor_override)?;
     app.scan_existing_windows()?;
     app.redraw_everything()?;
+    app.show_welcome()?;
     app.run_loop()
 }
 

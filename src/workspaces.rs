@@ -414,6 +414,10 @@ impl Aurora {
     }
 
     pub(crate) fn open_settings_tab(&mut self, tab: SettingsTab) -> AnyResult<()> {
+        if tab == SettingsTab::Display && !(self.settings_visible && self.settings_front && self.settings.tab == tab) {
+            self.refresh_outputs();
+            self.read_selected_brightness();
+        }
         if self.settings_visible && self.settings.tab == tab {
             if !self.settings_front {
                 // Settings is showing but behind another window: bring it to

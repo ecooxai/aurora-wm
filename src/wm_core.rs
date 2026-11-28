@@ -138,14 +138,14 @@ impl Aurora {
             hold_menu: conn.generate_id()?,
             title_menu: conn.generate_id()?,
             confirm_dialog: conn.generate_id()?,
+            welcome: conn.generate_id()?,
             tooltip: conn.generate_id()?,
         };
         let mut sampler = SystemSampler::new();
         let metrics = sampler.sample();
         let (settings_data_tx, settings_data_rx) = mpsc::channel();
         let (terminal_apps, browser_apps, photo_apps, video_apps) = discover_installed_apps();
-        let display_modes =
-            read_display_modes(&display, screen.width_in_pixels, screen.height_in_pixels);
+
         let workspace_ui = (0..DEFAULT_WORKSPACE_COUNT)
             .map(|_| WorkspaceUiState::new(screen.height_in_pixels))
             .collect();
@@ -182,7 +182,19 @@ impl Aurora {
             browser_apps,
             photo_apps,
             video_apps,
-            display_modes,
+            display_modes: Vec::new(),
+            outputs: Vec::new(),
+            output_name: None,
+            refresh_outputs_at: None,
+            output_failures: 0,
+            queued_output: None,
+            sleeping_panel: Default::default(),
+            panel_gate: Default::default(),
+            brightness_writes: Default::default(),
+            audio_queue: Default::default(),
+            panel_seat: None,
+            welcome_visible: false,
+            fullscreen_gesture: Default::default(),
             sampler,
             metrics,
             clients: HashMap::new(),
@@ -309,6 +321,10 @@ impl Aurora {
             topbar_status: read_topbar_status(),
             osk: Default::default(),
         };
+        app.panel_seat = crate::panel::PanelSeat::discover(&app);
+        app.subscribe_output_changes();
+        app.refresh_outputs();
+        app.request_settings_data(SettingsTab::Audio);
         app.apply_sleep_timeout();
         if app.settings.auto_power_saver_enabled && app.settings.auto_power_saver_minutes > 0 {
             let _ = touch_notidle_marker();
@@ -367,6 +383,13 @@ impl Aurora {
                 handled_event |= self.handle_motion_notify(ev)?;
             }
 
+            if self.refresh_outputs_at.is_some_and(|at| Instant::now() >= at) {
+                self.refresh_outputs_at = None;
+                self.refresh_outputs();
+                if self.settings_visible && self.settings.tab == SettingsTab::Display {
+                    self.redraw_settings()?;
+                }
+            }
             if self.poll_screen_recording()? { handled_event = true; }
             if self.poll_recording_button()? { handled_event = true; }
             if self.poll_hold()? { handled_event = true; }
@@ -396,7 +419,7 @@ impl Aurora {
                 }
             }
 
-            let needs_pointer_poll = self.pending_resize.is_some()
+            let needs_pointer_poll = self.front_fullscreen().is_some() || self.pending_resize.is_some()
                 || self.pending_ui_resize.is_some()
                 || self.pending_client_drag.is_some()
                 || self.pending_titlebar.is_some()
@@ -425,6 +448,7 @@ impl Aurora {
                 None
             };
 
+            handled_event |= self.observe_fullscreen_pointer(pointer.as_ref().map(|p| p.root_y))?;
             if let (Some(pending), Some(pointer)) = (self.pending_resize, pointer.as_ref()) {
                 let button_down = u16::from(pointer.mask) & u16::from(KeyButMask::BUTTON1) != 0;
                 if !button_down || pending.pressed_at.elapsed() >= Duration::from_secs(5) {
@@ -661,6 +685,7 @@ impl Aurora {
             }
 
             if Instant::now() >= next_backlight_check {
+                reap_control_children();
                 self.keep_backlight_awake();
                 // Asleep, check often: omarchy-powerd lights the panel on a button
                 // press, and the sleep cover must not stay black over it.
@@ -722,6 +747,12 @@ impl Aurora {
         if let Some((_, until)) = self.recording_error_notice.as_ref() {
             timeout = timeout.min(until.saturating_duration_since(Instant::now()));
         }
+        if let Some(at) = self.fullscreen_gesture.visible_until {
+            timeout = timeout.min(at.saturating_duration_since(now));
+        }
+        if let Some(at) = self.refresh_outputs_at {
+            timeout = timeout.min(at.saturating_duration_since(now));
+        }
         if needs_pointer_poll {
             timeout = timeout.min(next_pointer_poll.saturating_duration_since(now));
         }
@@ -768,7 +799,7 @@ impl Aurora {
                 (self.last_media_tick + Duration::from_millis(250)).saturating_duration_since(now),
             );
         }
-        if self.settings_data_pending != 0 {
+        if self.settings_data_pending != 0 || self.brightness_writes.busy() || self.audio_queue.busy() {
             // Background settings loaders are running; wake soon so their
             // results are applied as they arrive.
             timeout = timeout.min(Duration::from_millis(60));

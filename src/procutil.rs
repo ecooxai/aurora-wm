@@ -94,11 +94,98 @@ pub(crate) fn shell_quote_text(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// Each helper owns a fresh Unix process group. Keep the leader unreaped while
+/// either pipe remains open, so timeout can safely signal this exact group even
+/// if the leader exited and a descendant inherited stdout or stderr.
+pub(crate) fn bounded_output(command: &mut Command, name: &str, timeout: Duration) -> Result<process::Output, String> {
+    use std::os::unix::process::CommandExt;
+    let mut child = command.process_group(0).stdin(Stdio::null()).stdout(Stdio::piped())
+        .stderr(Stdio::piped()).spawn().map_err(|e| format!("Cannot start {name}: {e}"))?;
+    let group = child.id() as libc::pid_t;
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let end = Instant::now() + timeout;
+    let result = (|| -> io::Result<_> {
+        for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let (mut out_done, mut err_done) = (false, false);
+        loop {
+            if Instant::now() >= end { return Err(io::ErrorKind::TimedOut.into()); }
+            let mut progress = false;
+            if !out_done { progress |= drain_control_pipe(&mut stdout, &mut out, &mut out_done)?; }
+            if !err_done { progress |= drain_control_pipe(&mut stderr, &mut err, &mut err_done)?; }
+            // try_wait only reaps the leader once descendants have closed the pipes.
+            if out_done && err_done {
+                if let Some(status) = child.try_wait()? { return Ok(status); }
+            }
+            if !progress {
+                thread::sleep(Duration::from_millis(8).min(end.saturating_duration_since(Instant::now())));
+            }
+        }
+    })();
+    match result {
+        Ok(status) => Ok(process::Output { status, stdout: out, stderr: err }),
+        Err(error) => {
+            // process_group(0) established pgid == leader pid before exec.
+            // The child has not yet been reaped on any error path.
+            unsafe { libc::kill(-group, libc::SIGKILL); }
+            drop(stdout);
+            drop(stderr);
+            let grace = Instant::now() + Duration::from_millis(100);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < grace => thread::sleep(Duration::from_millis(3)),
+                    Ok(None) => {
+                        // An uninterruptible driver can defer SIGKILL. The WM's
+                        // existing loop reaps it later without a blocking wait.
+                        pending_helper_reaps().lock().unwrap_or_else(|e| e.into_inner()).push(child);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            Err(if error.kind() == io::ErrorKind::TimedOut { format!("{name} timed out") } else { format!("{name}: {error}") })
+        }
+    }
+}
+
+fn drain_control_pipe(pipe: &mut impl Read, dst: &mut Vec<u8>, done: &mut bool) -> io::Result<bool> {
+    let mut buf = [0u8; 16 * 1024];
+    match pipe.read(&mut buf) {
+        Ok(0) => { *done = true; Ok(true) }
+        Ok(n) if dst.len() + n <= 8 * 1024 * 1024 => { dst.extend_from_slice(&buf[..n]); Ok(true) }
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "helper output limit exceeded")),
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn pending_helper_reaps() -> &'static std::sync::Mutex<Vec<process::Child>> {
+    static REAPS: std::sync::OnceLock<std::sync::Mutex<Vec<process::Child>>> = std::sync::OnceLock::new();
+    REAPS.get_or_init(Default::default)
+}
+
+pub(crate) fn reap_control_children() {
+    let Ok(mut children) = pending_helper_reaps().try_lock() else { return };
+    children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+}
+
+pub(crate) fn control_output(cmd: &mut Command) -> Option<process::Output> {
+    bounded_output(cmd.env("LC_ALL", "C"), "Device control", Duration::from_secs(2)).ok()
+}
+
 pub(crate) fn pulse_command_output(program: &str, args: &[&str]) -> Option<std::process::Output> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     apply_pulse_env_defaults(&mut cmd);
-    cmd.output().ok()
+    control_output(&mut cmd)
 }
 
 pub(crate) fn command_output_timeout(
@@ -600,6 +687,40 @@ mod paste_tests {
                 !terminal_uses_native_paste_shortcut(&class.to_ascii_lowercase()),
                 "expected standard app class: {class:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod bounded_helper_tests {
+    use super::*;
+
+    #[test]
+    fn exited_leader_and_sleeping_descendant_with_inherited_pipes_time_out_together() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static ID: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("aurora-helper-{}-{}", process::id(), ID.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir(&dir).unwrap();
+        let marker = dir.join("pid");
+        let start = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", r#"sleep 10 & echo $! > "$1"; exit 0"#, "fixture"]).arg(&marker);
+        let error = bounded_output(&mut cmd, "pipe fixture", Duration::from_millis(180)).unwrap_err();
+        assert!(error.contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let pid: u32 = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        // In a container init may reap orphans on a later tick. A zombie has
+        // exited and owns no file descriptors; a surviving sleeper is a failure.
+        let stat = format!("/proc/{pid}/stat");
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let live = fs::read_to_string(&stat).ok().and_then(|s| {
+                s.rsplit_once(") ").and_then(|(_, fields)| fields.chars().next())
+            }).is_some_and(|state| state != 'Z' && state != 'X');
+            if !live { break; }
+            assert!(Instant::now() < deadline, "helper descendant survived timeout");
+            thread::sleep(Duration::from_millis(8));
         }
     }
 }

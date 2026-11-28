@@ -69,13 +69,22 @@ impl Aurora {
     pub(crate) fn request_settings_data(&mut self, tab: SettingsTab) {
         match tab {
             SettingsTab::Audio => {
-                if self.settings_data_pending & settings_pending::AUDIO == 0 {
+                if self.settings_data_pending & settings_pending::AUDIO == 0 && !self.audio_queue.busy() {
                     self.settings_data_pending |= settings_pending::AUDIO;
+                    let version = self.audio_queue.version();
                     let tx = self.settings_data_tx.clone();
                     thread::spawn(move || {
+                        let outputs = read_audio_devices(AudioDeviceKind::Output);
+                        let default = outputs.iter().find(|d| d.is_default);
+                        let (target, volume, muted) = if default.is_some() || outputs.is_empty() {
+                            read_audio_level(default)
+                        } else { (None, None, false) };
                         let _ = tx.send(SettingsData::Audio {
-                            volume: read_audio_volume_percent(),
-                            outputs: read_audio_devices(AudioDeviceKind::Output),
+                            version,
+                            volume,
+                            muted,
+                            target,
+                            outputs,
                             inputs: read_audio_devices(AudioDeviceKind::Input),
                         });
                     });
@@ -126,15 +135,38 @@ impl Aurora {
     pub(crate) fn poll_settings_data(&mut self) -> AnyResult<bool> {
         let mut redraw_tabs: [bool; 4] = [false; 4]; // audio, network, bt, startup
         let mut gpu_updated = false;
+        let mut display_updated = false;
         loop {
             match self.settings_data_rx.try_recv() {
+                Ok(SettingsData::Brightness { version, result }) => {
+                    self.finish_brightness(version, result)?;
+                    display_updated = true;
+                }
+                Ok(SettingsData::AudioApplied { version, status }) => {
+                    self.finish_audio_job(version, status);
+                    redraw_tabs[0] = true;
+                }
+                Ok(SettingsData::Displays { outputs, status, brightness_version }) => {
+                    self.accept_outputs(outputs, status, brightness_version);
+                    display_updated = true;
+                }
                 Ok(SettingsData::Audio {
+                    version,
+                    target,
                     volume,
+                    muted,
                     outputs,
                     inputs,
                 }) => {
                     self.settings_data_pending &= !settings_pending::AUDIO;
+                    if !self.audio_queue.accepts_read(version) {
+                        self.request_settings_data(SettingsTab::Audio);
+                        continue;
+                    }
+                    self.audio_queue.accept_target();
+                    self.settings_cache.audio_target = target;
                     self.settings_cache.audio_volume = Some(volume);
+                    self.settings_cache.audio_muted = muted;
                     self.settings_cache.audio_outputs = Some(outputs);
                     self.settings_cache.audio_inputs = Some(inputs);
                     redraw_tabs[0] = true;
@@ -172,6 +204,7 @@ impl Aurora {
             SettingsTab::Bluetooth => redraw_tabs[2],
             SettingsTab::Startup => redraw_tabs[3],
             SettingsTab::Power | SettingsTab::About => gpu_updated,
+            SettingsTab::Display => display_updated,
             _ => false,
         };
         if should_redraw {
@@ -248,6 +281,10 @@ impl Aurora {
                 self.settings.tab = tab;
                 self.settings.scroll = 0;
                 self.settings.display_dropdown_open = false;
+                if tab == SettingsTab::Display {
+                    self.refresh_outputs();
+                    self.read_selected_brightness();
+                }
                 if tab == SettingsTab::Network {
                     self.ensure_wifi_refresh_started(false);
                 }
@@ -366,10 +403,39 @@ impl Aurora {
         let l = DisplayLayout::new(width);
         // An open resolution list takes the click: pick a mode, or close it.
         if self.settings.display_dropdown_open {
-            self.settings.display_dropdown_open = false;
-            if let Some(idx) = l.list_row_at(x, y, self.display_modes.len()) {
-                if idx != self.settings.selected_mode {
-                    self.apply_display_mode(idx);
+            let start = self.settings.display_page * DISPLAY_PAGE_ROWS;
+            let rows = self.display_modes.len().saturating_sub(start).min(DISPLAY_PAGE_ROWS);
+            let paged = self.display_modes.len() > DISPLAY_PAGE_ROWS;
+            let row = l.list_row_at(x, y, rows + usize::from(paged));
+            if paged && row == Some(rows) {
+                if x < l.dd_x + l.dd_w / 2 {
+                    self.settings.display_page = self.settings.display_page.saturating_sub(1);
+                } else if start + rows < self.display_modes.len() {
+                    self.settings.display_page += 1;
+                }
+            } else {
+                self.settings.display_dropdown_open = false;
+                if let Some(row) = row.filter(|r| *r < rows) {
+                    let idx = start + row;
+                    if !self.display_modes[idx].current {
+                        self.apply_output_mode(idx, self.current_external_layout());
+                    }
+                }
+            }
+            self.redraw_settings()?;
+            return Ok(());
+        }
+        if (48..=83).contains(&y) {
+            let sx = SIDEBAR_WIDTH + 24;
+            if x >= sx && x <= sx + l.output_w() && self.outputs.len() > 1 {
+                let index = self.outputs.iter().position(|o| Some(o.name.as_str()) == self.current_display_output()).unwrap_or(0);
+                self.select_output(Some(self.outputs[(index + 1) % self.outputs.len()].name.clone()));
+                self.read_selected_brightness();
+                self.settings.display_status = None;
+            } else if self.current_external_layout().is_some() {
+                for (i, layout) in [(0, crate::outputs::Layout::Extend), (1, crate::outputs::Layout::Mirror)] {
+                    let (bx, bw) = l.layout_button(i);
+                    if (bx..=bx + bw).contains(&x) { self.change_output_layout(layout); break; }
                 }
             }
             self.redraw_settings()?;
@@ -387,7 +453,7 @@ impl Aurora {
             self.redraw_settings()?;
             return Ok(());
         }
-        if l.in_dropdown_button(x, y) {
+        if !self.display_modes.is_empty() && l.in_dropdown_button(x, y) {
             self.settings.display_dropdown_open = true;
             self.redraw_settings()?;
             return Ok(());
@@ -422,12 +488,7 @@ impl Aurora {
             } else {
                 (10 + ((x - l.bar_x).clamp(0, l.bar_w) * 90) / l.bar_w).clamp(10, 100) as u8
             };
-            self.settings.brightness_percent = percent;
-            self.settings.display_status = match self.apply_brightness_all(percent) {
-                Ok(()) => Some(format!("Brightness set to {percent}%")),
-                Err(err) => Some(err),
-            };
-            save_app_commands(&self.settings)?;
+            self.queue_brightness(percent);
             self.redraw_settings()?;
             return Ok(());
         }
@@ -454,13 +515,7 @@ impl Aurora {
         let bar_w = 230;
         if x >= bar_x && x <= bar_x + bar_w && (132..=162).contains(&y) {
             let percent = (((x - bar_x) * 100) / bar_w).clamp(0, 100) as u8;
-            self.settings.audio_status = match set_audio_volume_percent(percent) {
-                Ok(()) => {
-                    self.settings_cache.audio_volume = Some(Some(percent));
-                    Some(format!("Volume set to {percent}%"))
-                }
-                Err(err) => Some(err),
-            };
+            self.queue_volume(percent);
             self.redraw_settings()?;
         }
         let card_w = i32::from(self.settings_geometry().2) - sx - 24;
@@ -478,13 +533,7 @@ impl Aurora {
             for (idx, dev) in outputs.iter().take(3).enumerate() {
                 let row_y = 260 + idx as i32 * 30;
                 if y >= row_y - 3 && y <= row_y + 21 {
-                    self.settings.audio_status =
-                        match set_default_audio_device(AudioDeviceKind::Output, dev) {
-                            Ok(()) => Some(format!("Output set to {}", dev.label)),
-                            Err(err) => Some(err),
-                        };
-                    self.settings_data_pending &= !settings_pending::AUDIO;
-                    self.request_settings_data(SettingsTab::Audio);
+                    self.queue_audio_device(AudioDeviceKind::Output, dev);
                     self.redraw_settings()?;
                     return Ok(());
                 }
@@ -492,13 +541,7 @@ impl Aurora {
             for (idx, dev) in inputs.iter().take(2).enumerate() {
                 let row_y = 432 + idx as i32 * 30;
                 if y >= row_y - 3 && y <= row_y + 21 {
-                    self.settings.audio_status =
-                        match set_default_audio_device(AudioDeviceKind::Input, dev) {
-                            Ok(()) => Some(format!("Input set to {}", dev.label)),
-                            Err(err) => Some(err),
-                        };
-                    self.settings_data_pending &= !settings_pending::AUDIO;
-                    self.request_settings_data(SettingsTab::Audio);
+                    self.queue_audio_device(AudioDeviceKind::Input, dev);
                     self.redraw_settings()?;
                     return Ok(());
                 }

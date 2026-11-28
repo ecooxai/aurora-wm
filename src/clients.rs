@@ -721,12 +721,6 @@ impl Aurora {
         }
         // The dock stays above app windows (raised by raise_chrome below).
         self.raise_chrome()?;
-        if info.fullscreen {
-            self.conn.configure_window(
-                info.frame,
-                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-            )?;
-        }
         self.raise_touch_keyboard()?;
         self.update_active_window_property()?;
         Ok(())
