@@ -14,6 +14,10 @@ mod canvas;
 mod fsmodel;
 mod imgwin;
 mod term;
+mod places;
+mod terminal_input;
+mod terminal_ui;
+use terminal_ui::{system_cjk_font, term_cjk};
 mod viewer;
 mod picker;
 use picker::*;
@@ -27,6 +31,8 @@ use std::time::{Duration, Instant};
 
 use canvas::*;
 use fsmodel::*;
+use places::{Place, places, open_place, set_visible};
+use terminal_input::{Modifiers, key_bytes, mouse_bytes};
 use imgwin::{ImgState, IMG_TOP_BAR};
 use rusttype::Font;
 use term::{Tab, TERM_BG};
@@ -41,10 +47,12 @@ use x11rb::wrapper::ConnectionExt as _;
 
 const FONT_REGULAR: &[u8] = include_bytes!("../../../fonts/NotoSans-Regular.ttf");
 const FONT_BOLD: &[u8] = include_bytes!("../../../fonts/NotoSans-Bold.ttf");
+const FONT_MONO_BOLD: &[u8] = include_bytes!("../../../fonts/NotoSansMono-Bold.ttf");
 const FONT_MONO: &[u8] = include_bytes!("../../../fonts/NotoSansMono-Regular.ttf");
 
 const HEADER_H: i32 = 74;
 const SIDEBAR_W: i32 = 120;
+const DIVIDER_H: i32 = 8;
 const TAB_BAR_H: i32 = 30;
 const ROW_H: i32 = 34;
 const CELL_W: i32 = 8;
@@ -95,6 +103,35 @@ enum Focus {
     Terminal,
     Editor,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalMode { Hidden, Expanded, Split }
+
+impl TerminalMode {
+    fn next(self) -> Self {
+        match self { Self::Hidden => Self::Expanded, Self::Expanded => Self::Split, Self::Split => Self::Hidden }
+    }
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Hidden => "Terminal · click to expand",
+            Self::Expanded => "Terminal expanded · click for split",
+            Self::Split => "Terminal split · click to hide",
+        }
+    }
+    fn height(self, height: i32, preferred: i32) -> i32 {
+        let available = (height - HEADER_H).max(0);
+        match self {
+            Self::Hidden => 0, Self::Expanded => available,
+            Self::Split => {
+                let maximum = (available - ROW_H - DIVIDER_H).max(0);
+                preferred.clamp((TAB_BAR_H + CELL_H * 2 + 14).min(maximum), maximum)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuTarget { File, Directory, Sidebar }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortMode {
@@ -233,6 +270,8 @@ struct App {
     regular: Font<'static>,
     bold: Font<'static>,
     mono: Font<'static>,
+    mono_bold: Font<'static>,
+    cjk_font: std::cell::OnceCell<Option<Font<'static>>>,
     wm_protocols: Atom,
     wm_delete: Atom,
     current_desktop_atom: Atom,
@@ -244,7 +283,8 @@ struct App {
 
     cwd: PathBuf,
     entries: Vec<Entry>,
-    places: Vec<fsmodel::Place>,
+    places: Vec<Place>,
+    sidebar_scroll: usize,
     selected: Option<usize>,
     last_click: Option<(usize, Instant)>,
     scroll: usize,
@@ -262,14 +302,17 @@ struct App {
     viewer_only: bool,
     close_at: Option<Instant>,
 
-    terminal_visible: bool,
+    terminal_mode: TerminalMode,
+    divider_drag: Option<i32>,
+    terminal_hover: bool,
+    terminal_mouse_button: Option<(u8, usize, usize)>,
+    last_mouse_cell: Option<(usize, usize)>,
     terminal_h: i32,
     tabs: Vec<Tab>,
     active_tab: usize,
     terminal_groups: HashMap<u32, TerminalGroup>,
     last_terminal_cwd_check: Instant,
     terminal_sync_suppress_until: Instant,
-    suppress_terminal_navigation: bool,
     terminal_selection: Option<TerminalSelection>,
     terminal_selecting: bool,
     terminal_copy_due: Option<Instant>,
@@ -282,7 +325,7 @@ struct App {
     /// Recently created paths, newest first; shown at the top of the list.
     recent_paths: Vec<PathBuf>,
     /// Right-click context menu for a file/folder row: (x, y, entry path).
-    file_menu: Option<(i32, i32, PathBuf)>,
+    file_menu: Option<(i32, i32, PathBuf, MenuTarget)>,
     /// Path stored by the context menu's "Copy" action, used by "Paste".
     copied_path: Option<PathBuf>,
     clipboard_cut: bool,
@@ -336,37 +379,6 @@ fn normalized_terminal_selection(
         (selection.start, selection.end)
     } else {
         (selection.end, selection.start)
-    }
-}
-
-/// Translate a printable terminal key into the bytes expected by a PTY.
-/// In particular, Ctrl+V is ASCII SYN (0x16), which lets the shell handle its
-/// normal quoted-insert binding instead of turning it into a clipboard paste.
-fn terminal_printable_input(keysym: u32, ctrl: bool) -> Option<u8> {
-    let ch = u8::try_from(keysym).ok()?;
-    if !(0x20..=0x7e).contains(&ch) {
-        return None;
-    }
-    Some(if ctrl {
-        ch.to_ascii_uppercase().wrapping_sub(b'@') & 0x1f
-    } else {
-        ch
-    })
-}
-
-#[cfg(test)]
-mod terminal_key_tests {
-    use super::terminal_printable_input;
-
-    #[test]
-    fn ctrl_v_is_forwarded_as_shell_control_character() {
-        assert_eq!(terminal_printable_input('v' as u32, true), Some(0x16));
-        assert_eq!(terminal_printable_input('V' as u32, true), Some(0x16));
-    }
-
-    #[test]
-    fn unmodified_v_remains_printable() {
-        assert_eq!(terminal_printable_input('v' as u32, false), Some(b'v'));
     }
 }
 
@@ -751,6 +763,8 @@ fn run(args: &[String]) -> AnyResult<()> {
         regular: Font::try_from_bytes(FONT_REGULAR).ok_or("font")?,
         bold: Font::try_from_bytes(FONT_BOLD).ok_or("font")?,
         mono: Font::try_from_bytes(FONT_MONO).ok_or("font")?,
+        mono_bold: Font::try_from_bytes(FONT_MONO_BOLD).ok_or("font")?,
+        cjk_font: std::cell::OnceCell::new(),
         wm_protocols,
         wm_delete,
         current_desktop_atom,
@@ -761,6 +775,7 @@ fn run(args: &[String]) -> AnyResult<()> {
         utf8_string_atom,
         entries: list_dir(&start_dir, false),
         places: places(),
+        sidebar_scroll: 0,
         cwd: start_dir.clone(),
         selected: None,
         last_click: None,
@@ -782,14 +797,19 @@ fn run(args: &[String]) -> AnyResult<()> {
         last_workspace_check: Instant::now(),
         viewer_only,
         close_at: viewer_only.then(|| Instant::now() + Duration::from_secs(60)),
-        terminal_visible: !viewer_only && !picker_mode,
+        terminal_mode: if !viewer_only && !picker_mode && args.iter().any(|s| s == "--terminal") {
+            TerminalMode::Expanded
+        } else { TerminalMode::Hidden },
+        divider_drag: None,
+        terminal_hover: false,
+        terminal_mouse_button: None,
+        last_mouse_cell: None,
         terminal_h: i32::from(height) / 2,
         tabs: Vec::new(),
         active_tab: 0,
         terminal_groups: HashMap::new(),
         last_terminal_cwd_check: Instant::now(),
         terminal_sync_suppress_until: Instant::now(),
-        suppress_terminal_navigation: false,
         terminal_selection: None,
         terminal_selecting: false,
         terminal_copy_due: None,
@@ -823,7 +843,7 @@ fn run(args: &[String]) -> AnyResult<()> {
     if !start_path.is_dir() && !picker_mode {
         app.open_file_by_path(&start_path.clone());
     }
-    if !viewer_only && !picker_mode {
+    if app.terminal_mode != TerminalMode::Hidden {
         app.new_tab();
     }
     if let Some(picker) = picker_options { app.begin_picker(picker)?; }
@@ -834,7 +854,7 @@ impl App {
     // ------------------------------------------------------------ layout
 
     fn terminal_rect(&self) -> (i32, i32, i32, i32) {
-        let h = if self.terminal_visible { self.terminal_h } else { 0 };
+        let h = self.terminal_mode.height(i32::from(self.height), self.terminal_h);
         (0, i32::from(self.height) - h, i32::from(self.width), h)
     }
 
@@ -842,13 +862,13 @@ impl App {
         if self.viewer_only {
             return (0, 0, i32::from(self.width), i32::from(self.height));
         }
-        let (_, ty, _, th) = self.terminal_rect();
-        let _ = th;
+        let (_, ty, _, _) = self.terminal_rect();
         (
             SIDEBAR_W,
             HEADER_H,
             i32::from(self.width) - SIDEBAR_W,
-            ty - HEADER_H - if self.picker.is_some() { PICKER_FOOTER_H } else { 0 },
+            (ty - HEADER_H - if self.picker.is_some() { PICKER_FOOTER_H } else { 0 }
+               - if self.terminal_mode == TerminalMode::Split { DIVIDER_H } else { 0 }).max(0),
         )
     }
 
@@ -866,6 +886,31 @@ impl App {
 
     // ------------------------------------------------------------ terminal
 
+    fn resize_terminals(&mut self) {
+        if self.terminal_mode == TerminalMode::Hidden { return; }
+        let (cols, rows) = self.term_grid_size();
+        for tab in &mut self.tabs { tab.resize(cols, rows); }
+        self.clear_terminal_selection();
+    }
+
+    fn set_terminal_mode(&mut self, mode: TerminalMode) {
+        self.terminal_mode = mode;
+        self.divider_drag = None;
+        self.terminal_mouse_button = None;
+        self.clear_terminal_selection();
+        self.file_menu = None;
+        if mode == TerminalMode::Hidden {
+            self.focus = Focus::Files;
+        } else {
+            self.focus = Focus::Terminal;
+            if self.tabs.is_empty() { self.new_tab(); }
+            self.resize_terminals();
+        }
+        self.update_media_layout();
+        if self.tabs.is_empty() && mode != TerminalMode::Hidden { return; }
+        self.status = mode.hint().into();
+    }
+
     fn new_tab(&mut self) {
         let (cols, rows) = self.term_grid_size();
         if let Some(tab) = Tab::new(self.cwd.clone(), cols, rows) {
@@ -879,11 +924,12 @@ impl App {
     fn close_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
             self.tabs.remove(idx);
+            if idx < self.active_tab { self.active_tab -= 1; }
         }
         if self.tabs.is_empty() {
             self.new_tab();
         }
-        self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+        self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
     }
 
     fn switch_terminal_group(&mut self, workspace: u32) {
@@ -899,42 +945,13 @@ impl App {
             self.active_tab = group.active_tab.min(self.tabs.len().saturating_sub(1));
         } else {
             self.active_tab = 0;
-            self.new_tab();
         }
         self.clear_terminal_selection();
         self.terminal_notice = None;
     }
 
-    /// cd the terminal to `path`; keeps busy tabs intact by opening a new one.
-    fn terminal_cd(&mut self, path: &Path) {
-        if !self.terminal_visible || self.tabs.is_empty() {
-            return;
-        }
-        let active_busy = self
-            .tabs
-            .get(self.active_tab)
-            .map(|t| t.busy() || t.dead)
-            .unwrap_or(true);
-        if active_busy {
-            let (cols, rows) = self.term_grid_size();
-            if let Some(tab) = Tab::new(path.to_path_buf(), cols, rows) {
-                self.tabs.push(tab);
-                self.active_tab = self.tabs.len() - 1;
-                self.status = "Opened new terminal tab (previous one is busy)".into();
-            }
-        } else if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.send_cd(path);
-            tab.cwd = path.to_path_buf();
-            tab.title = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "/".into());
-        }
-        self.terminal_sync_suppress_until = Instant::now() + Duration::from_millis(500);
-    }
-
     fn sync_folder_to_active_terminal(&mut self) -> bool {
-        if !self.terminal_visible || self.viewer_only
+        if self.terminal_mode == TerminalMode::Hidden || self.viewer_only
             || self.last_terminal_cwd_check.elapsed() < Duration::from_millis(150)
             || Instant::now() < self.terminal_sync_suppress_until
         {
@@ -947,7 +964,7 @@ impl App {
         let Ok(path) = std::fs::read_link(format!("/proc/{}/cwd", tab.pid)) else {
             return false;
         };
-        if !path.is_dir() || path == self.cwd {
+        if !path.is_dir() || path == tab.cwd {
             return false;
         }
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
@@ -1160,9 +1177,12 @@ impl App {
                 self.workspace_tabs.insert(workspace, idx);
                 idx
             });
-        self.suppress_terminal_navigation = true;
         self.select_folder_tab(idx);
-        self.suppress_terminal_navigation = false;
+        if self.terminal_mode != TerminalMode::Hidden {
+            if self.tabs.is_empty() { self.new_tab(); }
+            self.resize_terminals();
+            self.focus = Focus::Terminal;
+        }
         self.terminal_sync_suppress_until = Instant::now() + Duration::from_millis(300);
         self.status = format!("Workspace {}", workspace + 1);
         true
@@ -1290,9 +1310,6 @@ impl App {
         self.folder_tabs_open = false;
         self.more_open = false;
         self.viewer_close();
-        if !self.suppress_terminal_navigation {
-            self.terminal_cd(&path.to_path_buf());
-        }
         if let Some(tab) = self.folder_tabs.get_mut(self.active_folder_tab) {
             tab.path = path.to_path_buf();
         }
@@ -2491,7 +2508,20 @@ impl App {
             let _ = self.conn.unmap_window(self.media_embed);
         }
         self.viewer = None;
-        self.focus = Focus::Files;
+        self.focus = if self.terminal_mode == TerminalMode::Expanded { Focus::Terminal } else { Focus::Files };
+    }
+
+    fn update_media_layout(&self) {
+        if let Some(Viewer::Media(media)) = &self.viewer {
+            if media.embedded {
+                if self.terminal_mode == TerminalMode::Expanded {
+                    let _ = self.conn.unmap_window(self.media_embed);
+                } else {
+                    self.position_media_embed();
+                    let _ = self.conn.map_window(self.media_embed);
+                }
+            }
+        }
     }
 
     fn position_media_embed(&self) {
@@ -2521,7 +2551,7 @@ impl App {
         }
         let (_, ty, _, th) = self.terminal_rect();
         let origin_y = ty + TAB_BAR_H + 6;
-        if y < origin_y || y >= ty + th {
+        if self.terminal_mode == TerminalMode::Hidden || y < origin_y || y >= ty + th {
             return None;
         }
         let row = ((y - origin_y) / CELL_H).clamp(0, tab.rows as i32 - 1) as usize;
@@ -2587,7 +2617,7 @@ impl App {
                 cells.len().saturating_sub(1)
             };
             let line: String = if first <= last {
-                cells[first..=last].iter().map(|cell| cell.ch).collect()
+                cells[first..=last].iter().filter(|cell| !cell.continuation).map(|cell| cell.text()).collect()
             } else {
                 String::new()
             };
@@ -2671,16 +2701,8 @@ impl App {
                         if ev.width != self.width || ev.height != self.height {
                             self.width = ev.width;
                             self.height = ev.height;
-                            if self.terminal_visible {
-                                self.terminal_h = i32::from(self.height) / 2;
-                            }
-                            let (cols, rows) = self.term_grid_size();
-                            for tab in &mut self.tabs {
-                                tab.resize(cols, rows);
-                            }
-                            if matches!(self.viewer, Some(Viewer::Media(_))) {
-                                self.position_media_embed();
-                            }
+                            self.resize_terminals();
+                            self.update_media_layout();
                             needs_draw = true;
                         }
                     }
@@ -2728,6 +2750,8 @@ impl App {
                             }
                         }
                         self.on_img_release();
+                        self.divider_drag = None;
+                        self.terminal_release(i32::from(ev.event_x), i32::from(ev.event_y), u16::from(ev.state));
                         self.finish_terminal_selection();
                         if let Some(Viewer::Model(model)) = self.viewer.as_mut() {
                             model.dragging = None;
@@ -2755,6 +2779,7 @@ impl App {
                                 i32::from(ev.event_y),
                             );
                         } else {
+                            needs_draw |= self.terminal_motion(i32::from(ev.event_x), i32::from(ev.event_y), u16::from(ev.state));
                             if self.update_terminal_selection(
                                 i32::from(ev.event_x),
                                 i32::from(ev.event_y),
@@ -2840,9 +2865,7 @@ impl App {
                     let _ = tab.poll();
                 }
             }
-            if term_changed {
-                needs_draw = true;
-            }
+            if term_changed && self.terminal_mode != TerminalMode::Hidden { needs_draw = true; }
             if self.sync_workspace_folder_tab() {
                 needs_draw = true;
             }
@@ -2892,7 +2915,7 @@ impl App {
                     win.dirty = false;
                 }
             }
-            std::thread::sleep(Duration::from_millis(if term_changed { 2 } else { 9 }));
+            std::thread::sleep(Duration::from_millis(if term_changed && self.terminal_mode != TerminalMode::Hidden { 2 } else { 9 }));
         }
     }
 
@@ -2942,63 +2965,6 @@ impl App {
                 return;
             }
         }
-        let (tx, ty, tw, th) = self.terminal_rect();
-        let _ = (tx, tw);
-        // Terminal area
-        if self.terminal_visible && y >= ty && th > 0 {
-            self.focus = Focus::Terminal;
-            let rel_y = y - ty;
-            if rel_y < TAB_BAR_H {
-                self.clear_terminal_selection();
-                // Tab bar: [tabs...] [+]   [hide]
-                let tab_w = 148;
-                let idx = (x - 8) / tab_w;
-                if x >= i32::from(self.width) - 34 {
-                    self.terminal_visible = false;
-                    self.focus = Focus::Files;
-                } else if (0..self.tabs.len() as i32).contains(&idx) {
-                    let close_x = 8 + idx * tab_w + tab_w - 22;
-                    if x >= close_x {
-                        self.close_tab(idx as usize);
-                    } else {
-                        self.active_tab = idx as usize;
-                    }
-                } else if x >= 8 + self.tabs.len() as i32 * tab_w
-                    && x <= 8 + self.tabs.len() as i32 * tab_w + 28
-                {
-                    self.new_tab();
-                }
-            } else if button == 4 || button == 5 {
-                self.clear_terminal_selection();
-                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                    tab.scroll_view(if button == 4 { 3 } else { -3 });
-                }
-            } else if button == 1 {
-                let mouse_enabled = self
-                    .tabs
-                    .get(self.active_tab)
-                    .is_some_and(|tab| tab.mouse_enabled);
-                if mouse_enabled {
-                    if let Some((row, col)) = self.terminal_cell_at(x, y) {
-                        let event = format!("\x1b[<0;{};{}M\x1b[<0;{};{}m", col + 1, row + 1, col + 1, row + 1);
-                        if let Some(tab) = self.tabs.get(self.active_tab) {
-                            tab.write_input(event.as_bytes());
-                        }
-                    }
-                    self.clear_terminal_selection();
-                } else if let Some(cell) = self.terminal_cell_at(x, y) {
-                    self.terminal_selection = Some(TerminalSelection {
-                        tab: self.active_tab,
-                        start: cell,
-                        end: cell,
-                    });
-                    self.terminal_selecting = true;
-                    self.terminal_copy_due = None;
-                    self.terminal_notice = None;
-                }
-            }
-            return;
-        }
         if self.sort_open {
             if x >= 94 && x <= 216 && y >= 54 && y <= 150 {
                 let idx = ((y - 62) / 28).clamp(0, 2);
@@ -3035,17 +3001,7 @@ impl App {
             if (18..=48).contains(&x) && (18..=48).contains(&y) {
                 self.navigate(&home_dir());
             } else if (56..=86).contains(&x) && (18..=48).contains(&y) {
-                self.terminal_visible = !self.terminal_visible;
-                if self.terminal_visible {
-                    self.terminal_h = i32::from(self.height) / 2;
-                }
-                let (cols, rows) = self.term_grid_size();
-                for tab in &mut self.tabs {
-                    tab.resize(cols, rows);
-                }
-                if self.terminal_visible {
-                    self.terminal_cd(&self.cwd.clone());
-                }
+                if button == 1 { self.set_terminal_mode(self.terminal_mode.next()); }
             } else if (94..=124).contains(&x) && (18..=48).contains(&y) {
                 self.sort_open = !self.sort_open;
                 self.folder_tabs_open = false;
@@ -3064,43 +3020,47 @@ impl App {
             }
             return;
         }
-        // Sidebar
-        if x < SIDEBAR_W {
-            if button == 4 {
-                self.scroll = self.scroll.saturating_sub(3);
-                return;
-            }
-            if button == 5 {
-                let max = self.entries.len().saturating_sub(self.visible_rows());
-                self.scroll = (self.scroll + 3).min(max);
-                return;
-            }
-            if button != 1 {
-                return;
-            }
-            let idx = ((y - HEADER_H - 10) / 32) as usize;
-            if let Some(place) = self.places.get(idx) {
-                let path = place.path.clone();
-                if path.is_dir() {
-                    self.navigate(&path);
-                } else {
-                    self.status = "Place not available".into();
-                }
-            }
-            self.focus = Focus::Files;
+        let (_, ty, _, th) = self.terminal_rect();
+        if self.terminal_mode == TerminalMode::Split && (ty - DIVIDER_H..ty).contains(&y) {
+            if button == 1 { self.divider_drag = Some(y - ty); }
             return;
         }
-        // Image context menu (right-click): handle its own clicks first.
+        if th > 0 && y >= ty {
+            self.terminal_click(x, y, button, _state);
+            return;
+        }
+        if x < SIDEBAR_W {
+            let visible = self.sidebar_rows();
+            let max = self.places.len().saturating_sub(visible);
+            self.sidebar_scroll = self.sidebar_scroll.min(max);
+            if button == 4 { self.sidebar_scroll = self.sidebar_scroll.saturating_sub(3); return; }
+            if button == 5 { self.sidebar_scroll = (self.sidebar_scroll + 3).min(max); return; }
+            let top = HEADER_H + 6;
+            if y >= top {
+                let row = ((y - top) / 32) as usize;
+                if row < visible {
+                    if let Some(place) = self.places.get(self.sidebar_scroll + row) {
+                        let path = place.path.clone();
+                        match button {
+                            1 => match open_place(&path) {
+                                Ok(()) => { self.navigate(&path); self.focus = Focus::Files; }
+                                Err(e) => self.status = format!("Cannot open {} · {e}", place.name),
+                            }
+                            3 if self.picker.is_none() => self.file_menu = Some((x, y, path, MenuTarget::Sidebar)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if let Some((mx, my)) = self.image_menu {
             if button == 1 || button == 3 {
                 let handled = self.handle_image_menu_click(mx, my, x, y);
                 self.image_menu = None;
-                if handled {
-                    return;
-                }
+                if handled { return; }
             }
         }
-        // Viewer interactions
         let (cx, cy, cw, _ch) = self.content_rect();
         // Viewer close (X) button.
         if self.viewer.is_some() && button == 1 {
@@ -3215,7 +3175,8 @@ impl App {
                 if button == 3 {
                     self.selected = Some(idx);
                     if let Some(entry) = self.entries.get(idx) {
-                        self.file_menu = Some((x, y, entry.path.clone()));
+                        let target = if entry.kind == FileKind::Directory { MenuTarget::Directory } else { MenuTarget::File };
+                        self.file_menu = Some((x, y, entry.path.clone(), target));
                     }
                     return;
                 }
@@ -3274,14 +3235,16 @@ impl App {
         let shift = state & u16::from(KeyButMask::SHIFT) != 0;
         let ctrl = state & u16::from(KeyButMask::CONTROL) != 0;
         let super_key = state & u16::from(KeyButMask::MOD4) != 0;
-        let column = usize::from(shift && mapping.keysyms_per_keycode > 1);
-        let keysym = mapping
-            .keysyms
-            .get(column)
-            .copied()
-            .filter(|&k| k != 0)
-            .or_else(|| mapping.keysyms.first().copied())
-            .unwrap_or(0);
+        let group = if state & u16::from(KeyButMask::MOD5) != 0 && mapping.keysyms.get(2).is_some_and(|k| *k != 0) { 2 } else { 0 };
+        let base = mapping.keysyms.get(group).copied().unwrap_or(0);
+        let alternate = mapping.keysyms.get(group + 1).copied().filter(|k| *k != 0);
+        let letter = char::from_u32(base).is_some_and(|c| base <= 0xff && c.is_alphabetic());
+        let keypad = alternate.is_some_and(|k| (0xffaa..=0xffb9).contains(&k));
+        let level = shift ^ (letter && state & u16::from(KeyButMask::LOCK) != 0)
+            ^ (keypad && state & u16::from(KeyButMask::MOD2) != 0);
+        let keysym = if level { alternate.unwrap_or_else(|| {
+            if letter { char::from_u32(base).and_then(|c| c.to_uppercase().next()).map_or(base, u32::from) } else { base }
+        }) } else { base };
 
         if self.edit_prompt.is_some() { self.edit_prompt_key(keysym, ctrl); return Ok(false); }
         if self.picker.is_some() { self.picker_key(keysym, ctrl, shift); return Ok(false); }
@@ -3318,10 +3281,11 @@ impl App {
                                 tab.scroll_to_bottom();
                                 if tab.bracketed_paste {
                                     tab.write_input(b"\x1b[200~");
-                                    tab.write_input(text.as_bytes());
+                                    let clean = text.replace(|c: char| c == '\x1b' || ('\u{80}'..='\u{9f}').contains(&c), "");
+                                    tab.write_input(clean.as_bytes());
                                     tab.write_input(b"\x1b[201~");
                                 } else {
-                                    tab.write_input(text.as_bytes());
+                                    tab.write_input(text.replace("\r\n", "\n").replace('\n', "\r").as_bytes());
                                 }
                             }
                         }
@@ -3353,25 +3317,8 @@ impl App {
                         }
                         return Ok(false);
                     }
-                    let bytes: Vec<u8> = match keysym {
-                        0xff0d => vec![b'\r'],
-                        0xff08 => vec![0x7f],
-                        0xff09 => vec![b'\t'],
-                        0xff1b => vec![0x1b],
-                        0xff52 => b"\x1b[A".to_vec(),
-                        0xff54 => b"\x1b[B".to_vec(),
-                        0xff53 => b"\x1b[C".to_vec(),
-                        0xff51 => b"\x1b[D".to_vec(),
-                        0xff50 => b"\x1b[H".to_vec(),
-                        0xff57 => b"\x1b[F".to_vec(),
-                        0xff55 => b"\x1b[5~".to_vec(),
-                        0xff56 => b"\x1b[6~".to_vec(),
-                        0xffff => b"\x1b[3~".to_vec(),
-                        0x20..=0x7e => terminal_printable_input(keysym, ctrl)
-                            .into_iter()
-                            .collect(),
-                        _ => Vec::new(),
-                    };
+                    let tab = &self.tabs[self.active_tab];
+                    let bytes = key_bytes(keysym, Self::modifiers(state), tab.application_cursor, tab.application_keypad);
                     if !bytes.is_empty() {
                         self.clear_terminal_selection();
                         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
@@ -3467,13 +3414,11 @@ impl App {
             return Ok(());
         }
         self.draw_header(&mut c);
-        self.draw_sidebar(&mut c);
-        if self.viewer.is_some() {
-            self.draw_viewer(&mut c);
-        } else {
-            self.draw_file_list(&mut c);
+        if self.terminal_mode != TerminalMode::Expanded {
+            self.draw_sidebar(&mut c);
+            if self.viewer.is_some() { self.draw_viewer(&mut c); } else { self.draw_file_list(&mut c); }
         }
-        if self.terminal_visible {
+        if self.terminal_mode != TerminalMode::Hidden {
             self.draw_terminal(&mut c);
         }
         self.draw_header_menus(&mut c);
@@ -3507,7 +3452,7 @@ impl App {
             c,
             71,
             33,
-            if self.terminal_visible { MINT_DARK } else { SOFT_INK },
+            if self.terminal_mode != TerminalMode::Hidden { MINT_DARK } else { SOFT_INK },
         );
         c.draw_round_rect(94, 18, 30, 30, 10, CARD);
         self.draw_sort_icon(c, 109, 33);
@@ -3530,10 +3475,11 @@ impl App {
             compact_path(&self.cwd, 60)
         };
         c.draw_text(&self.bold, &label, 18, 54, 14.0, MINT_DARK);
-        if !self.status.is_empty() {
+        let hint = if self.terminal_hover { self.terminal_mode.hint() } else { &self.status };
+        if !hint.is_empty() {
             c.draw_text(
                 &self.regular,
-                &compact(&self.status, 52),
+                &compact(hint, ((i32::from(self.width) - 218) / 6).max(0) as usize),
                 176,
                 27,
                 11.0,
@@ -3753,15 +3699,25 @@ impl App {
         }
     }
 
-    /// Add the current folder to the sidebar places (persisted).
     fn pin_current_folder(&mut self) {
-        if self.places.iter().any(|place| place.path == self.cwd) {
-            self.status = "Folder already in sidebar".into();
-            return;
+        self.change_sidebar(&self.cwd.clone(), true);
+    }
+
+    fn change_sidebar(&mut self, path: &Path, show: bool) {
+        match set_visible(path, show) {
+            Ok(()) => {
+                self.places = places();
+                let max = self.places.len().saturating_sub(self.sidebar_rows());
+                if show {
+                    if let Some(i) = self.places.iter().position(|p| p.path == path) {
+                        self.sidebar_scroll = i.saturating_sub(self.sidebar_rows().saturating_sub(1));
+                    }
+                }
+                self.sidebar_scroll = self.sidebar_scroll.min(max);
+                self.status = if show { "Added to sidebar" } else { "Hidden from sidebar" }.into();
+            }
+            Err(e) => self.status = format!("Could not save sidebar · {e}"),
         }
-        add_pinned(&self.cwd);
-        self.places = places();
-        self.status = "Folder added to sidebar".into();
     }
 
     fn action_copy_path(&mut self, path: &Path) {
@@ -3834,11 +3790,23 @@ impl App {
         c.draw_circle(cx + 7, cy, 2, MINT_DARK);
     }
 
+    fn sidebar_rows(&self) -> usize {
+        ((self.content_rect().3 - 6).max(0) / 32) as usize
+    }
+
     fn draw_sidebar(&self, c: &mut Canvas) {
         let (_, ty, _, _) = self.terminal_rect();
         c.draw_rect(0, HEADER_H, SIDEBAR_W, ty - HEADER_H, Color::rgb(240, 248, 252));
         c.draw_rect(SIDEBAR_W - 1, HEADER_H, 1, ty - HEADER_H, Color::rgba(176, 198, 210, 110));
-        for (idx, place) in self.places.iter().enumerate() {
+        let visible = self.sidebar_rows();
+        let offset = self.sidebar_scroll.min(self.places.len().saturating_sub(visible));
+        if visible > 0 && self.places.len() > visible {
+            let track = visible as i32 * 32;
+            let thumb = (track * visible as i32 / self.places.len() as i32).max(8);
+            let pos = (track-thumb) * offset as i32 / (self.places.len()-visible) as i32;
+            c.draw_round_rect(SIDEBAR_W-5, HEADER_H+6+pos, 3, thumb, 2, MUTED);
+        }
+        for (idx, place) in self.places.iter().skip(offset).take(visible).enumerate() {
             let y = HEADER_H + 10 + idx as i32 * 32;
             if y + 28 > ty {
                 break;
@@ -4147,14 +4115,26 @@ impl App {
     const FILE_MENU_ITEMS: [&'static str; 8] =
         ["Copy path", "Copy", "Paste", "Copy parent path", "Rename (F2)", "Cut", "New folder", "Move to Trash"];
 
+    fn file_menu_items(&self) -> Vec<&'static str> {
+        match self.file_menu.as_ref().map(|m| m.3) {
+            Some(MenuTarget::Sidebar) => vec!["Hide from sidebar"],
+            Some(MenuTarget::Directory) => {
+                let mut items = Self::FILE_MENU_ITEMS.to_vec();
+                items.insert(0, "Add to sidebar");
+                items
+            }
+            _ => Self::FILE_MENU_ITEMS.to_vec(),
+        }
+    }
+
     fn file_menu_geometry(&self) -> (i32, i32, i32, i32) {
         let (mx, my) = self
             .file_menu
             .as_ref()
-            .map(|(x, y, _)| (*x, *y))
+            .map(|(x, y, _, _)| (*x, *y))
             .unwrap_or((0, 0));
         let w = 190;
-        let h = Self::FILE_MENU_ITEMS.len() as i32 * 30 + 10;
+        let h = self.file_menu_items().len() as i32 * 30 + 10;
         let x = mx.min(i32::from(self.width) - w - 6).max(4);
         let y = my.min(i32::from(self.height) - h - 6).max(4);
         (x, y, w, h)
@@ -4167,10 +4147,10 @@ impl App {
         let (gx, gy, gw, gh) = self.file_menu_geometry();
         c.draw_round_rect(gx, gy, gw, gh, 10, Color::rgb(250, 254, 255));
         c.draw_round_rect(gx, gy, gw, gh, 10, Color::rgba(176, 198, 210, 90));
-        for (i, label) in Self::FILE_MENU_ITEMS.iter().enumerate() {
+        for (i, label) in self.file_menu_items().iter().enumerate() {
             let ry = gy + 5 + i as i32 * 30;
             // Grey out "Paste" until something has been copied.
-            let color = if i == 2 && self.copied_path.is_none() {
+            let color = if *label == "Paste" && self.copied_path.is_none() {
                 MUTED
             } else {
                 INK
@@ -4181,14 +4161,20 @@ impl App {
 
     /// Returns true when the click landed on a menu item (so the caller consumes it).
     fn handle_file_menu_click(&mut self, x: i32, y: i32) -> bool {
-        let Some((_, _, path)) = self.file_menu.clone() else {
+        let Some((_, _, path, target)) = self.file_menu.clone() else {
             return false;
         };
         let (gx, gy, gw, gh) = self.file_menu_geometry();
         if x < gx || x >= gx + gw || y < gy || y >= gy + gh {
             return false;
         }
-        let row = ((y - gy - 5) / 30).clamp(0, Self::FILE_MENU_ITEMS.len() as i32 - 1);
+        if y < gy+5 || y >= gy+gh-5 { return true; }
+        let mut row = (y - gy - 5) / 30;
+        if target == MenuTarget::Sidebar { self.change_sidebar(&path, false); return true; }
+        if target == MenuTarget::Directory {
+            if row == 0 { self.change_sidebar(&path, true); return true; }
+            row -= 1;
+        }
         match row {
             0 => self.action_copy_path(&path),
             1 => self.action_copy_entry(&path),
@@ -4538,9 +4524,14 @@ impl App {
             1,
             Color::rgba(176, 198, 210, 120),
         );
-        let tab_w = 148;
-        for (idx, tab) in self.tabs.iter().enumerate() {
-            let x = 8 + idx as i32 * tab_w;
+        if self.terminal_mode == TerminalMode::Split {
+            c.draw_rect(tx, ty-DIVIDER_H, tw, DIVIDER_H, Color::rgb(215,230,237));
+            c.draw_round_rect(tx+tw/2-20, ty-5, 40, 2, 1, MUTED);
+        }
+        let (first,count,tab_w) = self.terminal_tab_layout();
+        for (slot, tab) in self.tabs.iter().skip(first).take(count).enumerate() {
+            let idx = first + slot;
+            let x = 8 + slot as i32 * tab_w;
             let active = idx == self.active_tab;
             c.draw_round_rect(
                 x,
@@ -4555,9 +4546,9 @@ impl App {
                 },
             );
             let label = if tab.busy() {
-                format!("{} *", compact(&tab.title, 12))
+                format!("{} *", compact(&tab.title, ((tab_w-34)/7).max(1) as usize))
             } else {
-                compact(&tab.title, 14)
+                compact(&tab.title, ((tab_w-28)/7).max(1) as usize)
             };
             c.draw_text(
                 &self.regular,
@@ -4574,7 +4565,7 @@ impl App {
             c.draw_text(&self.regular, "x", x + tab_w - 18, ty + 8, 11.0, MUTED);
         }
         // "+" new tab
-        let plus_x = 8 + self.tabs.len() as i32 * tab_w;
+        let plus_x = 8 + count as i32 * tab_w;
         c.draw_round_rect(plus_x, ty + 4, 26, TAB_BAR_H - 8, 7, CARD);
         c.draw_text_center(&self.regular, "+", plus_x + 13, ty + 7, 13.0, MINT_DARK);
         // Hide button
@@ -4593,30 +4584,26 @@ impl App {
             let Some(cells) = tab.display_row(row) else {
                 continue;
             };
-            for col in 0..cells.len() {
-                if self.terminal_cell_selected(row, col) {
-                    c.draw_rect(
-                        10 + col as i32 * CELL_W,
-                        y,
-                        CELL_W,
-                        CELL_H,
-                        Color::rgba(73, 156, 231, 105),
-                    );
+            // Fill all backgrounds before drawing glyphs that span two columns.
+            for (col, cell) in cells.iter().take(tab.cols).enumerate() {
+                let x = 10 + col as i32 * CELL_W;
+                let bg = if cell.inverse { cell.fg } else { cell.bg };
+                if bg != TERM_BG { c.draw_rect(x,y,CELL_W,CELL_H,bg); }
+                if self.terminal_cell_selected(row,col) {
+                    c.draw_rect(x,y,CELL_W,CELL_H, Color::rgba(73,156,231,105));
                 }
             }
-            // Position every glyph on the PTY's fixed cell grid. Drawing a
-            // whole run uses the font's fractional advance, which accumulates
-            // an offset between the visible text and the grid cursor.
-            for (col, cell) in cells.iter().enumerate() {
-                if cell.ch != ' ' {
-                    c.draw_text(
-                        &self.mono,
-                        &cell.ch.to_string(),
-                        10 + col as i32 * CELL_W,
-                        y,
-                        13.0,
-                        cell.fg,
-                    );
+            for (col, cell) in cells.iter().take(tab.cols).enumerate() {
+                let x = 10 + col as i32 * CELL_W;
+                let fg = if cell.inverse { cell.bg } else { cell.fg };
+                if cell.underline { c.draw_rect(x,y+CELL_H-2,CELL_W,1,fg); }
+                if cell.continuation || cell.ch == ' ' { continue; }
+                let mono = if cell.bold { &self.mono_bold } else { &self.mono };
+                let font = if mono.glyph(cell.ch).id().0 == 0 && term_cjk(cell.ch) {
+                    self.cjk_font.get_or_init(system_cjk_font).as_ref().unwrap_or(mono)
+                } else { mono };
+                for glyph in cell.text().chars() {
+                    c.draw_text(font, glyph.encode_utf8(&mut [0;4]), x, y, 13.0, fg);
                 }
             }
         }
@@ -4660,7 +4647,7 @@ impl App {
             );
         }
         // Cursor
-        if !tab.dead && self.focus == Focus::Terminal && tab.scrollback == 0 {
+        if !tab.dead && tab.cursor_visible && self.focus == Focus::Terminal && tab.scrollback == 0 {
             let cx = 10 + tab.cur_x as i32 * CELL_W;
             let cy = origin_y + tab.cur_y as i32 * CELL_H;
             c.draw_rect(cx, cy + 1, CELL_W, CELL_H - 2, Color::rgba(29, 145, 137, 145));

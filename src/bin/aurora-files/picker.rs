@@ -97,7 +97,7 @@ impl App {
         self.conn.change_property8(PropMode::REPLACE, self.window, title_atom,
             self.utf8_string_atom, picker.title.as_bytes())?;
         self.picker = Some(picker);
-        self.terminal_visible = false;
+        self.terminal_mode = TerminalMode::Hidden;
         self.focus = Focus::Files;
         self.edit_prompt = None;
         self.show_hidden = false;
