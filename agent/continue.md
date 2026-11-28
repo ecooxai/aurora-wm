@@ -29,7 +29,7 @@ For rollback, verify the host-specific backup hash and currently awake level. St
 | 2, `617d23a8` | 31/31 in 3.944 s | 64.030 s | 88.328 s | Nested desktop tests passed. Review found blocking audio/device work and an incomplete helper timeout. |
 | 3, `7399c9ad` | 35/35 in 4.680 s | 52.838 s | 51.439 s | Installed on both hosts. The iPad restored exact raw brightness. Ruby exposed a writable brightness attribute and a read-only power attribute. |
 | 4a, `56855bc0` | 38/38 in 2.922 s | 58.647 s | 52.296 s | Host-only. Independent review caught an external-wake signal derived from raw brightness while power could remain off. |
-| 4b, `96d6c915` | 40/40 in 1.893 s | 53.521 s | 53.944 s | Both installed executables match this source tree. The locked check took 0.744 s; the tests themselves took 0.46 s. |
+| 4b, `96d6c915` | 40/40 in 1.893 s | 53.521 s | 53.944 s | Both installed executables match this source tree. The locked check took 0.744 s. The test body took 0.46 s. |
 
 - On `:11`, the fullscreen client stayed at 1024 × 768 with its fullscreen atom throughout. A gesture that started outside the edge and a gesture that reached only 75 pixels left the bar hidden. An edge-to-100-pixel gesture showed the bar at 0.404, 1.004, 9.003 and 9.903 seconds and hid it by 10.405 seconds.
 - Candidate 2's virtual sleep cycle preserved Ruby's raw 7355 of 7500, actual 0 and power 4 across 177 one-second samples. Its 221-second desktop run had median WM CPU 1.0%, p95 6.0% and median RSS 13.2 MiB. The final installed Ruby binary repeated the virtual negative test with raw and actual 3589 of 7500 and power 0 throughout.
@@ -41,3 +41,5 @@ The [numeric verification record](verification/gpt-6.2-astra-task_breakdown-wtru
 ## Remaining device checks
 
 The final iPad physical blank/wake and real fullscreen interaction require a quiet interval. An independent Chromium Aquarium session was active during the final rollout. Its GPU process mapped the separate private R62 driver. Preserve that process and the operator's current brightness. The final Ruby physical brightness-only cycle is queued for a quiet interval. Check the verification record for subsequent measured observations.
+
+At 09:42 UTC on 2026-11-28, a separate media/WSI test held the device's existing `/run/lock/meakmcp-ipad-gpu-test.lock`. Its lock-holder PID was 274228, its measured browser PID was 274242 and its private R62 GPU process was 274278. Process identities change between experiments. Inspect the current holder and acquire this existing lock nonblocking before a new physical acceptance pass, then release it after cleanup.
