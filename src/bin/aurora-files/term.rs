@@ -17,6 +17,26 @@ pub const MAX_HISTORY_LINES: usize = 50_000;
 const MAX_HISTORY_CELLS: usize = 1_000_000;
 const READ_BUDGET: usize = 16 * 1024;
 const WRITE_BUDGET: usize = 64 * 1024;
+pub const MAX_PENDING_INPUT: usize = 4 * 1024 * 1024;
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputError {
+    TooLarge,
+    Full,
+    Closed,
+}
+
+impl std::fmt::Display for InputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TooLarge => "Terminal input exceeds the 4 MiB limit",
+            Self::Full => "Terminal input queue is full",
+            Self::Closed => "Terminal session has closed",
+        })
+    }
+}
 
 #[derive(Clone)]
 pub struct Cell {
@@ -28,6 +48,7 @@ pub struct Cell {
     pub inverse: bool,
     pub continuation: bool,
     wide: bool,
+    printed: bool,
     marks: Option<Box<String>>,
 }
 
@@ -42,21 +63,27 @@ impl Default for Cell {
             inverse: false,
             continuation: false,
             wide: false,
+            printed: false,
             marks: None,
         }
     }
 }
 
 impl Cell {
+    /// True for an untouched or erased cell, including colored erase backgrounds.
+    pub fn is_padding(&self) -> bool {
+        !self.printed
+    }
+    /// Borrow the base character and its combining marks without allocating.
+    pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        let marks = self.marks.as_deref().map(String::as_str).unwrap_or("");
+        (!self.continuation)
+            .then_some(self.ch)
+            .into_iter()
+            .chain(marks.chars())
+    }
     pub fn text(&self) -> String {
-        if self.continuation {
-            return String::new();
-        }
-        let mut text = self.ch.to_string();
-        if let Some(marks) = &self.marks {
-            text.push_str(marks);
-        }
-        text
+        self.chars().collect()
     }
 }
 
@@ -71,13 +98,33 @@ struct Cursor {
     pen: Cell,
 }
 
+#[derive(Clone)]
+struct Row {
+    cells: Vec<Cell>,
+    // Exclusive end of text continued on the next physical row.
+    wrap_end: Option<usize>,
+}
+
+impl Row {
+    fn new(cols: usize, blank: &Cell) -> Self {
+        Self {
+            cells: vec![blank.clone(); cols],
+            wrap_end: None,
+        }
+    }
+    fn erase(&mut self, blank: &Cell) {
+        self.cells.fill(blank.clone());
+        self.wrap_end = None;
+    }
+}
+
 pub struct Screen {
     pub cols: usize,
     pub rows: usize,
     pub cur_x: usize,
     pub cur_y: usize,
     pub scrollback: usize,
-    grid: Vec<Vec<Cell>>,
+    grid: Vec<Row>,
     top: usize,
     bottom: usize,
     pen: Cell,
@@ -96,7 +143,7 @@ impl Screen {
             cur_x: 0,
             cur_y: 0,
             scrollback: 0,
-            grid: vec![vec![Cell::default(); cols]; rows],
+            grid: vec![Row::new(cols, &Cell::default()); rows],
             top: 0,
             bottom: rows - 1,
             pen: Cell::default(),
@@ -161,7 +208,7 @@ impl Screen {
     }
     fn clear(&mut self, y: usize, mut start: usize, mut end: usize) {
         let blank = self.blank();
-        let row = &mut self.grid[y];
+        let row = &mut self.grid[y].cells;
         if start >= end {
             return;
         }
@@ -177,7 +224,8 @@ impl Screen {
         let x = self.cur_x;
         let count = n.min(self.cols - x);
         let blank = self.blank();
-        let row = &mut self.grid[self.cur_y];
+        self.grid[self.cur_y].wrap_end = None;
+        let row = &mut self.grid[self.cur_y].cells;
         if insert {
             row[x..].rotate_right(count);
             row[x..x + count].fill(blank.clone());
@@ -201,21 +249,23 @@ fn repair_wide(row: &mut [Cell], blank: &Cell) {
 
 #[derive(Default)]
 struct History {
-    lines: VecDeque<Vec<Cell>>,
+    lines: VecDeque<Row>,
+    first_line: u64,
     cells: usize,
 }
 
 impl History {
-    fn push(&mut self, row: Vec<Cell>) {
-        self.cells += row.capacity();
+    fn push(&mut self, row: Row) {
+        self.cells += row.cells.capacity();
         self.lines.push_back(row);
         while self.lines.len() > MAX_HISTORY_LINES || self.cells > MAX_HISTORY_CELLS {
-            self.cells -= self.lines.pop_front().unwrap().capacity();
+            self.cells -= self.lines.pop_front().unwrap().cells.capacity();
+            self.first_line += 1;
         }
     }
-    fn pop(&mut self) -> Option<Vec<Cell>> {
+    fn pop(&mut self) -> Option<Row> {
         let row = self.lines.pop_back()?;
-        self.cells -= row.capacity();
+        self.cells -= row.cells.capacity();
         Some(row)
     }
 }
@@ -238,6 +288,7 @@ pub struct Tab {
     screen: Screen,
     other: Option<Screen>,
     history: History,
+    screen_generation: u64,
     pub title: String,
     pub cwd: PathBuf,
     pub dead: bool,
@@ -572,6 +623,7 @@ impl Tab {
             screen: Screen::new(cols, rows),
             other: None,
             history: History::default(),
+            screen_generation: 0,
             title,
             cwd,
             dead: false,
@@ -604,12 +656,50 @@ impl Tab {
         fg > 0 && fg != self.pid
     }
 
-    pub fn write_input(&mut self, bytes: &[u8]) {
+    /// While Aurora owns the unreaped child, its process ID cannot be recycled.
+    pub fn live_shell_pid(&self) -> Option<libc::pid_t> {
+        (self.owns_child && !self.dead && self.pid > 0).then_some(self.pid)
+    }
+
+    pub fn write_input(&mut self, bytes: &[u8]) -> Result<(), InputError> {
+        self.queue_input(bytes, false)
+    }
+
+    /// Queue a normalized paste as a single input operation, including its delimiters.
+    pub fn write_paste(&mut self, bytes: &[u8]) -> Result<(), InputError> {
+        self.queue_input(bytes, self.bracketed_paste)
+    }
+
+    fn queue_input(&mut self, bytes: &[u8], bracketed: bool) -> Result<(), InputError> {
         if self.dead {
-            return;
+            return Err(InputError::Closed);
+        }
+        let overhead = if bracketed {
+            PASTE_START.len() + PASTE_END.len()
+        } else {
+            0
+        };
+        let size = bytes.len().saturating_add(overhead);
+        if size > MAX_PENDING_INPUT {
+            return Err(InputError::TooLarge);
+        }
+        let required = self.pending.len() + size;
+        if required > MAX_PENDING_INPUT {
+            return Err(InputError::Full);
+        }
+        if required > self.pending.capacity() {
+            self.pending
+                .reserve_exact(required.next_power_of_two() - self.pending.len());
+        }
+        if bracketed {
+            self.pending.extend(PASTE_START);
         }
         self.pending.extend(bytes);
+        if bracketed {
+            self.pending.extend(PASTE_END);
+        }
         self.flush_pending();
+        Ok(())
     }
 
     fn flush_pending(&mut self) {
@@ -679,6 +769,7 @@ impl Tab {
         if (cols, rows) == (self.cols, self.rows) {
             return;
         }
+        self.screen_generation += 1;
         if self.pty >= 0 {
             unsafe {
                 libc::ioctl(self.pty, libc::TIOCSWINSZ, &winsize(cols, rows));
@@ -713,24 +804,62 @@ impl Tab {
         self.screen.scrollback = 0;
     }
 
+    /// Absolute row at the top of the viewport. Primary history eviction preserves
+    /// the numbers of retained rows. Alternate screens have no history.
+    pub fn viewport_line(&self) -> u64 {
+        if self.alternate_screen {
+            0
+        } else {
+            self.history.first_line + (self.history.lines.len() - self.scrollback) as u64
+        }
+    }
+
+    /// Row positions belong to one generation. Screen switches, resize, history
+    /// clearing and region scrolls that reorder rows invalidate old positions.
+    pub fn screen_generation(&self) -> u64 {
+        self.screen_generation
+    }
+
+    /// Look up a retained absolute row and its optional exclusive soft-wrap end.
+    /// A clipped historic row exposes only cells visible at the current width.
+    pub fn line_at(&self, line: u64) -> Option<(&[Cell], Option<usize>)> {
+        let row = if self.alternate_screen {
+            self.grid.get(usize::try_from(line).ok()?)?
+        } else {
+            let index = usize::try_from(line.checked_sub(self.history.first_line)?).ok()?;
+            if index < self.history.lines.len() {
+                self.history.lines.get(index)?
+            } else {
+                self.grid.get(index - self.history.lines.len())?
+            }
+        };
+        let cells = &row.cells[..row.cells.len().min(self.cols)];
+        Some((cells, row.wrap_end.map(|end| end.min(cells.len()))))
+    }
+
     pub fn display_row(&self, row: usize) -> Option<&[Cell]> {
         if row >= self.rows {
             return None;
         }
-        let cells = if row < self.scrollback {
-            self.history
-                .lines
-                .get(self.history.lines.len() - self.scrollback + row)?
-        } else {
-            self.grid.get(row - self.scrollback)?
-        };
-        Some(&cells[..cells.len().min(self.cols)])
+        self.line_at(self.viewport_line() + row as u64)
+            .map(|(cells, _)| cells)
+    }
+
+    /// Some(end) joins this display row to its successor without a newline.
+    /// Cells beyond end are layout padding left by a wide glyph or a resize.
+    pub fn display_row_wrap_end(&self, row: usize) -> Option<usize> {
+        if row >= self.rows {
+            return None;
+        }
+        self.line_at(self.viewport_line() + row as u64)
+            .and_then(|(_, end)| end)
     }
 
     fn switch_screen(&mut self, mode: usize, enable: bool) {
         if enable == self.alternate_screen {
             return;
         }
+        self.screen_generation += 1;
         let next = if enable && mode == 1049 {
             let mut alt = Screen::new(self.cols, self.rows);
             alt.pen = self.pen.clone();
@@ -749,6 +878,16 @@ impl Tab {
         self.alternate_screen = enable;
     }
 
+    fn row_before_mut(&mut self, row: usize) -> Option<&mut Row> {
+        if row > 0 {
+            self.screen.grid.get_mut(row - 1)
+        } else if !self.alternate_screen {
+            self.history.lines.back_mut()
+        } else {
+            None
+        }
+    }
+
     fn scroll(&mut self, top: usize, bottom: usize, n: usize, up: bool, keep: bool) {
         if top > bottom {
             return;
@@ -757,41 +896,60 @@ impl Tab {
         if n == 0 {
             return;
         }
+        let retain = up && keep && !self.alternate_screen && top == 0 && bottom + 1 == self.rows;
+        if !retain {
+            self.screen_generation += 1;
+            if let Some(previous) = self.row_before_mut(top) {
+                previous.wrap_end = None;
+            }
+        }
         let blank = self.blank();
         let s = &mut self.screen;
         let rows = &mut s.grid[top..=bottom];
         if up {
+            // The former last row will be followed by a fresh row.
+            rows.last_mut().unwrap().wrap_end = None;
             rows.rotate_left(n);
             let end = rows.len();
             for row in &mut rows[end - n..] {
-                if keep && !self.alternate_screen && top == 0 && bottom + 1 == s.rows {
+                if retain {
                     self.history
-                        .push(std::mem::replace(row, vec![blank.clone(); s.cols]));
+                        .push(std::mem::replace(row, Row::new(s.cols, &blank)));
                     if s.scrollback > 0 {
                         s.scrollback = (s.scrollback + 1).min(self.history.lines.len());
                     }
                 } else {
-                    row.fill(blank.clone());
+                    row.erase(&blank);
                 }
             }
         } else {
             rows.rotate_right(n);
             for row in &mut rows[..n] {
-                row.fill(blank.clone());
+                row.erase(&blank);
             }
+            rows.last_mut().unwrap().wrap_end = None;
         }
     }
 
-    fn index(&mut self, down: bool) {
+    fn index(&mut self, down: bool, wrap_end: Option<usize>) {
         self.screen.wrap = false;
-        if down && self.cur_y == self.bottom {
+        let y = self.cur_y;
+        if down && y == self.bottom {
             self.scroll(self.top, self.bottom, 1, true, true);
-        } else if !down && self.cur_y == self.top {
+            // The predecessor can be in history when the screen is one row tall.
+            if let Some(end) = wrap_end {
+                if let Some(previous) = self.row_before_mut(y) {
+                    previous.wrap_end = Some(end);
+                }
+            }
+        } else if !down && y == self.top {
             self.scroll(self.top, self.bottom, 1, false, false);
         } else if down {
-            self.screen.cur_y = (self.cur_y + 1).min(self.rows - 1);
+            let next = (y + 1).min(self.rows - 1);
+            self.screen.grid[y].wrap_end = wrap_end.filter(|_| next != y);
+            self.screen.cur_y = next;
         } else {
-            self.screen.cur_y = self.cur_y.saturating_sub(1);
+            self.screen.cur_y = y.saturating_sub(1);
         }
     }
 
@@ -810,10 +968,11 @@ impl Tab {
             } else {
                 return;
             };
-            let row = &mut s.grid[s.cur_y];
+            let row = &mut s.grid[s.cur_y].cells;
             if row[x].continuation {
                 x = x.saturating_sub(1);
             }
+            row[x].printed = true;
             let marks = row[x].marks.get_or_insert_with(Default::default);
             // Bound memory even for output containing only combining marks.
             if marks.len() + ch.len_utf8() <= 48 {
@@ -826,26 +985,29 @@ impl Tab {
             width = 1;
         }
         if self.autowrap && (self.wrap || self.cur_x + width > self.cols) {
+            let end = if self.wrap { self.cols } else { self.cur_x };
             self.screen.cur_x = 0;
-            self.index(true);
+            self.index(true, Some(end));
         }
         let s = &mut self.screen;
         if self.insert {
             s.edit_chars(width, true);
         }
         let x = s.cur_x;
-        let row = &s.grid[s.cur_y];
+        let row = &s.grid[s.cur_y].cells;
         if row[x].continuation || row[x].wide || (width == 2 && row[x + 1].wide) {
             s.clear(s.cur_y, x, x + width);
         }
         let mut cell = s.pen.clone();
         cell.ch = ch;
+        cell.printed = true;
         cell.wide = width == 2;
-        s.grid[s.cur_y][x] = cell;
+        s.grid[s.cur_y].cells[x] = cell;
         if width == 2 {
             let mut tail = s.pen.clone();
             tail.continuation = true;
-            s.grid[s.cur_y][x + 1] = tail;
+            tail.printed = true;
+            s.grid[s.cur_y].cells[x + 1] = tail;
         }
         s.wrap = self.autowrap && x + width == s.cols;
         s.cur_x = (x + width).min(s.cols - 1);
@@ -965,7 +1127,7 @@ impl Tab {
                 return;
             }
             '\n' | '\x0b' | '\x0c' => {
-                self.index(true);
+                self.index(true, None);
                 return;
             }
             '\r' => {
@@ -989,11 +1151,11 @@ impl Tab {
                     ']' => self.begin(Parse::Osc),
                     'P' | 'X' | '^' | '_' => self.begin(Parse::Ignored),
                     '(' | ')' | '*' | '+' | '%' | '#' => self.parse = Parse::Designate(ch),
-                    'D' => self.index(true),
-                    'M' => self.index(false),
+                    'D' => self.index(true, None),
+                    'M' => self.index(false, None),
                     'E' => {
                         self.screen.cur_x = 0;
-                        self.index(true);
+                        self.index(true, None);
                     }
                     '7' => self.screen.saved = self.cursor(),
                     '8' => {
@@ -1026,6 +1188,7 @@ impl Tab {
     }
 
     fn reset(&mut self) {
+        self.screen_generation += 1;
         self.screen = Screen::new(self.cols, self.rows);
         self.other = None;
         self.history = History::default();
@@ -1044,7 +1207,7 @@ impl Tab {
 
     fn reply(&mut self, bytes: &[u8]) {
         // A non-reading application cannot force unlimited query replies into memory.
-        if self.pending.len() < WRITE_BUDGET {
+        if bytes.len() <= WRITE_BUDGET.saturating_sub(self.pending.len()) {
             self.pending.extend(bytes);
         }
     }
@@ -1159,21 +1322,22 @@ impl Tab {
                     0 => {
                         self.erase_line(0);
                         for row in y + 1..self.rows {
-                            self.screen.clear(row, 0, cols);
+                            self.erase_cells(row, 0, cols);
                         }
                     }
                     1 => {
                         for row in 0..y {
-                            self.screen.clear(row, 0, cols);
+                            self.erase_cells(row, 0, cols);
                         }
                         self.erase_line(1);
                     }
                     2 => {
                         for row in 0..self.rows {
-                            self.screen.clear(row, 0, cols);
+                            self.erase_cells(row, 0, cols);
                         }
                     }
                     3 if !self.alternate_screen => {
+                        self.screen_generation += 1;
                         self.history = History::default();
                         self.screen.scrollback = 0;
                     }
@@ -1189,7 +1353,7 @@ impl Tab {
             'P' | '@' => self.screen.edit_chars(n, action == '@'),
             'X' => {
                 let end = x.saturating_add(n).min(self.cols);
-                self.screen.clear(y, x, end);
+                self.erase_cells(y, x, end);
             }
             'r' => {
                 let top = n - 1;
@@ -1222,12 +1386,25 @@ impl Tab {
         self.screen.wrap = false;
     }
 
+    fn erase_cells(&mut self, y: usize, start: usize, end: usize) {
+        if start == 0 && end == self.cols {
+            if let Some(previous) = self.row_before_mut(y) {
+                previous.wrap_end = None;
+            }
+        }
+        let edge = &mut self.screen.grid[y].wrap_end;
+        if edge.is_some_and(|boundary| start < boundary && end >= boundary) {
+            *edge = None;
+        }
+        self.screen.clear(y, start, end);
+    }
+
     fn erase_line(&mut self, mode: usize) {
         let (x, y, cols) = (self.cur_x, self.cur_y, self.cols);
         match mode {
-            0 => self.screen.clear(y, x, cols),
-            1 => self.screen.clear(y, 0, x + 1),
-            2 => self.screen.clear(y, 0, cols),
+            0 => self.erase_cells(y, x, cols),
+            1 => self.erase_cells(y, 0, x + 1),
+            2 => self.erase_cells(y, 0, cols),
             _ => {}
         }
     }
@@ -1360,7 +1537,10 @@ fn resize_screen(s: &mut Screen, cols: usize, rows: usize, mut history: Option<&
         s.cur_y -= removed;
         s.saved.y = s.saved.y.saturating_sub(removed);
     }
-    s.grid.truncate(rows);
+    if s.grid.len() > rows {
+        s.grid.truncate(rows);
+        s.grid[rows - 1].wrap_end = None;
+    }
     if rows > s.rows {
         if let Some(h) = history.as_mut() {
             let count = (rows - s.rows).min(h.lines.len());
@@ -1374,12 +1554,13 @@ fn resize_screen(s: &mut Screen, cols: usize, rows: usize, mut history: Option<&
     }
     let blank = Cell::default();
     for row in &mut s.grid {
-        if row.len() != cols {
-            row.resize(cols, blank.clone());
-            repair_wide(row, &blank);
+        if row.cells.len() != cols {
+            row.cells.resize(cols, blank.clone());
+            repair_wide(&mut row.cells, &blank);
+            row.wrap_end = row.wrap_end.map(|end| end.min(cols));
         }
     }
-    s.grid.resize_with(rows, || vec![blank.clone(); cols]);
+    s.grid.resize_with(rows, || Row::new(cols, &blank));
     s.cur_x = s.cur_x.min(cols - 1);
     s.saved.x = s.saved.x.min(cols - 1);
     s.saved.y = s.saved.y.min(rows - 1);
@@ -1481,7 +1662,7 @@ mod tests {
             assert_eq!(line(t, 1), "  !X");
             assert_eq!(t.title, "démo界");
             assert_eq!(t.cwd, Path::new("/a b"));
-            assert!(t.grid[0][2].continuation && t.grid[0][4].continuation);
+            assert!(t.grid[0].cells[2].continuation && t.grid[0].cells[4].continuation);
         };
         for cut in 0..=bytes.len() {
             let mut t = tab(12, 3);
@@ -1532,7 +1713,7 @@ mod tests {
         t.scroll_to_bottom();
         t.feed_bytes(b"X");
         assert_eq!(line(&t, 2), "fourX");
-        assert!(t.grid[2][4].fg == ansi_color(1, false));
+        assert!(t.grid[2].cells[4].fg == ansi_color(1, false));
         t.feed_bytes(b"\x1b[?47h");
         assert_eq!(line(&t, 2), "e");
         t.feed_bytes(b"\x1b[?1047l\x1b[?47h");
@@ -1572,15 +1753,15 @@ mod tests {
     fn sgr_inverse_color_and_background_erase() {
         let mut t = tab(12, 2);
         t.feed_bytes(b"\x1b[1;4;7;38;5;196;48;2;10;20;30mA\x1b[K");
-        let a = &t.grid[0][0];
+        let a = &t.grid[0].cells[0];
         assert!(a.bold && a.underline && a.inverse);
         assert!(a.bg == Color::rgb(10, 20, 30) && a.fg == Color::rgb(255, 0, 0));
-        assert!(t.grid[0][11].bg == a.bg);
+        assert!(t.grid[0].cells[11].bg == a.bg);
         t.feed_bytes(b"\x1b[22;24;27;38:2::1:2:3;48:5:237mB\x1b[0mC");
-        let b = &t.grid[0][1];
+        let b = &t.grid[0].cells[1];
         assert!(!b.bold && !b.underline && !b.inverse);
         assert!(b.fg == Color::rgb(1, 2, 3) && b.bg == Color::rgb(58, 58, 58));
-        assert!(t.grid[0][2].fg == TERM_FG && t.grid[0][2].bg == TERM_BG);
+        assert!(t.grid[0].cells[2].fg == TERM_FG && t.grid[0].cells[2].bg == TERM_BG);
     }
 
     #[test]
@@ -1595,14 +1776,93 @@ mod tests {
             b"\x1b[1;4R\x1b[?2;3R\x1b[0n\x1b[?1;2c\x1b[>0;1;0c\x1b[8;4;4t"
         );
         t.feed_bytes(b"\x1b7\x1b[1;1H\x1b8!");
-        assert_eq!(t.grid[2][2].ch, '!');
+        assert_eq!(t.grid[2].cells[2].ch, '!');
+    }
+
+    #[test]
+    fn wrap_links_follow_printed_text_and_distinguish_hard_line_breaks() {
+        let mut t = tab(4, 4);
+        t.feed_bytes(b"ab  ");
+        assert_eq!(t.display_row_wrap_end(0), None); // delayed until the next glyph
+        t.feed_bytes(b"X\r\n1234\r\nY");
+        assert_eq!(t.display_row_wrap_end(0), Some(4));
+        assert_eq!(t.display_row_wrap_end(1), None);
+        assert_eq!(t.display_row_wrap_end(2), None);
+        assert!(!t.display_row(0).unwrap()[3].is_padding());
+        assert!(t.display_row(1).unwrap()[3].is_padding());
+        t.feed_bytes(b"\x1b[1;1H\n");
+        assert_eq!(t.display_row_wrap_end(0), None);
+    }
+
+    #[test]
+    fn early_wide_wrap_omits_layout_padding_and_retains_explicit_spaces() {
+        let mut t = tab(4, 3);
+        t.feed_bytes("a  界 ".as_bytes());
+        assert_eq!(t.display_row_wrap_end(0), Some(3));
+        let first = t.display_row(0).unwrap();
+        assert!(!first[1].is_padding() && !first[2].is_padding() && first[3].is_padding());
+        let next = t.display_row(1).unwrap();
+        assert_eq!(next[0].text(), "界");
+        assert!(next[1].continuation && !next[1].is_padding());
+        assert!(!next[2].is_padding() && next[3].is_padding());
+        t.feed_bytes(b"\x1b[1;1H\x1b[2K");
+        assert_eq!(t.display_row_wrap_end(0), None);
+        assert!(t.display_row(0).unwrap().iter().all(Cell::is_padding));
+    }
+
+    #[test]
+    fn history_and_hidden_primary_keep_wraps_at_their_original_column() {
+        let mut t = tab(4, 3);
+        t.feed_bytes(b"ab  x\r\nB\r\nC");
+        assert_eq!(t.viewport_line(), 1);
+        assert_eq!(t.line_at(0).unwrap().1, Some(4));
+        t.scroll_view(1);
+        assert_eq!(t.viewport_line(), 0);
+        assert_eq!(t.display_row_wrap_end(0), Some(4));
+        let generation = t.screen_generation();
+        t.feed_bytes(b"\x1b[?1049h1234Z");
+        assert!(t.screen_generation() > generation);
+        assert_eq!(t.display_row_wrap_end(0), Some(4));
+        let alt_gen = t.screen_generation();
+        t.resize(7, 4);
+        assert_eq!(t.display_row_wrap_end(0), Some(4));
+        t.feed_bytes(b"\x1b[?1049l");
+        assert!(t.screen_generation() > alt_gen);
+        assert_eq!(t.display_row_wrap_end(0), Some(4));
+        assert_eq!(line(&t, 0), "ab");
+        assert_eq!(line(&t, 1), "x");
+        t.resize(3, 4);
+        assert_eq!(t.display_row_wrap_end(0), Some(3));
+        let generation = t.screen_generation();
+        t.feed_bytes(b"\x1b[3J\x1bc");
+        assert!(t.screen_generation() >= generation + 2);
+        assert_eq!(t.display_row_wrap_end(0), None);
+    }
+
+    #[test]
+    fn scrolling_regions_and_erases_detach_replaced_neighbors() {
+        let mut t = tab(4, 4);
+        t.feed_bytes(b"abcdefghijklmnop");
+        assert_eq!(t.display_row_wrap_end(1), Some(4));
+        t.feed_bytes(b"\x1b[2;4r\x1b[S");
+        assert_eq!(line(&t, 0), "abcd");
+        assert_eq!(line(&t, 1), "ijkl");
+        assert_eq!(t.display_row_wrap_end(0), None);
+        assert_eq!(t.display_row_wrap_end(1), Some(4));
+        assert_eq!(t.display_row_wrap_end(2), None);
+        t.feed_bytes(b"\x1b[3;1H\x1b[2K");
+        assert_eq!(t.display_row_wrap_end(1), None);
+        let mut one = tab(3, 1);
+        one.feed_bytes(b"abcd");
+        assert_eq!(one.line_at(0).unwrap().1, Some(3));
+        assert_eq!(one.display_row_wrap_end(0), None);
     }
 
     #[test]
     fn wide_overwrite_erase_delete_and_resize_leave_no_orphans() {
         let mut t = tab(6, 3);
         t.feed_bytes("ab界e\u{301}X".as_bytes());
-        assert_eq!(t.grid[0][4].text(), "e\u{301}");
+        assert_eq!(t.grid[0].cells[4].text(), "e\u{301}");
         t.feed_bytes(b"\x1b[1;4H!");
         assert_eq!(line(&t, 0), "ab !e\u{301}X");
         t.feed_bytes("\x1b[2;1Habc界\x1b[2;4H\x1b[P".as_bytes());
@@ -1612,10 +1872,10 @@ mod tests {
         t.feed_bytes("\x1b[3;3H界".as_bytes());
         t.resize(3, 3);
         assert_eq!(line(&t, 2), "ab");
-        assert!(t.grid.iter().flatten().all(|c| !c.wide && !c.continuation));
+        assert!(t.grid.iter().flat_map(|row| &row.cells).all(|c| !c.wide && !c.continuation));
         t.feed_bytes("\x1b[3;3H界".as_bytes());
         assert_eq!(line(&t, 2), "界");
-        assert!(t.grid[2][1].continuation);
+        assert!(t.grid[2].cells[1].continuation);
     }
 
     #[test]
@@ -1659,6 +1919,9 @@ mod tests {
         }
         assert_eq!(t.history.lines.len(), MAX_HISTORY_LINES);
         assert_eq!(t.scrollback, MAX_HISTORY_LINES);
+        assert!(t.viewport_line() > 0);
+        assert!(t.line_at(0).is_none());
+        assert!(t.line_at(t.viewport_line()).is_some());
         t.scroll_view(i32::MIN);
         assert_eq!(t.scrollback, 0);
     }
@@ -1669,6 +1932,57 @@ mod tests {
         let mut t = tab(80, 4);
         t.pty = master.into_raw_fd();
         (t, peer)
+    }
+
+    #[test]
+    fn a_closed_or_reaped_shell_has_no_followable_pid() {
+        let (mut t, _peer) = socket_tab();
+        let child = std::process::Command::new("/bin/true").spawn().unwrap();
+        t.pid = child.id() as libc::pid_t;
+        t.owns_child = true;
+        assert_eq!(t.live_shell_pid(), Some(t.pid));
+        t.dead = true;
+        assert_eq!(t.live_shell_pid(), None);
+        assert_eq!(t.write_input(b"x"), Err(InputError::Closed));
+        t.dead = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while t.owns_child {
+            t.poll();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!t.dead); // the PTY peer can outlive the shell
+        assert_eq!(t.live_shell_pid(), None);
+    }
+
+    #[test]
+    fn saturated_input_rejects_whole_frames_and_accepts_again_after_drain() {
+        let mut t = tab(5, 2);
+        t.bracketed_paste = true;
+        let payload = vec![b'p'; MAX_PENDING_INPUT];
+        assert_eq!(t.write_paste(&payload), Err(InputError::TooLarge));
+        assert!(t.pending.is_empty());
+        let start = MAX_PENDING_INPUT - PASTE_START.len();
+        t.write_input(&payload[..start]).unwrap();
+        assert_eq!(t.write_paste(b"!"), Err(InputError::Full));
+        assert_eq!(t.pending.len(), start);
+        t.write_input(b"123456").unwrap();
+        t.reply(b"\x1b[0n");
+        assert_eq!(t.pending.len(), MAX_PENDING_INPUT);
+        assert!(t.pending.capacity() <= MAX_PENDING_INPUT);
+        assert_eq!(t.write_input(b"x"), Err(InputError::Full));
+        assert!(t.pending.make_contiguous().ends_with(b"pp123456"));
+
+        let (master, mut peer) = UnixStream::pair().unwrap();
+        master.set_nonblocking(true).unwrap();
+        t.pty = master.into_raw_fd();
+        t.flush_pending();
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'p']);
+        t.write_paste(b"!").unwrap();
+        assert!(t.pending.make_contiguous().ends_with(b"123456\x1b[200~!\x1b[201~"));
+        assert!(t.pending.len() <= MAX_PENDING_INPUT);
     }
 
     #[test]
@@ -1686,11 +2000,12 @@ mod tests {
         };
         assert_eq!(rc, 0);
         reader.set_nonblocking(true).unwrap();
-        let mut expected: Vec<u8> = (0..200_000).map(|i| (i % 151) as u8).collect();
-        t.write_input(&expected);
+        t.bracketed_paste = true;
+        let payload: Vec<u8> = (0..200_000).map(|i| (i % 151) as u8).collect();
+        t.write_paste(&payload).unwrap();
         assert!(!t.pending.is_empty());
-        t.write_input(b"\x1b[201~enter\r");
-        expected.extend_from_slice(b"\x1b[201~enter\r");
+        t.write_input(b"enter\r").unwrap();
+        let expected = [PASTE_START, &payload, PASTE_END, b"enter\r"].concat();
         let mut result = Vec::new();
         let mut buf = [0; 4096];
         for _ in 0..512 {
