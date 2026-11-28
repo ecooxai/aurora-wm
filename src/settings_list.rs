@@ -108,6 +108,13 @@ pub(crate) struct ListState {
 }
 
 impl ListState {
+    pub(crate) fn refresh_detail(&mut self, entries: &[Arc<Entry>]) {
+        let Some(open) = &self.detail else { return; };
+        self.detail = entries.iter().find(|entry| entry.same_item(open)).cloned();
+        self.detail_lines.clear();
+        if self.detail.is_none() { self.detail_offset = 0; }
+    }
+
     fn replace_lines(&mut self, lines: Vec<Line>, view: Viewport) {
         let previous = self.cursor;
         let selected = previous.and_then(|index| self.lines.get(index));
@@ -568,6 +575,41 @@ mod tests {
         assert_eq!(detail.section, "System services");
         assert_eq!(detail.id, "qa-same.service");
         assert_eq!(detail.subtitle, "failed/failed");
+    }
+
+    #[test]
+    fn open_startup_detail_follows_unfiltered_service_and_closes_on_removal() {
+        fn service(scope: &'static str, state: &str, port: &str) -> Arc<Entry> {
+            Entry::new(scope, "foo.service", "foo.service", state, port.into(),
+                vec![port.into()], RowAction::Details)
+        }
+        let user = "Current user services";
+        let system = "System services";
+        let first = vec![service(user, "active/running", "TCP :4813"), service(system, "active/running", "TCP :4813")];
+        let view = Viewport::new(0, 39, 39);
+        let mut state = ListState { query: "4813".into(), search_open: true, ..Default::default() };
+        state.replace_lines(project(&first, &state.query), view);
+        state.navigate(0xff54, view);
+        state.detail = state.activate(None);
+        state.detail_offset = 2;
+        let list_offset = state.offset;
+
+        let fresh = vec![service(system, "active/running", "TCP :4813"), service(user, "failed/failed", "TCP :5914")];
+        state.refresh_detail(&fresh);
+        let open = state.detail.as_ref().unwrap();
+        assert_eq!(open.section, user);
+        assert_eq!(open.subtitle, "failed/failed");
+        assert_eq!(open.notes, ["TCP :5914"]);
+        assert_eq!(state.detail_offset, 2);
+        assert_eq!(state.offset, list_offset);
+
+        state.refresh_detail(&fresh[..1]);
+        assert!(state.detail.is_none());
+        assert!(state.search_open);
+        assert_eq!(state.query, "4813");
+        state.replace_lines(project(&fresh[..1], &state.query), view);
+        assert!(state.cursor.is_none());
+        assert_eq!(state.activate(None).unwrap().section, system);
     }
 
     #[test]

@@ -897,14 +897,14 @@ pub(crate) fn disconnect_current_wifi() -> Result<(), String> {
 }
 
 pub(crate) fn read_connected_wifi() -> Option<WifiConnection> {
-    let output = Command::new("nmcli")
-        .args(["-t", "-f", "DEVICE,TYPE,STATE", "dev", "status"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let device = String::from_utf8_lossy(&output.stdout)
+    read_connected_wifi_with(|program, args| {
+        let output = Command::new(program).args(args).output().ok()?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    })
+}
+
+fn read_connected_wifi_with(read: impl Fn(&str, &[&str]) -> Option<String>) -> Option<WifiConnection> {
+    let device = read("nmcli", &["-t", "-f", "DEVICE,TYPE,STATE", "dev", "status"])?
         .lines()
         .find_map(|line| {
             let parts = split_nmcli_line(line);
@@ -912,24 +912,15 @@ pub(crate) fn read_connected_wifi() -> Option<WifiConnection> {
                 .then(|| parts[0].clone())
         })?;
 
-    let ssid = Command::new("nmcli")
-        .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| active_wifi_ssid(&String::from_utf8_lossy(&output.stdout)))
+    let ap_args = ["-t", "-f", "ACTIVE,SSID", "dev", "wifi", "list", "ifname", &device, "--rescan", "no"];
+    let ssid = read("nmcli", &ap_args)
+        .and_then(|text| active_wifi_ssid(&text))
         .unwrap_or_else(|| device.clone());
-    let ip = Command::new("ip")
-        .args(["-o", "-4", "addr", "show", "dev", &device])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .windows(2)
-                .find_map(|parts| (parts[0] == "inet").then(|| parts[1].to_string()))
+    let ip = read("ip", &["-o", "-4", "addr", "show", "dev", &device])
+        .and_then(|text| {
+            let mut fields = text.split_whitespace();
+            fields.find(|field| *field == "inet")?;
+            fields.next().map(str::to_owned)
         });
     Some(WifiConnection { ssid, device, ip })
 }
@@ -960,6 +951,34 @@ fn split_nmcli_line(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod nmcli_tests {
     use super::*;
+
+    #[test]
+    fn connected_ssid_and_ip_belong_to_the_same_adapter() {
+        let aps = [("wlanB", r"yes:B\\network"), ("wlanA", r"yes: A\:network ")];
+        for (first, second, expected_ssid, expected_ip) in [
+            ("wlanA", "wlanB", " A:network ", "192.0.2.1/24"),
+            ("wlanB", "wlanA", r"B\network", "192.0.2.2/24"),
+        ] {
+            let connection = read_connected_wifi_with(|program, args| match (program, args) {
+                ("nmcli", ["-t", "-f", "DEVICE,TYPE,STATE", "dev", "status"]) =>
+                    Some(format!("{first}:wifi:connected\n{second}:wifi:connected")),
+                ("nmcli", ["-t", "-f", "ACTIVE,SSID", "dev", "wifi", "list", "ifname", device, "--rescan", "no"]) =>
+                    aps.iter().find(|(iface, _)| iface == device).map(|(_, ap)| (*ap).into()),
+                ("ip", ["-o", "-4", "addr", "show", "dev", device]) => {
+                    let address = match *device {
+                        "wlanA" => "192.0.2.1/24",
+                        "wlanB" => "192.0.2.2/24",
+                        _ => return None,
+                    };
+                    Some(format!("1: {device} inet {address} scope global"))
+                }
+                _ => panic!("unexpected command {program} {args:?}"),
+            }).unwrap();
+            assert_eq!(connection.device, first);
+            assert_eq!(connection.ssid, expected_ssid);
+            assert_eq!(connection.ip.as_deref(), Some(expected_ip));
+        }
+    }
 
     #[test]
     fn terse_fields_keep_literal_separators_backslashes_spaces_and_empty_fields() {

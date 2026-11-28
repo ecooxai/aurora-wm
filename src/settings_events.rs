@@ -184,7 +184,11 @@ impl Aurora {
                 }
                 Ok(SettingsData::Startup(snapshot)) => {
                     self.settings_data_pending &= !settings_pending::AUTOSTART;
-                    self.settings_cache.startup = Some(crate::settings_list::inventory_entries(snapshot));
+                    let entries = crate::settings_list::inventory_entries(snapshot);
+                    if self.settings.tab == SettingsTab::Startup {
+                        self.settings.list.refresh_detail(&entries);
+                    }
+                    self.settings_cache.startup = Some(entries);
                     self.settings_cache.startup_updated = Some(Instant::now());
                     redraw_tabs[3] = true;
                 }
