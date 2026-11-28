@@ -289,6 +289,7 @@ pub struct Tab {
     other: Option<Screen>,
     history: History,
     screen_generation: u64,
+    screen_instance: u64,
     pub title: String,
     pub cwd: PathBuf,
     pub dead: bool,
@@ -611,6 +612,13 @@ impl Tab {
         Some(tab)
     }
 
+    #[cfg(test)]
+    pub(super) fn from_output(cols: usize, rows: usize, bytes: &[u8]) -> Self {
+        let mut tab = Self::empty(PathBuf::new(), cols, rows);
+        tab.feed_bytes(bytes);
+        tab
+    }
+
     fn empty(cwd: PathBuf, cols: usize, rows: usize) -> Self {
         let title = cwd
             .file_name()
@@ -624,6 +632,7 @@ impl Tab {
             other: None,
             history: History::default(),
             screen_generation: 0,
+            screen_instance: 0,
             title,
             cwd,
             dead: false,
@@ -814,6 +823,11 @@ impl Tab {
         }
     }
 
+    /// The same live screen can resize or scroll while clipboard I/O is pending.
+    pub fn screen_instance(&self) -> u64 {
+        self.screen_instance
+    }
+
     /// Row positions belong to one generation. Screen switches, resize, history
     /// clearing and region scrolls that reorder rows invalidate old positions.
     pub fn screen_generation(&self) -> u64 {
@@ -859,6 +873,7 @@ impl Tab {
         if enable == self.alternate_screen {
             return;
         }
+        self.screen_instance += 1;
         self.screen_generation += 1;
         let next = if enable && mode == 1049 {
             let mut alt = Screen::new(self.cols, self.rows);
@@ -1188,6 +1203,7 @@ impl Tab {
     }
 
     fn reset(&mut self) {
+        self.screen_instance += 1;
         self.screen_generation += 1;
         self.screen = Screen::new(self.cols, self.rows);
         self.other = None;
@@ -1808,6 +1824,25 @@ mod tests {
         t.feed_bytes(b"\x1b[1;1H\x1b[2K");
         assert_eq!(t.display_row_wrap_end(0), None);
         assert!(t.display_row(0).unwrap().iter().all(Cell::is_padding));
+    }
+
+    #[test]
+    fn clipboard_owner_survives_scroll_and_resize_but_changes_on_screen_replacement() {
+        let mut t = tab(8, 4);
+        let primary = t.screen_instance();
+        t.feed_bytes(b"\x1b[?1049h");
+        let editor = t.screen_instance();
+        assert_ne!(primary, editor);
+        let generation = t.screen_generation();
+        t.feed_bytes(b"\x1b[2;3r\x1b[3;1H\n");
+        t.resize(9, 5);
+        assert!(t.screen_generation() > generation);
+        assert_eq!(t.screen_instance(), editor);
+        t.feed_bytes(b"\x1b[?1049l");
+        assert_ne!(t.screen_instance(), primary);
+        let returned = t.screen_instance();
+        t.feed_bytes(b"\x1bc");
+        assert_ne!(t.screen_instance(), returned);
     }
 
     #[test]

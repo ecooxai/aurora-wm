@@ -15,9 +15,14 @@ mod fsmodel;
 mod imgwin;
 mod term;
 mod places;
+mod terminal_clipboard;
 mod terminal_input;
 mod terminal_ui;
-use terminal_ui::{system_cjk_font, term_cjk};
+use terminal_clipboard::ClipboardAction;
+use terminal_ui::{
+    PendingCopy, ScreenId, ShellTab, TerminalClipboard, TerminalGrid, TerminalSelection,
+    system_cjk_font, term_cjk,
+};
 mod viewer;
 mod picker;
 use picker::*;
@@ -26,6 +31,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -150,13 +156,6 @@ impl SortMode {
     }
 }
 
-#[derive(Clone, Copy)]
-struct TerminalSelection {
-    tab: usize,
-    start: (usize, usize),
-    end: (usize, usize),
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FolderTabRole {
     Folder,
@@ -170,7 +169,7 @@ struct FolderTab {
 }
 
 struct TerminalGroup {
-    tabs: Vec<Tab>,
+    tabs: Vec<ShellTab>,
     active_tab: usize,
 }
 
@@ -305,17 +304,19 @@ struct App {
     terminal_mode: TerminalMode,
     divider_drag: Option<i32>,
     terminal_hover: bool,
-    terminal_mouse_button: Option<(u8, usize, usize)>,
-    last_mouse_cell: Option<(usize, usize)>,
+    terminal_mouse_button: Option<(ScreenId, u8, usize, usize)>,
+    last_mouse_cell: Option<(ScreenId, usize, usize)>,
     terminal_h: i32,
-    tabs: Vec<Tab>,
+    tabs: Vec<ShellTab>,
     active_tab: usize,
     terminal_groups: HashMap<u32, TerminalGroup>,
     last_terminal_cwd_check: Instant,
     terminal_sync_suppress_until: Instant,
     terminal_selection: Option<TerminalSelection>,
     terminal_selecting: bool,
-    terminal_copy_due: Option<Instant>,
+    pending_copy: Option<PendingCopy>,
+    terminal_clipboard: Option<TerminalClipboard>,
+    next_shell_id: u64,
     terminal_notice: Option<(String, Instant)>,
 
     /// Last time the current folder was re-scanned for changes.
@@ -369,16 +370,6 @@ fn register_default() {
     match status {
         Ok(s) if s.success() => println!("aurora-files registered as default file manager."),
         _ => eprintln!("could not run xdg-mime; is xdg-utils installed?"),
-    }
-}
-
-fn normalized_terminal_selection(
-    selection: TerminalSelection,
-) -> ((usize, usize), (usize, usize)) {
-    if selection.start <= selection.end {
-        (selection.start, selection.end)
-    } else {
-        (selection.end, selection.start)
     }
 }
 
@@ -504,30 +495,6 @@ fn copy_image_to_system_clipboard(path: &Path) -> bool {
         .and_then(|mut child| child.wait())
         .map(|status| status.success())
         .unwrap_or(false)
-}
-
-fn read_text_from_system_clipboard() -> Option<String> {
-    for (program, args) in [
-        (
-            "xclip",
-            &["-selection", "clipboard", "-o", "-target", "UTF8_STRING"][..],
-        ),
-        ("xclip", &["-selection", "clipboard", "-o"][..]),
-        ("xsel", &["--clipboard", "--output"][..]),
-    ] {
-        let Ok(output) = Command::new(program)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-        else {
-            continue;
-        };
-        if output.status.success() {
-            return String::from_utf8(output.stdout).ok();
-        }
-    }
-    None
 }
 
 fn read_current_desktop(
@@ -812,7 +779,9 @@ fn run(args: &[String]) -> AnyResult<()> {
         terminal_sync_suppress_until: Instant::now(),
         terminal_selection: None,
         terminal_selecting: false,
-        terminal_copy_due: None,
+        pending_copy: None,
+        terminal_clipboard: None,
+        next_shell_id: 0,
         terminal_notice: None,
         last_dir_refresh: Instant::now(),
         known_paths: HashSet::new(),
@@ -877,27 +846,21 @@ impl App {
         ((ch - 8).max(0) / ROW_H) as usize
     }
 
-    fn term_grid_size(&self) -> (usize, usize) {
-        let (_, _, tw, th) = self.terminal_rect();
-        let cols = ((tw - 20) / CELL_W).max(10) as usize;
-        let rows = ((th - TAB_BAR_H - 14) / CELL_H).max(3) as usize;
-        (cols, rows)
+    fn terminal_grid(&self) -> TerminalGrid {
+        TerminalGrid::from_rect(self.terminal_rect())
     }
 
-    // ------------------------------------------------------------ terminal
-
     fn resize_terminals(&mut self) {
-        if self.terminal_mode == TerminalMode::Hidden { return; }
-        let (cols, rows) = self.term_grid_size();
-        for tab in &mut self.tabs { tab.resize(cols, rows); }
-        self.clear_terminal_selection();
+        let grid = self.terminal_grid();
+        if grid.cols == 0 || grid.rows == 0 { return; }
+        for tab in &mut self.tabs { tab.resize(grid.cols, grid.rows); }
+        self.validate_terminal_owner();
     }
 
     fn set_terminal_mode(&mut self, mode: TerminalMode) {
+        self.leave_terminal_screen();
         self.terminal_mode = mode;
         self.divider_drag = None;
-        self.terminal_mouse_button = None;
-        self.clear_terminal_selection();
         self.file_menu = None;
         if mode == TerminalMode::Hidden {
             self.focus = Focus::Files;
@@ -912,9 +875,11 @@ impl App {
     }
 
     fn new_tab(&mut self) {
-        let (cols, rows) = self.term_grid_size();
-        if let Some(tab) = Tab::new(self.cwd.clone(), cols, rows) {
-            self.tabs.push(tab);
+        let grid = self.terminal_grid();
+        if let Some(shell) = Tab::new(self.cwd.clone(), grid.cols.max(1), grid.rows.max(1)) {
+            self.leave_terminal_screen();
+            self.next_shell_id += 1;
+            self.tabs.push(ShellTab::new(self.next_shell_id, shell));
             self.active_tab = self.tabs.len() - 1;
         } else {
             self.status = "Could not start shell".into();
@@ -923,6 +888,7 @@ impl App {
 
     fn close_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
+            self.leave_terminal_screen();
             self.tabs.remove(idx);
             if idx < self.active_tab { self.active_tab -= 1; }
         }
@@ -933,6 +899,7 @@ impl App {
     }
 
     fn switch_terminal_group(&mut self, workspace: u32) {
+        self.leave_terminal_screen();
         self.terminal_groups.insert(
             self.current_workspace,
             TerminalGroup {
@@ -946,8 +913,6 @@ impl App {
         } else {
             self.active_tab = 0;
         }
-        self.clear_terminal_selection();
-        self.terminal_notice = None;
     }
 
     fn sync_folder_to_active_terminal(&mut self) -> bool {
@@ -958,22 +923,15 @@ impl App {
             return false;
         }
         self.last_terminal_cwd_check = Instant::now();
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return false;
-        };
-        let Ok(path) = std::fs::read_link(format!("/proc/{}/cwd", tab.pid)) else {
-            return false;
-        };
-        if !path.is_dir() || path == tab.cwd {
-            return false;
-        }
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.cwd = path.clone();
-            tab.title = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "/".into());
-        }
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else { return false; };
+        let Some(pid) = tab.live_shell_pid() else { return false; };
+        let Ok(path) = std::fs::read_link(format!("/proc/{pid}/cwd")) else { return false; };
+        if path == tab.observed_cwd || !path.is_dir() { return false; }
+        tab.observed_cwd = path.clone();
+        tab.cwd = path.clone();
+        tab.title = path.file_name().map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/".into());
+        if self.cwd == path { return true; }
         self.cwd = path.clone();
         self.reset_dir_watch();
         self.refresh_entries();
@@ -2536,129 +2494,26 @@ impl App {
         );
     }
 
-    // ------------------------------------------------------------ terminal selection
-
-    fn clear_terminal_selection(&mut self) {
-        self.terminal_selection = None;
-        self.terminal_selecting = false;
-        self.terminal_copy_due = None;
-    }
-
-    fn terminal_cell_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
-        let tab = self.tabs.get(self.active_tab)?;
-        if tab.rows == 0 || tab.cols == 0 {
-            return None;
-        }
-        let (_, ty, _, th) = self.terminal_rect();
-        let origin_y = ty + TAB_BAR_H + 6;
-        if self.terminal_mode == TerminalMode::Hidden || y < origin_y || y >= ty + th {
-            return None;
-        }
-        let row = ((y - origin_y) / CELL_H).clamp(0, tab.rows as i32 - 1) as usize;
-        let col = ((x - 10) / CELL_W).clamp(0, tab.cols as i32 - 1) as usize;
-        Some((row, col))
-    }
-
-    fn update_terminal_selection(&mut self, x: i32, y: i32) -> bool {
-        if !self.terminal_selecting {
-            return false;
-        }
-        let Some(cell) = self.terminal_cell_at(x, y) else {
-            return false;
-        };
-        let Some(selection) = self.terminal_selection.as_mut() else {
-            return false;
-        };
-        if selection.end == cell {
-            return false;
-        }
-        selection.end = cell;
-        self.terminal_copy_due = None;
-        true
-    }
-
-    fn finish_terminal_selection(&mut self) {
-        if !self.terminal_selecting {
-            return;
-        }
-        self.terminal_selecting = false;
-        if self
-            .terminal_selected_text()
-            .is_some_and(|text| text.chars().count() >= 3)
-        {
-            self.terminal_copy_due = Some(Instant::now() + TERMINAL_COPY_DELAY);
-        } else {
-            self.terminal_copy_due = None;
-        }
-    }
-
-    fn terminal_cell_selected(&self, row: usize, col: usize) -> bool {
-        let Some(selection) = self.terminal_selection else {
-            return false;
-        };
-        if selection.tab != self.active_tab {
-            return false;
-        }
-        let (start, end) = normalized_terminal_selection(selection);
-        (row, col) >= start && (row, col) <= end
-    }
-
-    fn terminal_selected_text(&self) -> Option<String> {
-        let selection = self.terminal_selection?;
-        let tab = self.tabs.get(selection.tab)?;
-        let (start, end) = normalized_terminal_selection(selection);
-        let mut lines = Vec::new();
-        for row in start.0..=end.0.min(tab.rows.saturating_sub(1)) {
-            let cells = tab.display_row(row)?;
-            let first = if row == start.0 { start.1 } else { 0 };
-            let last = if row == end.0 {
-                end.1.min(cells.len().saturating_sub(1))
-            } else {
-                cells.len().saturating_sub(1)
-            };
-            let line: String = if first <= last {
-                cells[first..=last].iter().filter(|cell| !cell.continuation).map(|cell| cell.text()).collect()
-            } else {
-                String::new()
-            };
-            lines.push(line.trim_end().to_string());
-        }
-        Some(lines.join("\n").trim_end().to_string())
-    }
-
-    fn copy_terminal_selection_if_due(&mut self) -> bool {
-        let Some(due) = self.terminal_copy_due else {
-            return false;
-        };
-        if Instant::now() < due {
-            return false;
-        }
-        self.terminal_copy_due = None;
-        let Some(text) = self
-            .terminal_selected_text()
-            .filter(|text| text.chars().count() >= 3)
-        else {
-            return false;
-        };
-        if copy_text_to_system_clipboard(&text) {
-            self.terminal_notice = Some(("Copied to clipboard".into(), Instant::now()));
-            return true;
-        }
-        false
-    }
-
     // ------------------------------------------------------------ event loop
 
     fn event_loop(&mut self) -> AnyResult<()> {
         let mut last_draw = Instant::now();
         let mut needs_draw = true;
+        let mut terminal_dirty = false;
+        let mut background_cursor = 0;
+        let mut last_background_poll = Instant::now();
+        let mut last_label_check = Instant::now();
         loop {
             if self.picker_done { return Ok(()); }
             if self.close_at.is_some_and(|close_at| Instant::now() >= close_at) {
                 self.viewer_close();
                 return Ok(());
             }
-            while let Some(event) = self.conn.poll_for_event()? {
+            // Give PTYs a turn even during an uninterrupted stream of X events.
+            let mut event_count = 0;
+            while event_count < 64 {
+                let Some(event) = self.conn.poll_for_event()? else { break; };
+                event_count += 1;
                 let img_window = self.img_win.as_ref().map(|w| w.window);
                 let txt_window = self.txt_win.as_ref().map(|w| w.window);
                 match event {
@@ -2751,8 +2606,11 @@ impl App {
                         }
                         self.on_img_release();
                         self.divider_drag = None;
-                        self.terminal_release(i32::from(ev.event_x), i32::from(ev.event_y), u16::from(ev.state));
-                        self.finish_terminal_selection();
+                        self.terminal_release(i32::from(ev.event_x), i32::from(ev.event_y), ev.detail, u16::from(ev.state));
+                        if ev.detail == 1 {
+                            self.update_terminal_selection(i32::from(ev.event_x), i32::from(ev.event_y));
+                            self.finish_terminal_selection();
+                        }
                         if let Some(Viewer::Model(model)) = self.viewer.as_mut() {
                             model.dragging = None;
                         }
@@ -2853,26 +2711,26 @@ impl App {
                 std::thread::sleep(Duration::from_millis(75));
                 continue;
             }
-            // Poll terminals
-            let mut term_changed = false;
-            for tab in &mut self.tabs {
-                if tab.poll() {
-                    term_changed = true;
-                }
+            let visible = self.terminal_mode != TerminalMode::Hidden;
+            if visible {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) { terminal_dirty |= tab.poll(); }
             }
-            for group in self.terminal_groups.values_mut() {
-                for tab in &mut group.tabs {
-                    let _ = tab.poll();
-                }
+            self.validate_terminal_owner();
+            if last_background_poll.elapsed() >= Duration::from_millis(32) {
+                self.poll_background_terminals(&mut background_cursor, visible);
+                last_background_poll = Instant::now();
             }
-            if term_changed && self.terminal_mode != TerminalMode::Hidden { needs_draw = true; }
+            if visible && last_label_check.elapsed() >= Duration::from_millis(120) {
+                terminal_dirty |= self.refresh_terminal_labels();
+                last_label_check = Instant::now();
+            }
             if self.sync_workspace_folder_tab() {
                 needs_draw = true;
             }
             if self.sync_folder_to_active_terminal() {
                 needs_draw = true;
             }
-            if self.copy_terminal_selection_if_due() {
+            if self.poll_terminal_clipboard() {
                 needs_draw = true;
             }
             if self.poll_directory_refresh() {
@@ -2895,10 +2753,13 @@ impl App {
                 self.terminal_notice = None;
                 needs_draw = true;
             }
-            if needs_draw && last_draw.elapsed() >= Duration::from_millis(16) {
+            if (needs_draw && last_draw.elapsed() >= Duration::from_millis(16))
+                || (visible && terminal_dirty && last_draw.elapsed() >= Duration::from_millis(33))
+            {
                 self.draw()?;
                 self.conn.flush()?;
                 needs_draw = false;
+                terminal_dirty = false;
                 last_draw = Instant::now();
             }
             if self.img_win.as_ref().is_some_and(|win| win.dirty) {
@@ -2915,7 +2776,11 @@ impl App {
                     win.dirty = false;
                 }
             }
-            std::thread::sleep(Duration::from_millis(if term_changed && self.terminal_mode != TerminalMode::Hidden { 2 } else { 9 }));
+            if event_count < 64 {
+                let timeout = if visible || needs_draw { 9 } else { 25 };
+                let mut fd = libc::pollfd { fd: self.conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                unsafe { libc::poll(&mut fd, 1, timeout); }
+            }
         }
     }
 
@@ -3275,45 +3140,24 @@ impl App {
                     let paste_shortcut =
                         matches!(keysym, 0x76 | 0x56) && ((ctrl && shift) || super_key);
                     if paste_shortcut {
-                        if let Some(text) = read_text_from_system_clipboard() {
-                            self.clear_terminal_selection();
-                            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                                tab.scroll_to_bottom();
-                                if tab.bracketed_paste {
-                                    tab.write_input(b"\x1b[200~");
-                                    let clean = text.replace(|c: char| c == '\x1b' || ('\u{80}'..='\u{9f}').contains(&c), "");
-                                    tab.write_input(clean.as_bytes());
-                                    tab.write_input(b"\x1b[201~");
-                                } else {
-                                    tab.write_input(text.replace("\r\n", "\n").replace('\n', "\r").as_bytes());
-                                }
-                            }
-                        }
+                        self.start_terminal_clipboard(ClipboardAction::Paste);
                         return Ok(false);
                     }
                     if ctrl && shift && matches!(keysym, 0x63 | 0x43) {
-                        if let Some(text) = self
-                            .terminal_selected_text()
-                            .filter(|value| !value.is_empty())
-                        {
-                            if copy_text_to_system_clipboard(&text) {
-                                self.terminal_notice =
-                                    Some(("Copied to clipboard".into(), Instant::now()));
-                            }
-                        }
+                        self.copy_terminal_selection_now();
                         return Ok(false);
                     }
                     if shift && keysym == 0xff55 {
-                        self.clear_terminal_selection();
                         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                            tab.scroll_view(tab.rows.saturating_sub(1) as i32);
+                            let page = tab.rows.saturating_sub(1).max(1) as i32;
+                            tab.scroll_view(page);
                         }
                         return Ok(false);
                     }
                     if shift && keysym == 0xff56 {
-                        self.clear_terminal_selection();
                         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                            tab.scroll_view(-(tab.rows.saturating_sub(1) as i32));
+                            let page = tab.rows.saturating_sub(1).max(1) as i32;
+                            tab.scroll_view(-page);
                         }
                         return Ok(false);
                     }
@@ -3323,8 +3167,8 @@ impl App {
                         self.clear_terminal_selection();
                         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                             tab.scroll_to_bottom();
-                            tab.write_input(&bytes);
                         }
+                        self.send_terminal_input(&bytes);
                     }
                 }
             }
@@ -4545,7 +4389,7 @@ impl App {
                     CARD
                 },
             );
-            let label = if tab.busy() {
+            let label = if tab.busy_label {
                 format!("{} *", compact(&tab.title, ((tab_w-34)/7).max(1) as usize))
             } else {
                 compact(&tab.title, ((tab_w-28)/7).max(1) as usize)
@@ -4575,26 +4419,26 @@ impl App {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let origin_y = ty + TAB_BAR_H + 6;
-        for row in 0..tab.rows {
+        let grid = self.terminal_grid();
+        let origin_y = grid.y;
+        let owner = tab.owner();
+        let selection = self.terminal_selection.filter(|s| s.owner == owner && s.generation == tab.screen_generation());
+        for row in 0..tab.rows.min(grid.rows) {
             let y = origin_y + row as i32 * CELL_H;
-            if y + CELL_H > ty + th {
-                break;
-            }
-            let Some(cells) = tab.display_row(row) else {
-                continue;
-            };
+            let Some(cells) = tab.display_row(row) else { continue; };
+            let selected = selection.and_then(|s| s.columns(tab.viewport_line() + row as u64,
+                cells, tab.display_row_wrap_end(row)));
             // Fill all backgrounds before drawing glyphs that span two columns.
-            for (col, cell) in cells.iter().take(tab.cols).enumerate() {
-                let x = 10 + col as i32 * CELL_W;
+            for (col, cell) in cells.iter().take(grid.cols).enumerate() {
+                let x = grid.x + col as i32 * CELL_W;
                 let bg = if cell.inverse { cell.fg } else { cell.bg };
                 if bg != TERM_BG { c.draw_rect(x,y,CELL_W,CELL_H,bg); }
-                if self.terminal_cell_selected(row,col) {
+                if selected.as_ref().is_some_and(|range| range.contains(&col)) {
                     c.draw_rect(x,y,CELL_W,CELL_H, Color::rgba(73,156,231,105));
                 }
             }
-            for (col, cell) in cells.iter().take(tab.cols).enumerate() {
-                let x = 10 + col as i32 * CELL_W;
+            for (col, cell) in cells.iter().take(grid.cols).enumerate() {
+                let x = grid.x + col as i32 * CELL_W;
                 let fg = if cell.inverse { cell.bg } else { cell.fg };
                 if cell.underline { c.draw_rect(x,y+CELL_H-2,CELL_W,1,fg); }
                 if cell.continuation || cell.ch == ' ' { continue; }
@@ -4602,13 +4446,13 @@ impl App {
                 let font = if mono.glyph(cell.ch).id().0 == 0 && term_cjk(cell.ch) {
                     self.cjk_font.get_or_init(system_cjk_font).as_ref().unwrap_or(mono)
                 } else { mono };
-                for glyph in cell.text().chars() {
+                for glyph in cell.chars() {
                     c.draw_text(font, glyph.encode_utf8(&mut [0;4]), x, y, 13.0, fg);
                 }
             }
         }
         if let Some((message, _)) = self.terminal_notice.as_ref() {
-            let notice_w = 154;
+            let notice_w = (message.chars().count() as i32 * 7 + 20).clamp(100, 290).min(tw.max(1));
             let notice_x = i32::from(self.width) - notice_w - 42;
             c.draw_round_rect(
                 notice_x,
@@ -4647,8 +4491,9 @@ impl App {
             );
         }
         // Cursor
-        if !tab.dead && tab.cursor_visible && self.focus == Focus::Terminal && tab.scrollback == 0 {
-            let cx = 10 + tab.cur_x as i32 * CELL_W;
+        if !tab.dead && tab.cursor_visible && self.focus == Focus::Terminal && tab.scrollback == 0
+            && tab.cur_x < grid.cols && tab.cur_y < grid.rows {
+            let cx = grid.x + tab.cur_x as i32 * CELL_W;
             let cy = origin_y + tab.cur_y as i32 * CELL_H;
             c.draw_rect(cx, cy + 1, CELL_W, CELL_H - 2, Color::rgba(29, 145, 137, 145));
         }
