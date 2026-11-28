@@ -1,6 +1,6 @@
 # Aurora Files, terminal and Settings handoff
 
-Ruby runs the native release from `2fa5d7c3487edd582d4fa0c6f17cacbdb4add8a1`. The branch is `gpt-6.2-astra-aurora_apps_steward-files-terminal-settings`. Its starting commit was `ea16f114739ed70ef565153bd4fff474f4af888a`. The subsequent handoff commit records documentation. Use the source revision above to reproduce the binaries.
+Ruby’s live WM and its installed Files executable were built from `2fa5d7c3487edd582d4fa0c6f17cacbdb4add8a1`. The existing Files process retained its original executable mapping. The branch is `gpt-6.2-astra-aurora_apps_steward-files-terminal-settings`. Its starting commit was `ea16f114739ed70ef565153bd4fff474f4af888a`. Subsequent handoff commits record documentation. Use the source revision above to reproduce the binaries.
 
 ## Using the release
 

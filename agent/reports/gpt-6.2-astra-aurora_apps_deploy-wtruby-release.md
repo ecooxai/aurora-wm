@@ -1,6 +1,6 @@
 # Aurora desktop release
 
-Ruby’s only X display, `:0`, now runs the updated Aurora WM and Files release from `2fa5d7c3487edd582d4fa0c6f17cacbdb4add8a1`. The WM reloaded in place. All 18 original X windows with WM_CLASS and all 50 processes in the existing Files tree retained their identities, including jobs on six TTYs.
+Ruby’s only X display, `:0`, runs the Aurora WM built from `2fa5d7c3487edd582d4fa0c6f17cacbdb4add8a1` after an in-place reload. Ruby also has the updated Files executable installed for future launches. The existing Files window and its shell jobs continued running on their original process images. All 18 original X windows with WM_CLASS and all 50 processes in the existing Files tree retained their identities, including jobs on six TTYs.
 
 ## What changed
 
