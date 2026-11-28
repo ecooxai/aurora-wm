@@ -1,0 +1,565 @@
+{
+  "source_commit": "25b49247fbc59f4471e2ec8b49f13a5e82ea54ef",
+  "native_sha256": "31e155235424538d699f4ab3df0eb25191f60898c22ad8555b4b412ec5f290c8",
+  "aarch64_sha256": "7b8e8a3358fe2405caed026c6f48eb5be0a1ce384ec6bc58737d6ec940454700",
+  "iterations": [
+    {
+      "iteration": "1",
+      "patch_sha256": "0a84d2b7b565fbe2e67bfccfdbeb693e77644acfd4440228323d1b861bcbb17a",
+      "tests_passed": 22,
+      "tests_total": 23,
+      "runs": {
+        "check": {
+          "exit": 0,
+          "seconds": 6.72,
+          "sampled_peak_group_rss_mib": 429.1,
+          "sampled_peak_group_cpu_pct": 100.0
+        },
+        "test": {
+          "exit": 101,
+          "seconds": 11.684,
+          "sampled_peak_group_rss_mib": 911.4,
+          "sampled_peak_group_cpu_pct": 182.0
+        }
+      }
+    },
+    {
+      "iteration": "2",
+      "patch_sha256": "617d23a84267bae6fc927b6d7fec1ff00935e7ec9ceabd564196a2b4533ae2d2",
+      "tests_passed": 31,
+      "tests_total": 31,
+      "runs": {
+        "check": {
+          "exit": 0,
+          "seconds": 2.838,
+          "sampled_peak_group_rss_mib": 398.8,
+          "sampled_peak_group_cpu_pct": 99.0
+        },
+        "test": {
+          "exit": 0,
+          "seconds": 3.944,
+          "sampled_peak_group_rss_mib": 583.5,
+          "sampled_peak_group_cpu_pct": 110.9
+        },
+        "release": {
+          "exit": 0,
+          "seconds": 64.03,
+          "sampled_peak_group_rss_mib": 805.6,
+          "sampled_peak_group_cpu_pct": 177.1
+        },
+        "arm64": {
+          "exit": 0,
+          "seconds": 88.328,
+          "sampled_peak_group_rss_mib": 1946.6,
+          "sampled_peak_group_cpu_pct": 218.1
+        }
+      }
+    },
+    {
+      "iteration": "3",
+      "patch_sha256": "7399c9addc62a5f518a10b0999be41d0c5018563eebaf318836994a13bbcaec2",
+      "tests_passed": 35,
+      "tests_total": 35,
+      "runs": {
+        "check": {
+          "exit": 0,
+          "seconds": 2.542,
+          "sampled_peak_group_rss_mib": 433.3,
+          "sampled_peak_group_cpu_pct": 100.0
+        },
+        "test": {
+          "exit": 0,
+          "seconds": 4.68,
+          "sampled_peak_group_rss_mib": 737.0,
+          "sampled_peak_group_cpu_pct": 166.0
+        },
+        "release": {
+          "exit": 0,
+          "seconds": 52.838,
+          "sampled_peak_group_rss_mib": 669.7,
+          "sampled_peak_group_cpu_pct": 103.0
+        },
+        "arm64": {
+          "exit": 0,
+          "seconds": 51.439,
+          "sampled_peak_group_rss_mib": 913.2,
+          "sampled_peak_group_cpu_pct": 102.0
+        }
+      }
+    },
+    {
+      "iteration": "4a",
+      "patch_sha256": "56855bc0997c8acf0bf425117756cba04851401283074f3aed55f967335b7638",
+      "tests_passed": 38,
+      "tests_total": 38,
+      "runs": {
+        "check": {
+          "exit": 0,
+          "seconds": 0.997,
+          "sampled_peak_group_rss_mib": 33.8,
+          "sampled_peak_group_cpu_pct": null
+        },
+        "test": {
+          "exit": 0,
+          "seconds": 2.922,
+          "sampled_peak_group_rss_mib": 369.8,
+          "sampled_peak_group_cpu_pct": 124.5
+        },
+        "release": {
+          "exit": 0,
+          "seconds": 58.647,
+          "sampled_peak_group_rss_mib": 667.2,
+          "sampled_peak_group_cpu_pct": 109.1
+        },
+        "arm64": {
+          "exit": 0,
+          "seconds": 52.296,
+          "sampled_peak_group_rss_mib": 922.1,
+          "sampled_peak_group_cpu_pct": 103.0
+        }
+      }
+    },
+    {
+      "iteration": "4b",
+      "patch_sha256": "96d6c91530dbfa840d93a15a23691462ffd548b332ef1c53676ee1296e1493e0",
+      "tests_passed": 40,
+      "tests_total": 40,
+      "runs": {
+        "check": {
+          "exit": 0,
+          "seconds": 0.744,
+          "sampled_peak_group_rss_mib": 33.9,
+          "sampled_peak_group_cpu_pct": null
+        },
+        "test": {
+          "exit": 0,
+          "seconds": 1.893,
+          "sampled_peak_group_rss_mib": 458.2,
+          "sampled_peak_group_cpu_pct": 117.0
+        },
+        "release": {
+          "exit": 0,
+          "seconds": 53.521,
+          "sampled_peak_group_rss_mib": 674.0,
+          "sampled_peak_group_cpu_pct": 104.0
+        },
+        "arm64": {
+          "exit": 0,
+          "seconds": 53.944,
+          "sampled_peak_group_rss_mib": 933.1,
+          "sampled_peak_group_cpu_pct": 100.0
+        }
+      }
+    }
+  ],
+  "iteration2_nested_saver": [
+    {
+      "mode": "before",
+      "time": 1795856153.3324635,
+      "saver": 0,
+      "physical": {
+        "brightness": 7355,
+        "actual_brightness": 0,
+        "max_brightness": 7500,
+        "bl_power": 4
+      }
+    },
+    {
+      "mode": "activate",
+      "time": 1795856154.6837056,
+      "saver": 1,
+      "physical": {
+        "brightness": 7355,
+        "actual_brightness": 0,
+        "max_brightness": 7500,
+        "bl_power": 4
+      }
+    },
+    {
+      "mode": "reset",
+      "time": 1795856156.0344245,
+      "saver": 0,
+      "physical": {
+        "brightness": 7355,
+        "actual_brightness": 0,
+        "max_brightness": 7500,
+        "bl_power": 4
+      }
+    }
+  ],
+  "iteration2_nested_fullscreen": [
+    {
+      "label": "initial",
+      "t": 13396.951,
+      "geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_stack": 25,
+      "bar_stack": [
+        24
+      ],
+      "ewmh": "_NET_WM_STATE(ATOM) = _NET_WM_STATE_FULLSCREEN",
+      "saver": 0,
+      "elapsed": null
+    },
+    {
+      "label": "outside-edge-to115",
+      "t": 13397.685,
+      "geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_stack": 25,
+      "bar_stack": [
+        24
+      ],
+      "ewmh": "_NET_WM_STATE(ATOM) = _NET_WM_STATE_FULLSCREEN",
+      "saver": 0,
+      "elapsed": null
+    },
+    {
+      "label": "edge-to75",
+      "t": 13398.429,
+      "geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_stack": 25,
+      "bar_stack": [
+        24
+      ],
+      "ewmh": "_NET_WM_STATE(ATOM) = _NET_WM_STATE_FULLSCREEN",
+      "saver": 0,
+      "elapsed": null
+    },
+    {
+      "label": "plus0.4",
+      "t": 13401.388,
+      "geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_stack": 24,
+      "bar_stack": [
+        25
+      ],
+      "ewmh": "_NET_WM_STATE(ATOM) = _NET_WM_STATE_FULLSCREEN",
+      "saver": 0,
+      "elapsed": 0.404
+    },
+    {
+      "label": "plus1",
+      "t": 13401.988,
+      "geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_stack": 24,
+      "bar_stack": [
+        25
+      ],
+      "ewmh": "_NET_WM_STATE(ATOM) = _NET_WM_STATE_FULLSCREEN",
+      "saver": 0,
+      "elapsed": 1.004
+    },
+    {
+      "label": "plus9",
+      "t": 13409.988,
+      "geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_stack": 24,
+      "bar_stack": [
+        25
+      ],
+      "ewmh": "_NET_WM_STATE(ATOM) = _NET_WM_STATE_FULLSCREEN",
+      "saver": 0,
+      "elapsed": 9.003
+    },
+    {
+      "label": "plus9.9",
+      "t": 13410.888,
+      "geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_stack": 24,
+      "bar_stack": [
+        25
+      ],
+      "ewmh": "_NET_WM_STATE(ATOM) = _NET_WM_STATE_FULLSCREEN",
+      "saver": 0,
+      "elapsed": 9.903
+    },
+    {
+      "label": "plus10.4",
+      "t": 13411.389,
+      "geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_stack": 25,
+      "bar_stack": [
+        24
+      ],
+      "ewmh": "_NET_WM_STATE(ATOM) = _NET_WM_STATE_FULLSCREEN",
+      "saver": 0,
+      "elapsed": 10.405
+    },
+    {
+      "label": "plus11",
+      "t": 13411.988,
+      "geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_geometry": [
+        0,
+        0,
+        1024,
+        768
+      ],
+      "frame_stack": 25,
+      "bar_stack": [
+        24
+      ],
+      "ewmh": "_NET_WM_STATE(ATOM) = _NET_WM_STATE_FULLSCREEN",
+      "saver": 0,
+      "elapsed": 11.004
+    }
+  ],
+  "iteration3_ipad_physical_cycle": [
+    {
+      "label": "before",
+      "elapsed": 0.0,
+      "server_idle_ms": 371183,
+      "saver_state": 3,
+      "brightness": 1149,
+      "max_brightness": 2047,
+      "actual_brightness": 1149,
+      "bl_power": 0
+    },
+    {
+      "label": "forced-on",
+      "elapsed": 0.564,
+      "server_idle_ms": 371746,
+      "saver_state": 1,
+      "brightness": 0,
+      "max_brightness": 2047,
+      "actual_brightness": 0,
+      "bl_power": 4
+    },
+    {
+      "label": "forced-on-settled",
+      "elapsed": 0.914,
+      "server_idle_ms": 372097,
+      "saver_state": 1,
+      "brightness": 0,
+      "max_brightness": 2047,
+      "actual_brightness": 0,
+      "bl_power": 4
+    },
+    {
+      "label": "forced-off",
+      "elapsed": 1.476,
+      "server_idle_ms": 550,
+      "saver_state": 3,
+      "brightness": 1149,
+      "max_brightness": 2047,
+      "actual_brightness": 1149,
+      "bl_power": 0
+    },
+    {
+      "label": "restored",
+      "elapsed": 1.728,
+      "server_idle_ms": 802,
+      "saver_state": 3,
+      "brightness": 1149,
+      "max_brightness": 2047,
+      "actual_brightness": 1149,
+      "bl_power": 0
+    }
+  ],
+  "final_ipad_reload": {
+    "elapsed": 1.746,
+    "epoch": 1795858164.1321912,
+    "old_sha": "8f111304c0df33eaa4e555c51d0c9cb0bab992ba8352c3e67666d98b9914012c",
+    "new_sha": "7b8e8a3358fe2405caed026c6f48eb5be0a1ce384ec6bc58737d6ec940454700",
+    "wm_pid": 124575,
+    "xorg_pid": 124572,
+    "wm_selection": "0x400000",
+    "surviving_clients": 3,
+    "levels": {
+      "brightness": 1149,
+      "actual_brightness": 1149,
+      "bl_power": 0,
+      "max_brightness": 2047
+    },
+    "mute": "Mute: no",
+    "volume_raw_and_percent": [
+      [
+        "63569",
+        "97"
+      ],
+      [
+        "63569",
+        "97"
+      ],
+      [
+        "63569",
+        "97"
+      ],
+      [
+        "63569",
+        "97"
+      ]
+    ]
+  },
+  "final_ruby_reload": {
+    "elapsed": 0.579,
+    "epoch": 1795858336.8492444,
+    "old_sha": "1b2d70fb295af100e5fcda08c49a06fa0bd1c3468509db6c67ce75c223714043",
+    "new_sha": "31e155235424538d699f4ab3df0eb25191f60898c22ad8555b4b412ec5f290c8",
+    "wm_pid": 634791,
+    "xorg_pid": 2859,
+    "wm_selection": "0xa00000",
+    "surviving_clients": 5,
+    "levels": {
+      "brightness": 3589,
+      "actual_brightness": 3589,
+      "bl_power": 0,
+      "max_brightness": 7500
+    },
+    "mute": "Mute: no",
+    "volume_raw_and_percent": [
+      [
+        "23592",
+        "36"
+      ],
+      [
+        "23592",
+        "36"
+      ]
+    ]
+  },
+  "final_installed_virtual_saver": [
+    {
+      "label": "before",
+      "epoch": 1795858519.4756355,
+      "saver": 0,
+      "physical": {
+        "brightness": 3589,
+        "actual_brightness": 3589,
+        "max_brightness": 7500,
+        "bl_power": 0
+      }
+    },
+    {
+      "label": "blank",
+      "epoch": 1795858520.0764837,
+      "saver": 1,
+      "physical": {
+        "brightness": 3589,
+        "actual_brightness": 3589,
+        "max_brightness": 7500,
+        "bl_power": 0
+      }
+    },
+    {
+      "label": "held",
+      "epoch": 1795858521.1771326,
+      "saver": 1,
+      "physical": {
+        "brightness": 3589,
+        "actual_brightness": 3589,
+        "max_brightness": 7500,
+        "bl_power": 0
+      }
+    },
+    {
+      "label": "wake",
+      "epoch": 1795858521.9777372,
+      "saver": 0,
+      "physical": {
+        "brightness": 3589,
+        "actual_brightness": 3589,
+        "max_brightness": 7500,
+        "bl_power": 0
+      }
+    }
+  ],
+  "coverage_notes": [
+    "Test/build CPU is aggregate across the process group; 100% is one logical CPU. Empty CPU at interval endpoints is intentional.",
+    "Sampling runs at 1 Hz. Subsecond check peaks can be missed.",
+    "Physical iPad max 2047 was observed during an external control sweep; the controlled earlier sleep/wake used raw 1149.",
+    "No physical HDMI monitor was connected."
+  ]
+}

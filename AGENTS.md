@@ -20,3 +20,7 @@ xdotool mousedown 3 mouseup 3 # right mouse
 ##  reset script if your keys get stuck,alway reset after finish a step:
 xdotool keyup super keyup ctrl keyup alt keyup shift mouseup 1 mouseup 2
 
+
+## Hardware and session verification
+
+Read [agent/continue.md](agent/continue.md) for the running versions, backup paths and measured display results. Run nested checks on the isolated X display `:11` with the session's real panel values sampled independently. A physical check uses its own foreground seat, current brightness and actual hardware maximum. Preserve other desktop clients during a WM handoff and verify the running executable, Xorg process and client identities afterward.
