@@ -504,7 +504,7 @@ impl Aurora {
                     if u16::from(pointer.mask) & u16::from(KeyButMask::BUTTON1) != 0 {
                         let (settings_x, _, _, _) = self.settings_geometry();
                         self.set_input_from_slider(i32::from(pointer.root_x) - i32::from(settings_x))?;
-                    } else { self.finish_input_drag()?; }
+                    } else { self.finish_input_drag(pointer.root_x)?; }
                     handled_event = true;
                 }
             }

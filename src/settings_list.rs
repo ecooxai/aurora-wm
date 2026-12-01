@@ -355,7 +355,7 @@ impl SettingsTab {
         match self {
             Self::Display => "Display", Self::Power => "Power", Self::Wallpaper => "Wallpaper",
             Self::Audio => "Audio", Self::Network => "Network", Self::Bluetooth => "Bluetooth",
-            Self::Startup => "Startup", Self::Apps => "Apps", Self::Shortcuts => "Shortcuts",
+            Self::Startup => "Startup", Self::Apps => "Apps", Self::Shortcuts => "Keyboard",
             Self::Multitask => "Multitask", Self::About => "About",
         }
     }

@@ -411,7 +411,18 @@ impl Aurora {
         }
         Ok(true)
     }
-    pub(crate) fn finish_input_drag(&mut self) -> AnyResult<()> {
+    pub(crate) fn finish_input_drag(&mut self, root_x: i16) -> AnyResult<()> {
+        if self.settings.input.dragging.is_none() {
+            return Ok(());
+        }
+        if !self.input_drag_context() {
+            self.settings.input.dragging = None;
+            return Ok(());
+        }
+        // Motion may be coalesced with an immediate button release. Commit the
+        // release position while the drag is still active, then apply once.
+        let (settings_x, _, _, _) = self.settings_geometry();
+        self.set_input_from_slider(i32::from(root_x) - i32::from(settings_x))?;
         if self.settings.input.dragging.take().is_some() {
             self.input_controller.pending = Some(Instant::now());
             self.poll_pointer_settings()?;
@@ -520,7 +531,14 @@ impl Aurora {
             (i32::from(self.settings_geometry().2) - sx - 60).max(40),
         )
     }
+    fn input_drag_context(&self) -> bool {
+        self.settings_visible && self.settings.tab == SettingsTab::Shortcuts && !self.browse_list()
+    }
     pub(crate) fn set_input_from_slider(&mut self, x: i32) -> AnyResult<()> {
+        if !self.input_drag_context() {
+            self.settings.input.dragging = None;
+            return Ok(());
+        }
         let Some(control) = self.settings.input.dragging else {
             return Ok(());
         };

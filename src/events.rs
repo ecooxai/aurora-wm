@@ -97,8 +97,8 @@ impl Aurora {
             Event::ButtonRelease(ev) => {
                 if self.osk.is_window(ev.event) {
                     self.handle_touch_keyboard_release(ev)?;
-                } else if self.settings.input.dragging.is_some() {
-                    self.finish_input_drag()?;
+                } else if self.settings.input.dragging.is_some() && ev.detail == 1 {
+                    self.finish_input_drag(ev.root_x)?;
                 } else if self.settings.auto_power_saver_slider_dragging {
                     self.settings.auto_power_saver_slider_dragging = false;
                     self.pending_auto_power_saver_apply = None;
@@ -708,7 +708,7 @@ impl Aurora {
             if u16::from(ev.state) & u16::from(KeyButMask::BUTTON1) != 0 {
                 let (settings_x, _, _, _) = self.settings_geometry();
                 self.set_input_from_slider(i32::from(ev.root_x) - i32::from(settings_x))?;
-            } else { self.finish_input_drag()?; }
+            } else { self.finish_input_drag(ev.root_x)?; }
             return Ok(true);
         }
         if self.settings.auto_power_saver_slider_dragging {
