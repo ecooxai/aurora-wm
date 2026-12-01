@@ -51,3 +51,9 @@ For an ordinary local-console launch, `startxaurora` preserves an explicit VT an
 The published [v0.6.2 release](https://github.com/ecooxai/aurora-wm/releases/tag/v0.6.2) contains separate Aurora native x86-64 (glibc 2.43+), Aurora AArch64 (glibc 2.30+) and XLibre x86-64-v3 (glibc 2.42+) archives. Keep those runtime requirements distinct. The release tag remains on `18ecd997b52d133498425b59e750065098101276`; subsequent publication-status documentation does not change its tested artifacts.
 
 Aurora Files v0.6.3 uses system FFmpeg and ffprobe for embedded video. Verify missing external players leave the viewer usable. Use a private audio monitor for PCM checks and an isolated XInput2 touchscreen for end-to-end pinch and seek tests. The [v0.6.3 handoff](agent/continue.md) contains the immutable source, package requirements and verified desktop state.
+
+For the iPad AArch64 XLibre port, keep the distribution Xorg and the
+versioned XLibre module directory separate. Compile matching libinput
+and iPad-specific DRI3 against the selected server SDK; verify ELF,
+runtime libraries and isolated X server before switching the real seat.
+Do not terminate existing X clients merely to install an update.
