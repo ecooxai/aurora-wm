@@ -95,8 +95,10 @@ impl Aurora {
                 if let Some(status) = &s.app_status { info(&mut rows, "Status", "App status", status); }
             }
             SettingsTab::Shortcuts => {
+                control(&mut rows, "Pointer settings", "Pointer speed", "Mouse movement acceleration", 138);
+                control(&mut rows, "Pointer settings", "Scroll speed", format!("{:.2}×", s.input.speeds.scroll as f32 / 100.0), 232);
                 for (i, (_, name)) in SHORTCUT_ACTIONS.iter().enumerate() {
-                    control(&mut rows, "Keyboard shortcuts", name, format_shortcut(shortcut_by_index(&s.shortcuts, i)), 125 + i as i32 * 46);
+                    control(&mut rows, "Keyboard shortcuts", name, format_shortcut(shortcut_by_index(&s.shortcuts, i)), crate::input_settings::SHORTCUT_TOP + 19 + i as i32 * crate::input_settings::SHORTCUT_STRIDE);
                 }
             }
             SettingsTab::Multitask => {

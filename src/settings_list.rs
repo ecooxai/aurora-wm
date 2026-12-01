@@ -416,7 +416,13 @@ impl Aurora {
                 self.settings.scroll = first as i32 * 29;
                 self.settings.list = ListState { reveal_y: Some(181 + (row - first) as i32 * 29), ..ListState::default() };
             }
-            RowAction::Reveal(y) => self.settings.list = ListState { reveal_y: Some(*y), ..ListState::default() },
+            RowAction::Reveal(y) => {
+                let target = if self.settings.tab == SettingsTab::Shortcuts {
+                    self.settings.scroll = (*y - crate::input_settings::CONTENT_TOP - 40).clamp(0, self.keyboard_scroll_max());
+                    *y - self.settings.scroll
+                } else { *y };
+                self.settings.list = ListState { reveal_y: Some(target), ..ListState::default() };
+            },
         }
         self.focus_settings_list()?;
         self.redraw_settings()

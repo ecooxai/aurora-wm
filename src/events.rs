@@ -82,6 +82,7 @@ impl Aurora {
             }
         }
         match event {
+            Event::XinputHierarchy(_) | Event::XinputDeviceChanged(_) => self.input_controller.schedule_refresh(),
             Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_) => {
                 self.refresh_outputs_at = Some(Instant::now() + Duration::from_millis(100));
             }
@@ -96,6 +97,8 @@ impl Aurora {
             Event::ButtonRelease(ev) => {
                 if self.osk.is_window(ev.event) {
                     self.handle_touch_keyboard_release(ev)?;
+                } else if self.settings.input.dragging.is_some() {
+                    self.finish_input_drag()?;
                 } else if self.settings.auto_power_saver_slider_dragging {
                     self.settings.auto_power_saver_slider_dragging = false;
                     self.pending_auto_power_saver_apply = None;
@@ -699,6 +702,13 @@ impl Aurora {
         self.last_pointer_activity = Instant::now();
         if self.osk.is_window(ev.event) {
             self.handle_touch_keyboard_motion(ev)?;
+            return Ok(true);
+        }
+        if self.settings.input.dragging.is_some() {
+            if u16::from(ev.state) & u16::from(KeyButMask::BUTTON1) != 0 {
+                let (settings_x, _, _, _) = self.settings_geometry();
+                self.set_input_from_slider(i32::from(ev.root_x) - i32::from(settings_x))?;
+            } else { self.finish_input_drag()?; }
             return Ok(true);
         }
         if self.settings.auto_power_saver_slider_dragging {

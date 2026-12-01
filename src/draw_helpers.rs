@@ -778,14 +778,19 @@ pub(crate) fn draw_sidebar_keyboard_icon(c: &mut Canvas, cx: i32, cy: i32, color
     draw_sidebar_tile(c, cx, cy, color);
     let is_topbar = color == MINT_LIGHT;
     let base_color = if is_topbar { Color::rgb(175, 218, 245) } else { Color::rgb(60, 75, 96) };
-    let accent_color = if is_topbar { Color::rgb(175, 218, 245) } else { Color::rgb(82, 196, 180) };
+    let accent_color = if is_topbar { Color::rgb(55, 95, 117) } else { Color::rgb(82, 196, 180) };
     c.draw_round_rect(cx - 10, cy - 7, 20, 14, 3, base_color);
     for row in 0..2 {
-        for col in 0..4 {
+        for col in 0..2 {
             c.draw_rect(cx - 7 + col * 4, cy - 4 + row * 4, 2, 2, accent_color);
         }
     }
-    c.draw_rect(cx - 5, cy + 3, 10, 2, accent_color);
+    c.draw_rect(cx - 6, cy + 3, 6, 2, accent_color);
+    // A small northwest-facing pointer sits inside the keyboard outline.
+    for row in 0..7 {
+        c.draw_rect(cx + 1, cy - 4 + row, (row + 1).min(6), 1, accent_color);
+    }
+    c.draw_line(cx + 4, cy + 1, cx + 6, cy + 4, 2, accent_color);
 }
 
 /// Multitask: four tiles in a 2x2 grid.

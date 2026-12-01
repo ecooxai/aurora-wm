@@ -178,6 +178,7 @@ impl Aurora {
             terminal_regular,
             terminal_bold,
             settings,
+            input_controller: Default::default(),
             terminal_apps,
             browser_apps,
             photo_apps,
@@ -321,6 +322,7 @@ impl Aurora {
             topbar_status: read_topbar_status(),
             osk: Default::default(),
         };
+        app.init_pointer_settings();
         app.panel_seat = crate::panel::PanelSeat::discover(&app);
         app.subscribe_output_changes();
         app.refresh_outputs();
@@ -423,6 +425,7 @@ impl Aurora {
                 || self.pending_ui_resize.is_some()
                 || self.pending_client_drag.is_some()
                 || self.pending_titlebar.is_some()
+                || self.settings.input.dragging.is_some()
                 || self.settings.auto_power_saver_slider_dragging
                 || self.drag.is_some()
                 || self.ui_resize.is_some()
@@ -494,6 +497,15 @@ impl Aurora {
                     } else if pending.pressed_at.elapsed() >= Duration::from_secs(2) {
                         self.pending_client_drag = None;
                     }
+                }
+            }
+            if self.settings.input.dragging.is_some() {
+                if let Some(pointer) = pointer.as_ref() {
+                    if u16::from(pointer.mask) & u16::from(KeyButMask::BUTTON1) != 0 {
+                        let (settings_x, _, _, _) = self.settings_geometry();
+                        self.set_input_from_slider(i32::from(pointer.root_x) - i32::from(settings_x))?;
+                    } else { self.finish_input_drag()?; }
+                    handled_event = true;
                 }
             }
             if self.settings.auto_power_saver_slider_dragging {
@@ -583,6 +595,7 @@ impl Aurora {
             if self.touch_keyboard_tick()? {
                 handled_event = true;
             }
+            if self.poll_pointer_settings()? { handled_event = true; }
             if self.poll_settings_data()? {
                 handled_event = true;
             }
@@ -604,6 +617,7 @@ impl Aurora {
                 || self.pending_ui_resize.is_some()
                 || self.pending_client_drag.is_some()
                 || self.pending_titlebar.is_some()
+                || self.settings.input.dragging.is_some()
                 || self.settings.auto_power_saver_slider_dragging
                 || self.pending_screenshot_button.is_some();
 

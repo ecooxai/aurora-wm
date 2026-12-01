@@ -129,6 +129,7 @@ mod textutil;
 mod procutil;
 mod files;
 mod touch_keyboard;
+mod input_settings;
 mod scale;
 mod session_actions;
 mod app_control;

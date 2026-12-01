@@ -345,7 +345,8 @@ impl Aurora {
             }
             SettingsTab::Startup => 0,
             SettingsTab::About => 180,
-            SettingsTab::Shortcuts | SettingsTab::Multitask => 0,
+            SettingsTab::Shortcuts => self.keyboard_scroll_max(),
+            SettingsTab::Multitask => 0,
             SettingsTab::Audio | SettingsTab::Wallpaper => 80,
             SettingsTab::Apps => self
                 .available_apps(self.settings.app_kind)
@@ -371,6 +372,7 @@ impl Aurora {
         if self.settings.scroll == old_scroll {
             return Ok(());
         }
+        if self.settings.tab == SettingsTab::Shortcuts { self.settings.list.reveal_y = None; }
         self.redraw_settings()?;
         Ok(())
     }

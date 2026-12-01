@@ -256,6 +256,7 @@ pub(crate) fn topbar_icon_shown(x: i32) -> bool {
 }
 
 pub(crate) struct SettingsState {
+    pub(crate) input: crate::input_settings::InputState,
     pub(crate) list: crate::settings_list::ListState,
     pub(crate) tab: SettingsTab,
     pub(crate) topbar_icons: TopbarIcons,
@@ -323,6 +324,7 @@ impl Default for SettingsState {
         let auto_power_saver_enabled =
             read_bool_setting("auto_power_saver_enabled", auto_power_saver_minutes > 0);
         Self {
+            input: Default::default(),
             tab: SettingsTab::Display,
             list: Default::default(),
             sleep_after_secs: read_u32_setting("sleep_after_secs", 600).min(7200),
@@ -1181,6 +1183,7 @@ pub(crate) struct Aurora {
     pub(crate) terminal_regular: Font<'static>,
     pub(crate) terminal_bold: Font<'static>,
     pub(crate) settings: SettingsState,
+    pub(crate) input_controller: crate::input_settings::Controller,
     pub(crate) terminal_apps: Vec<InstalledApp>,
     pub(crate) browser_apps: Vec<InstalledApp>,
     pub(crate) photo_apps: Vec<InstalledApp>,

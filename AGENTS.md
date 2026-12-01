@@ -37,3 +37,7 @@ Physical iPad tests share the existing `/run/lock/meakmcp-ipad-gpu-test.lock` on
 ## Release workflow
 
 Use a dedicated release branch; run locked tests and architecture-specific release builds, package verified binaries with the installer, and publish a new immutable release tag with SHA-256 assets.
+
+## Keyboard and pointer controls
+
+The Keyboard tab's pointer and scroll controls are session settings: starting Aurora resets pointer acceleration to `+0.25` and scroll factor to `0.60`. Verify both the values displayed and the actual supported XInput properties. Do not change touchscreen calibration or absolute tablet mappings when tuning relative pointers. Physical X server replacement requires a staged, separately tested server, a retained Xorg rollback path and verification of GPU rendering on the resulting session.

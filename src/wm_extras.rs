@@ -1165,100 +1165,10 @@ impl Aurora {
     // -------------------------------------------------------------- settings tab
 
     pub(crate) fn draw_shortcuts_tab(&self, c: &mut Canvas) {
-        let sx = SIDEBAR_WIDTH + 24;
-        c.draw_text(&self.bold, "Shortcuts", sx, 22, 24.0, INK);
-        c.draw_text(
-            &self.regular,
-            "Global keyboard shortcuts. Click one, then press the new keys.",
-            sx,
-            54,
-            13.0,
-            MUTED,
-        );
-        let card_w = i32::from(c.width) - sx - 24;
-        draw_card(c, sx, 86, card_w, 60 + SHORTCUT_ACTIONS.len() as i32 * 46);
-        for (idx, (_, label)) in SHORTCUT_ACTIONS.iter().enumerate() {
-            let y = 112 + idx as i32 * 46;
-            let capturing = self.settings.shortcut_capture == Some(idx);
-            c.draw_round_rect(
-                sx + 14,
-                y - 6,
-                card_w - 28,
-                38,
-                10,
-                if capturing {
-                    Color::rgba(188, 224, 255, 235)
-                } else {
-                    Color::rgba(255, 255, 255, 130)
-                },
-            );
-            c.draw_text(&self.regular, label, sx + 28, y + 2, 13.0, INK);
-            let value = if capturing {
-                "Press keys...".to_string()
-            } else {
-                format_shortcut(shortcut_by_index(&self.settings.shortcuts, idx))
-            };
-            let badge_w = measure_text(&self.bold, &value, 12.0) + 20;
-            let badge_x = sx + card_w - 28 - badge_w;
-            c.draw_round_rect(
-                badge_x,
-                y - 1,
-                badge_w,
-                26,
-                8,
-                if capturing {
-                    Color::rgba(73, 156, 231, 90)
-                } else {
-                    Color::rgba(224, 236, 242, 220)
-                },
-            );
-            c.draw_text(
-                &self.bold,
-                &value,
-                badge_x + 10,
-                y + 4,
-                12.0,
-                if capturing { BLUE } else { MINT_DARK },
-            );
-        }
-        let hint_y = 118 + SHORTCUT_ACTIONS.len() as i32 * 46 + 26;
-        c.draw_text(
-            &self.regular,
-            "Shortcuts need Ctrl, Alt or Super plus one key.",
-            sx + 2,
-            hint_y,
-            12.0,
-            MUTED,
-        );
-        c.draw_text(
-            &self.regular,
-            "Esc cancels while recording.",
-            sx + 2,
-            hint_y + 22,
-            12.0,
-            MUTED,
-        );
+        self.draw_keyboard_tab(c);
     }
 
     pub(crate) fn handle_shortcuts_click(&mut self, x: i32, y: i32) -> AnyResult<()> {
-        let sx = SIDEBAR_WIDTH + 24;
-        let card_w = i32::from(self.settings_geometry().2) - sx - 24;
-        for idx in 0..SHORTCUT_ACTIONS.len() {
-            let row_y = 112 + idx as i32 * 46;
-            if x >= sx + 14 && x <= sx + card_w - 14 && y >= row_y - 6 && y <= row_y + 32 {
-                self.settings.shortcut_capture = Some(idx);
-                self.conn.set_input_focus(
-                    InputFocus::POINTER_ROOT,
-                    self.ui.settings,
-                    CURRENT_TIME,
-                )?;
-                self.redraw_settings()?;
-                return Ok(());
-            }
-        }
-        if self.settings.shortcut_capture.take().is_some() {
-            self.redraw_settings()?;
-        }
-        Ok(())
+        self.handle_keyboard_click(x, y)
     }
 }
