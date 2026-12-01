@@ -107,13 +107,19 @@ startxaurora -- :0 vt2
 
 The launcher defaults to :0 if a display is omitted. It passes the display
 first to startx, which is necessary for xinit's client display and Xauthority
-cookie to agree. It refuses an occupied display. Use --dry-run to see one
-argument per line without starting anything.
+cookie to agree. On a real numeric /dev/ttyN login console, it also supplies
+that VT and -keeptty for logind, preserving an explicit VT and avoiding duplicate
+options. PTY/SSH/service callers do not receive an inferred console VT. It refuses
+an occupied display. Use --dry-run to see one argument per line without starting
+anything.
 
 The default server is /opt/aurora-xlibre/current/bin/Xorg. The server was built
 with systemd-logind support for normal local login sessions; the binary is not
-setuid. A detached service without a login seat needs deliberate seat/VT and
-privilege setup. The live host transition used a root-owned, bounded helper
+setuid. Its default server selection and TTY handling were verified in an
+ordinary UID 1000 local PAM/login session on seat0/VT8, using a disposable X client
+and no server override. Both Intel and explicit NVIDIA rendering passed there.
+A detached service without a login seat needs deliberate seat/VT and privilege
+setup. The live host transition used a root-owned, bounded helper
 for that service context. The distributed launcher does not install that
 one-time helper or elevate privileges automatically.
 
@@ -208,3 +214,10 @@ startxaurora/session chain also passed on display :12 with default logging
 before the live :0 transition. On :0, both physical relative pointer devices
 read back factor 0.60 and acceleration +0.25, while the desktop and tunnel
 continued in their own services after the cutover supervisor completed.
+
+The final default-server console proof completed in 3.224 seconds. A real local
+PAM session started the installed launcher on display :12 without an explicit
+VT or privilege helper; the launcher inferred vt8 and -keeptty, and XLibre ran
+as UID 1000. The disposable client kept the main user activation environment
+unchanged. Cleanup restored VT2 and the exact prior tty8 ownership/mode; the
+main XLibre server, Aurora process, tunnel and activation values were preserved.

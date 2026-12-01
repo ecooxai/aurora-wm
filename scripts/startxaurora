@@ -63,6 +63,29 @@ done
 [ "$display_count" -eq 1 ] || { echo 'startxaurora: specify one display, first after --.' >&2; exit 2; }
 number=${display#:}
 case "$number" in ''|*[!0-9]*) echo 'startxaurora: display must be :NUMBER.' >&2; exit 2;; esac
+# startx only adds these when it selects its own default server. Our explicit
+# versioned server still needs the controlling local TTY for logind device access.
+console_tty=$(tty 2>/dev/null || true)
+case "$console_tty" in
+    /dev/tty[0-9]*)
+        console_vt=${console_tty#/dev/tty}
+        case "$console_vt" in
+            ''|*[!0-9]*) ;;
+            *)
+                have_vt=no
+                have_keeptty=no
+                for argument in "$@"; do
+                    case "$argument" in
+                        vt[0-9]*) have_vt=yes ;;
+                        -keeptty) have_keeptty=yes ;;
+                    esac
+                done
+                if [ "$have_vt" = no ]; then set -- "$@" "vt$console_vt"; fi
+                if [ "$have_keeptty" = no ]; then set -- "$@" -keeptty; fi
+                ;;
+        esac
+        ;;
+esac
 if [ "$mode" = check ]; then
     printf 'Session: %s\nServer: %s\nDisplay: %s\n' "$client" "$server" "$display"
     "$server" -version 2>&1 | sed -n '1,4p'
