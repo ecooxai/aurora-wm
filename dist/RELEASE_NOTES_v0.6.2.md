@@ -14,9 +14,19 @@
 - The installer replaces executables atomically and reloads a running Aurora WM in the same process, preserving the X server and existing client sessions.
 - Launch a new X session from a local text console after exiting the old session. `startxaurora --check` inspects the configuration and `startxaurora --dry-run -- :1 vt3` shows the command.
 
+### Runtime requirements
+
+| Download | CPU architecture | Required glibc |
+|---|---|---|
+| Aurora applications, native host build | x86-64 | **2.43 or newer** |
+| Aurora applications, cross-build | AArch64 | **2.30 or newer** |
+| XLibre server and open-source modules | **x86-64-v3** | **2.42 or newer** |
+
+The native Aurora archive preserves the exact verified host build; it is not intended for older glibc distributions. Its ELF notes declare Linux ABI 6.1.0. The companion XLibre build has its own CPU requirement; combining it with the native Aurora archive requires glibc 2.43 or newer. Each package records detailed loader, dependency and build information.
+
 ### Downloads
 
 - Native Aurora archives for Linux x86-64 and AArch64 include `aurora-wm`, `aurora-files`, `aurora-renice`, the installer, desktop/portal files and both new session-launcher scripts.
-- The separate Linux x86-64 XLibre bundle contains X server 25.1.11, matching xf86-input-libinput 25.0.1 and the tested open-source server modules/configuration. Install it at its compiled prefix `/opt/aurora-xlibre/25.1.11`, following its included instructions.
+- The separate Linux x86-64-v3 XLibre bundle contains X server 25.1.11, matching xf86-input-libinput 25.0.1 and the tested open-source server modules/configuration. Install it at its compiled prefix `/opt/aurora-xlibre/25.1.11`, following its included instructions.
 - The XLibre server bundle is x86-64 only. The AArch64 download contains Aurora applications for an existing compatible X server.
 - NVIDIA's proprietary driver is a host dependency and is not redistributed. Consult each bundle's runtime/dependency information and SHA-256 files.
