@@ -49,10 +49,18 @@ startx_bin=$(command -v startx || true)
 case "$server" in /*) ;; *) server=$(realpath "$server");; esac
 case "$client" in /*) ;; *) client=$(realpath "$client");; esac
 [ "$#" -gt 0 ] || set -- :0
-display=:0
+# startx only recognizes the display when it is the first server argument.
+case "$1" in
+    :[0-9]*) display=$1 ;;
+    *) display=:0; set -- "$display" "$@" ;;
+esac
+display_count=0
 for arg do
-    case "$arg" in :[0-9]*) display=$arg;; esac
+    case "$arg" in
+        :[0-9]*) display_count=$((display_count + 1)) ;;
+    esac
 done
+[ "$display_count" -eq 1 ] || { echo 'startxaurora: specify one display, first after --.' >&2; exit 2; }
 number=${display#:}
 case "$number" in ''|*[!0-9]*) echo 'startxaurora: display must be :NUMBER.' >&2; exit 2;; esac
 if [ "$mode" = check ]; then
@@ -65,11 +73,11 @@ if [ "$mode" = check ]; then
 fi
 if [ "$mode" = dry ]; then
     printf 'Command arguments (one per line):\n'
-    printf '%s\n' "$startx_bin" "$client" -- "$server" -nolisten tcp "$@"
+    printf '%s\n' "$startx_bin" "$client" -- "$server" "$@" -nolisten tcp
     exit 0
 fi
 if [ -S "/tmp/.X11-unix/X$number" ]; then
     echo "startxaurora: display $display is already active; exit it or choose another display." >&2
     exit 1
 fi
-exec "$startx_bin" "$client" -- "$server" -nolisten tcp "$@"
+exec "$startx_bin" "$client" -- "$server" "$@" -nolisten tcp
