@@ -13,27 +13,24 @@ pub(crate) fn internal(name: &str) -> bool {
     ["eDP", "LVDS", "DSI"].iter().any(|prefix| name.starts_with(prefix))
 }
 
+pub(crate) fn x_peer_pid(wm: &Aurora) -> Option<libc::pid_t> {
+    let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = mem::size_of_val(&peer) as libc::socklen_t;
+    let result = unsafe { libc::getsockopt(wm.conn.stream().as_raw_fd(), libc::SOL_SOCKET,
+        libc::SO_PEERCRED, (&mut peer as *mut libc::ucred).cast(), &mut len) };
+    (result == 0 && peer.pid > 0).then_some(peer.pid)
+}
+
 impl PanelSeat {
     pub(crate) fn discover(wm: &Aurora) -> Option<Self> {
-        let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
-        let mut len = mem::size_of_val(&peer) as libc::socklen_t;
-        // SO_PEERCRED identifies the actual X server on a Unix socket. A local
-        // display name alone is also used by Xvfb, Xephyr and SSH proxies.
-        let result = unsafe {
-            libc::getsockopt(
-                wm.conn.stream().as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED,
-                (&mut peer as *mut libc::ucred).cast(), &mut len,
-            )
-        };
-        if result != 0 || peer.pid <= 0 || !xorg(peer.pid) {
-            return None;
-        }
+        let server = x_peer_pid(wm)?;
+        if !xorg(server) { return None; }
         let atom = wm.conn.intern_atom(true, b"XFree86_VT").ok()?.reply().ok()?.atom;
         if atom == 0 { return None; }
         let prop = wm.conn.get_property(false, wm.root, atom, AtomEnum::INTEGER, 0, 1)
             .ok()?.reply().ok()?;
         let vt = prop.value32()?.next()?;
-        (vt > 0).then_some(Self { vt, server: peer.pid })
+        (vt > 0).then_some(Self { vt, server })
     }
 
     pub(crate) fn backlight(&self, outputs: &[crate::outputs::Output]) -> Option<PathBuf> {

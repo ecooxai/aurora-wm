@@ -49,6 +49,15 @@ impl Canvas {
         let s = crate::scale::ui_scale();
         let pw = crate::scale::px_len(u32::from(width)).min(u32::from(u16::MAX)) as u16;
         let ph = crate::scale::px_len(u32::from(height)).min(u32::from(u16::MAX)) as u16;
+        Self::raster(width, height, pw, ph, s, color)
+    }
+
+    pub fn viewer(pw: u16, ph: u16, color: Color) -> Self {
+        let (width, height) = (crate::media_controls::ui_len(pw), crate::media_controls::ui_len(ph));
+        Self::raster(width, height, pw, ph, 2., color)
+    }
+
+    fn raster(width: u16, height: u16, pw: u16, ph: u16, s: f32, color: Color) -> Self {
         let mut data = vec![0; usize::from(pw) * usize::from(ph) * 4];
         for px in data.chunks_exact_mut(4) {
             px[0] = color.b;
@@ -70,6 +79,11 @@ impl Canvas {
     #[inline]
     pub fn px(&self, v: i32) -> i32 {
         (v as f32 * self.s).round() as i32
+    }
+
+    fn px_span(&self, v: i32, length: i32) -> (i32, i32) {
+        let start = self.px(v);
+        (start, (self.px(v + length) - start).max(if length > 0 { 1 } else { 0 }))
     }
 
     /// Logical pixel-index coordinate to the physical continuous position of
@@ -158,8 +172,8 @@ impl Canvas {
         if w <= 0 || h <= 0 || src_w == 0 || src_h == 0 {
             return;
         }
-        let (x0, pw) = crate::scale::px_span(x, w);
-        let (y0, ph) = crate::scale::px_span(y, h);
+        let (x0, pw) = self.px_span(x, w);
+        let (y0, ph) = self.px_span(y, h);
         for yy in 0..ph {
             let sy = ((yy as u64 * u64::from(src_h)) / ph.max(1) as u64).min(u64::from(src_h) - 1) as usize;
             for xx in 0..pw {
@@ -207,8 +221,8 @@ impl Canvas {
         if w <= 0 || h <= 0 {
             return;
         }
-        let (px0, pw) = crate::scale::px_span(x, w);
-        let (py0, ph) = crate::scale::px_span(y, h);
+        let (px0, pw) = self.px_span(x, w);
+        let (py0, ph) = self.px_span(y, h);
         let x0 = px0.max(0);
         let y0 = py0.max(0);
         let x1 = (px0 + pw).min(i32::from(self.pw));
@@ -224,8 +238,8 @@ impl Canvas {
         if w <= 0 || h <= 0 {
             return;
         }
-        let (x, w) = crate::scale::px_span(x, w);
-        let (y, h) = crate::scale::px_span(y, h);
+        let (x, w) = self.px_span(x, w);
+        let (y, h) = self.px_span(y, h);
         let radius = self.px(radius);
         let r = radius.max(0).min(w / 2).min(h / 2);
         let x0 = x.max(0);
@@ -398,7 +412,7 @@ impl Canvas {
 
     /// Paint RGBA pixels (e.g. decoded images) onto the canvas.
     pub fn paint_rgba(&mut self, pixels: &[u8], x: i32, y: i32, w: i32, h: i32) {
-        let (pw, ph) = (crate::scale::px_len(w.max(0) as u32), crate::scale::px_len(h.max(0) as u32));
+        let (pw, ph) = (self.px(w.max(0)) as u32, self.px(h.max(0)) as u32);
         if self.s != 1.0 && pixels.len() == (pw * ph * 4) as usize {
             self.paint_rgba_image(pixels, pw, ph, x, y, w, h, false);
             return;

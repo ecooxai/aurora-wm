@@ -259,6 +259,7 @@ pub(crate) struct SettingsState {
     pub(crate) input: crate::input_settings::InputState,
     pub(crate) list: crate::settings_list::ListState,
     pub(crate) tab: SettingsTab,
+    pub(crate) startup_scope: crate::settings_list::StartupScope,
     pub(crate) topbar_icons: TopbarIcons,
     pub(crate) sleep_after_secs: u32,
     pub(crate) brightness_percent: u8,
@@ -266,7 +267,9 @@ pub(crate) struct SettingsState {
     /// 0 = automatic (by panel density).
     pub(crate) gdk_scale: u32,
     pub(crate) compositor_enabled: bool,
-    /// Settings → Display resolution dropdown is open (transient).
+    pub(crate) display_selector: crate::draw_settings::DisplaySelector,
+    pub(crate) display_cursor: usize,
+    pub(crate) display_key_focus: bool,
     pub(crate) display_dropdown_open: bool,
     pub(crate) dock_in_topbar: bool,
     pub(crate) power_mode: PowerMode,
@@ -276,7 +279,6 @@ pub(crate) struct SettingsState {
     pub(crate) auto_power_saver_editing: bool,
     pub(crate) auto_power_saver_slider_dragging: bool,
     pub(crate) selected_mode: usize,
-    pub(crate) display_page: usize,
     pub(crate) scroll: i32,
     pub(crate) app_kind: DefaultAppKind,
     pub(crate) terminal_command: String,
@@ -326,12 +328,16 @@ impl Default for SettingsState {
         Self {
             input: Default::default(),
             tab: SettingsTab::Display,
+            startup_scope: Default::default(),
             list: Default::default(),
             sleep_after_secs: read_u32_setting("sleep_after_secs", 600).min(7200),
             brightness_percent: read_u32_setting("brightness_percent", 100).clamp(10, 100) as u8,
             gdk_scale: saved_gdk_scale(),
             compositor_enabled: read_bool_setting("compositor_enabled", false),
             display_dropdown_open: false,
+            display_selector: Default::default(),
+            display_cursor: 0,
+            display_key_focus: false,
             dock_in_topbar: read_bool_setting("dock_in_topbar", false),
             topbar_icons: TopbarIcons {
                 keyboard: read_bool_setting("topbar_keyboard", true),
@@ -349,7 +355,6 @@ impl Default for SettingsState {
             auto_power_saver_editing: false,
             auto_power_saver_slider_dragging: false,
             selected_mode: 0,
-            display_page: 0,
             scroll: 0,
             app_kind: DefaultAppKind::Terminal,
             terminal_command: read_app_command(DefaultAppKind::Terminal),
@@ -395,8 +400,6 @@ pub(crate) struct Metrics {
     pub(crate) battery: Option<String>,
     /// Highest current CPU clock across cpufreq policies, in MHz.
     pub(crate) cpu_mhz: u32,
-    /// One line per GPU (name, clock, memory) plus an estimated load percent.
-    pub(crate) gpu_info: Vec<(String, Option<f32>)>,
     /// Active swap areas (zram and swap files/partitions).
     pub(crate) swaps: Vec<SwapArea>,
 }
@@ -404,7 +407,29 @@ pub(crate) struct Metrics {
 #[derive(Clone)]
 pub(crate) struct GpuUsage {
     pub(crate) name: String,
-    pub(crate) percent: f32,
+    pub(crate) load: GpuLoad,
+}
+
+#[derive(Clone)]
+pub(crate) enum GpuLoad {
+    Percent(f32),
+    VisibleEngines(f32),
+    Sleeping,
+    Unavailable,
+}
+
+pub(crate) const GPU_CLIENT_HINT: &str =
+    "Client % estimates the busiest engine class across sampled user processes.";
+
+impl GpuLoad {
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Percent(v) => format!("{v:.0}%"),
+            Self::VisibleEngines(v) => format!("≈{v:.0}% clients"),
+            Self::Sleeping => "Sleeping".into(),
+            Self::Unavailable => "Unavailable".into(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -428,8 +453,6 @@ pub(crate) struct SystemSampler {
     pub(crate) cpu_model: String,
     pub(crate) gpus: Vec<String>,
     pub(crate) nics: Vec<String>,
-    /// Last devfreq residency table per GPU device, for load estimates.
-    pub(crate) prev_gpu_residency: std::collections::HashMap<String, Vec<(u64, u64)>>,
 }
 
 impl SystemSampler {
@@ -441,7 +464,6 @@ impl SystemSampler {
             cpu_model: read_cpu_model(),
             gpus: read_gpus(),
             nics: read_nics(),
-            prev_gpu_residency: Default::default(),
         }
     }
 
@@ -518,7 +540,6 @@ impl SystemSampler {
             net_tx_bps,
             battery: read_battery(),
             cpu_mhz: read_cpu_mhz(),
-            gpu_info: read_gpu_info(&mut self.prev_gpu_residency),
             swaps: read_swaps(),
         }
     }
@@ -1035,9 +1056,11 @@ pub(crate) enum FileKind {
     Other,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppAction {
     Terminal,
+    Files,
+    About,
     Browser,
     Camera,
     Recorder,
@@ -1103,6 +1126,7 @@ pub(crate) struct WifiRefreshResult {
 /// background thread refreshes it, so switching settings areas never blocks.
 #[derive(Default)]
 pub(crate) struct SettingsDataCache {
+    pub(crate) about: Option<crate::about::Session>,
     pub(crate) audio_volume: Option<Option<u8>>,
     pub(crate) audio_muted: bool,
     pub(crate) audio_target: Option<AudioTarget>,
@@ -1113,10 +1137,12 @@ pub(crate) struct SettingsDataCache {
     pub(crate) startup: Option<crate::settings_list::Entries>,
     pub(crate) startup_updated: Option<Instant>,
     pub(crate) gpu_usage: Option<Vec<GpuUsage>>,
+    pub(crate) gpu_updated: Option<Instant>,
 }
 
 /// Message from a settings background-loader thread.
 pub(crate) enum SettingsData {
+    About(crate::about::Session),
     Brightness { version: u64, result: Result<u8, String> },
     AudioApplied { version: u64, status: Result<String, String> },
     Displays {
@@ -1145,6 +1171,7 @@ pub(crate) mod settings_pending {
     pub(crate) const AUTOSTART: u8 = 8;
     pub(crate) const GPU: u8 = 16;
     pub(crate) const DISPLAYS: u8 = 32;
+    pub(crate) const ABOUT: u8 = 64;
 }
 
 pub(crate) struct Aurora {

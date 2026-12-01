@@ -535,7 +535,7 @@ impl Aurora {
     pub(crate) fn app_menu_geometry(&self) -> (i16, i16, u16, u16) {
         let width = if self.app_menu_more { 700u16 } else { 420u16 }
             .min(self.screen_width.saturating_sub(36));
-        let height = if self.app_menu_more { 540u16 } else { 350u16 }
+        let height = if self.app_menu_more { 540u16 } else { 410u16 }
             .min(self.screen_height.saturating_sub(TOPBAR_HEIGHT + DOCK_HEIGHT + 24));
         let dock = self.dock_geometry();
         let x = if self.dock_is_merged() { 12 } else { dock.0.max(18) }

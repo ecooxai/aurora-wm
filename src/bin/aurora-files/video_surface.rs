@@ -2,6 +2,7 @@
 //! The source pixmap stays at decode resolution. X Render samples only the
 //! visible viewport, even when the user zooms a large original to 4000%.
 use super::AnyResult;
+use super::media_controls::DisplayGeometry;
 use super::video_backend::VideoFrame;
 use std::borrow::Cow;
 use x11rb::connection::Connection;
@@ -35,6 +36,21 @@ struct Viewport {
     dx: f64,
     dy: f64,
 }
+/// Unclipped device-pixel extent. Painting and the viewer's status row share
+/// the same aspect ratio, centering scale and integer rounding at all DPI levels.
+pub(super) fn display_geometry(
+    view: (u16, u16),
+    original: (u32, u32),
+    physical_zoom: Option<f32>,
+) -> DisplayGeometry {
+    let ow = f64::from(original.0.max(1));
+    let oh = f64::from(original.1.max(1));
+    let scale = physical_zoom.map(f64::from).unwrap_or_else(|| {
+        (f64::from(view.0.max(1)) / ow).min(f64::from(view.1.max(1)) / oh)
+    });
+    DisplayGeometry::at_scale(original, scale)
+}
+
 fn viewport(
     view: (u16, u16),
     original: (u32, u32),
@@ -43,13 +59,8 @@ fn viewport(
 ) -> Viewport {
     let vw = f64::from(view.0.max(1));
     let vh = f64::from(view.1.max(1));
-    let ow = f64::from(original.0.max(1));
-    let oh = f64::from(original.1.max(1));
-    let scale = physical_zoom
-        .map(f64::from)
-        .unwrap_or_else(|| (vw / ow).min(vh / oh));
-    let width = (ow * scale).round().max(1.0);
-    let height = (oh * scale).round().max(1.0);
+    let (width, height) = display_geometry(view, original, physical_zoom).size;
+    let (width, height) = (width as f64, height as f64);
     let dx = f64::from(decoded.0) / width;
     let dy = f64::from(decoded.1) / height;
     Viewport {
@@ -383,6 +394,19 @@ impl VideoSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fit_reports_physical_scale_against_rotated_anamorphic_presentation() {
+        // Encoded 360×240, SAR 4:3, rotated 90° => 240×480 square-pixel reference.
+        let encoded = (360, 240);
+        let reference = (240, 480);
+        let normal = display_geometry((480, 403), reference, None);
+        assert_eq!(normal.label(encoded, None, 480),
+                   "Source 360×240   ·   Display 202×403 px   ·   Fit 84% of 240×480");
+        let hidpi = display_geometry((960, 806), reference, None);
+        assert_eq!(hidpi.label(encoded, None, 480),
+                   "Source 360×240   ·   Display 403×806 px   ·   Fit 167.9% of 240×480");
+    }
+
     #[test]
     fn upgrades_only_when_native_detail_is_visible() {
         assert!(!needs_full_hd((500, 442), (1920, 1080), None));

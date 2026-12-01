@@ -948,13 +948,14 @@ impl Aurora {
         if button != 1 || x < 14 || (self.app_menu_more && x > 252) {
             return Ok(());
         }
-        let idx = (y - 59) / 42;
-        let apps = app_menu_items();
-        let Some(item) = (idx >= 0).then(|| apps.get(idx as usize)).flatten() else {
-            return Ok(());
-        };
-        match item.action {
+        let Some(action) = launcher_hit(h, y) else { return Ok(()); };
+        match action {
             AppAction::Terminal => self.launch_terminal(),
+            AppAction::Files => return self.launch_files_from_dock(),
+            AppAction::About => {
+                self.hide_app_menu()?;
+                return self.show_settings_tab(SettingsTab::About);
+            }
             AppAction::Browser => self.launch_browser(),
             AppAction::Camera => {
                 self.launch_desktop_app_matching(&["snapshot", "camera", "cheese"], &["snapshot"]);

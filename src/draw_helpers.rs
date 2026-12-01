@@ -920,14 +920,16 @@ pub(crate) fn file_kind_label(kind: FileKind) -> &'static str {
     }
 }
 
-pub(crate) fn draw_launcher_icon(c: &mut Canvas, idx: usize, cx: i32, cy: i32) {
-    match idx {
-        0 => draw_play_icon(c, cx, cy, BLUE),
-        1 => draw_globe_icon(c, cx, cy, BLUE),
-        2 => draw_camera_icon(c, cx, cy, MINT_DARK),
-        3 => draw_record_icon(c, cx, cy, BLUE_LIGHT),
-        4 => draw_gear_icon(c, cx, cy, SOFT_INK),
-        _ => draw_more_icon(c, cx, cy, SOFT_INK),
+pub(crate) fn draw_launcher_icon(c: &mut Canvas, action: AppAction, cx: i32, cy: i32) {
+    match action {
+        AppAction::Terminal => draw_play_icon(c, cx, cy, BLUE),
+        AppAction::Files => draw_folder_icon(c, cx, cy, MINT_DARK),
+        AppAction::Browser => draw_globe_icon(c, cx, cy, BLUE),
+        AppAction::Camera => draw_camera_icon(c, cx, cy, MINT_DARK),
+        AppAction::Recorder => draw_record_icon(c, cx, cy, BLUE_LIGHT),
+        AppAction::Settings => draw_gear_icon(c, cx, cy, SOFT_INK),
+        AppAction::More => draw_more_icon(c, cx, cy, SOFT_INK),
+        AppAction::About => draw_sidebar_about_icon(c, cx, cy, MINT_DARK),
     }
 }
 

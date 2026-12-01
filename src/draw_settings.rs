@@ -144,116 +144,45 @@ impl Aurora {
         let external = self.current_external_layout().is_some();
         let output_w = l.output_w();
         let name = self.current_display_output().unwrap_or("No connected output");
-        c.draw_round_rect(sx, 51, output_w, 30, 8, Color::rgb(226, 240, 245));
+        c.draw_round_rect(sx, 119, output_w, 30, 8, Color::rgb(226, 240, 245));
         let suffix = if self.outputs.len() > 1 { "  ›" } else { "" };
         let name = compact(name, ((output_w - 60) / 7).max(5) as usize);
-        c.draw_text(&self.bold, &format!("Output  {name}{suffix}"), sx + 9, 58, 12.5, INK);
+        c.draw_text(&self.bold, &format!("Output  {name}{suffix}"), sx + 9, 126, 12.5, INK);
         if external {
             let actual = self.current_display_output().and_then(|n| crate::outputs::layout(&self.outputs, n));
             for (i, layout, label) in [(0, crate::outputs::Layout::Extend, "Extend"), (1, crate::outputs::Layout::Mirror, "Mirror")] {
                 let (x, w) = l.layout_button(i);
                 let fill = if actual == Some(layout) { Color::rgb(171, 233, 216) } else { Color::rgb(232, 240, 243) };
-                c.draw_round_rect(x, 51, w, 30, 8, fill);
-                c.draw_text_center(&self.bold, label, x + w / 2, 58, 12.5, INK);
+                c.draw_round_rect(x, 119, w, 30, 8, fill);
+                c.draw_text_center(&self.bold, label, x + w / 2, 126, 12.5, INK);
             }
         } else if self.outputs.len() > 1 {
-            c.draw_text(&self.regular, "Main display", sx + output_w + 12, 58, 12.0, MUTED);
+            c.draw_text(&self.regular, "Main display", sx + output_w + 12, 126, 12.0, MUTED);
         }
-        // Resolution: the panel's real modes (xrandr). Scale below it is GTK's
-        // GDK_SCALE (1, 2 or 3); scale does not change the panel mode.
-        draw_card(c, sx, 86, l.card_w, 0);
-        c.draw_text(&self.bold, "Resolution", sx + 16, l.dd_y + 6, 15.0, INK);
         let (native_w, native_h) = self.native_screen_size();
-        let open = self.settings.display_dropdown_open;
-        c.draw_round_rect(
-            l.dd_x,
-            l.dd_y,
-            l.dd_w,
-            l.dd_h,
-            9,
-            if open { Color::rgba(188, 224, 255, 245) } else { Color::rgba(255, 255, 255, 205) },
-        );
-        let selected_mode = self.display_modes.get(self.settings.selected_mode);
-        let shown = selected_mode
-            .map(|m| format!("{} × {}", m.width, m.height))
-            .unwrap_or_else(|| "Unavailable".to_owned());
-        c.draw_text(&self.bold, &shown, l.dd_x + 12, l.dd_y + 7, 13.0, INK);
-        if let Some(rate) = selected_mode.and_then(|m| m.refresh) {
-            c.draw_text_right(&self.regular, &format!("{rate:.2} Hz"), l.dd_x + l.dd_w - 30, l.dd_y + 8, 12.0, MUTED);
-        }
-        draw_chevron(c, l.dd_x + l.dd_w - 16, l.dd_y + l.dd_h / 2, open, SOFT_INK);
-
-        // Scale: 1× / 2× / 3× (GDK_SCALE), right-aligned like the rotation row.
         let scale = crate::scale::gdk_scale();
-        c.draw_text(&self.bold, "Scale", sx + 16, l.scale_y, 15.0, INK);
-        c.draw_round_rect(l.seg_x, l.scale_seg_y, l.seg_w, l.seg_h, 9, Color::rgba(234, 244, 248, 220));
-        for (idx, &choice) in GDK_SCALE_CHOICES.iter().enumerate() {
-            let (x, w) = l.scale_seg_rect(idx);
-            let selected = choice == scale;
-            if selected {
-                c.draw_round_rect(x + 2, l.scale_seg_y + 2, w - 4, l.seg_h - 4, 7, Color::rgba(160, 238, 220, 235));
-            } else if idx > 0 && GDK_SCALE_CHOICES[idx - 1] != scale {
-                c.draw_rect(x, l.scale_seg_y + 7, 1, l.seg_h - 14, Color::rgba(180, 196, 206, 200));
-            }
-            c.draw_text_center(
-                if selected { &self.bold } else { &self.regular },
-                &format!("{choice}×"),
-                x + w / 2,
-                l.scale_seg_y + 6,
-                12.0,
-                if selected { INK } else { SOFT_INK },
-            );
-        }
-        let (desk_w, desk_h) = (native_w / scale as u16, native_h / scale as u16);
-        c.draw_text(
-            &self.regular,
-            &format!("Desktop {desk_w} × {desk_h} at {scale}×. Open apps keep their scale."),
-            sx + 16,
-            l.scale_hint_y,
-            11.0,
-            MUTED,
-        );
-
-        // Rotation: Auto / Off / 90° / 180° / 270° selector.
-        c.draw_text(&self.bold, "Rotation", sx + 16, l.rotate_y, 15.0, INK);
         let mode = rotation_mode();
         let sensor = accelerometer_available();
-        c.draw_round_rect(l.seg_x, l.seg_y, l.seg_w, l.seg_h, 9, Color::rgba(234, 244, 248, 220));
-        for (idx, &(choice, label)) in ROTATION_CHOICES.iter().enumerate() {
-            let (x, w) = l.seg_rect(idx);
-            let selected = choice == mode;
-            if selected {
-                c.draw_round_rect(
-                    x + 2,
-                    l.seg_y + 2,
-                    w - 4,
-                    l.seg_h - 4,
-                    7,
-                    if choice == RotationMode::Auto && !sensor {
-                        Color::rgba(255, 214, 160, 235)
-                    } else {
-                        Color::rgba(160, 238, 220, 235)
-                    },
-                );
-            } else if idx > 0 && ROTATION_CHOICES[idx - 1].0 != mode {
-                c.draw_rect(x, l.seg_y + 7, 1, l.seg_h - 14, Color::rgba(180, 196, 206, 200));
-            }
-            let color = if selected {
-                INK
-            } else if choice == RotationMode::Auto && !sensor {
-                MUTED
-            } else {
-                SOFT_INK
+        for kind in DisplaySelector::ALL {
+            let index = match kind {
+                DisplaySelector::Resolution => self.settings.selected_mode,
+                DisplaySelector::Scale => GDK_SCALE_CHOICES.iter().position(|&s| s == scale).unwrap_or(0),
+                DisplaySelector::Rotation => ROTATION_CHOICES.iter().position(|&(r, _)| r == mode).unwrap_or(0),
             };
-            c.draw_text_center(
-                if selected { &self.bold } else { &self.regular },
-                label,
-                x + w / 2,
-                l.seg_y + 6,
-                12.0,
-                color,
-            );
+            let y = kind.y();
+            let open = self.settings.display_dropdown_open && self.settings.display_selector == kind;
+            c.draw_text(&self.bold, kind.label(), sx + 12, y + 10, 15.0, INK);
+            c.draw_round_rect(l.dd_x, y, l.dd_w, SELECT_H, 8, if open { Color::rgb(198, 231, 243) } else { Color::rgb(225, 239, 242) });
+            if !open && self.settings.display_key_focus && self.settings.display_selector == kind {
+                c.draw_round_rect(l.dd_x, y + 6, 3, SELECT_H - 12, 1, MINT_DARK);
+            }
+            let text = crate::settings_list::fit(&self.bold, &self.display_option(kind, index), 13.0, l.dd_w - 34);
+            c.draw_text(&self.bold, &text, l.dd_x + 10, y + 11, 13.0, INK);
+            draw_chevron(c, l.dd_x + l.dd_w - 13, y + SELECT_H / 2, open, SOFT_INK);
         }
+        let (desk_w, desk_h) = (native_w / scale as u16, native_h / scale as u16);
+        let hint = format!("Desktop {desk_w} × {desk_h} at {scale}×. Open apps keep their scale.");
+        c.draw_text(&self.regular, &crate::settings_list::fit(&self.regular, &hint, 11.0, l.card_w - 24), sx + 12, 247, 11.0, MUTED);
         let (hint, hint_color): (Cow<str>, Color) = match (mode, sensor) {
             (RotationMode::Auto, true) => ("Turns the screen when you rotate the iPad".into(), MUTED),
             (RotationMode::Auto, false) => (
@@ -274,7 +203,7 @@ impl Aurora {
                 (text.into(), MUTED)
             }
         };
-        c.draw_text(&self.regular, &hint, sx + 16, l.rotate_y + 28, 11.0, hint_color);
+        c.draw_text(&self.regular, &crate::settings_list::fit(&self.regular, &hint, 11.0, l.card_w - 24), sx + 12, 309, 11.0, hint_color);
 
         // Refresh rate + compositor.
         draw_card(c, sx, l.refresh_card_y, l.card_w, 0);
@@ -288,12 +217,12 @@ impl Aurora {
         c.draw_text(
             &self.regular,
             &format!("desktop {native_w}×{native_h}"),
-            sx + 60,
+            sx + 78,
             l.refresh_y + 23,
             11.0,
             MUTED,
         );
-        let compositor_label_x = (l.switch_x - 108).max(sx + 170);
+        let compositor_label_x = l.switch_x - 83;
         c.draw_text(&self.bold, "Compositor", compositor_label_x, l.refresh_y, 15.0, INK);
         draw_switch(c, l.switch_x, l.refresh_y - 2, self.settings.compositor_enabled);
         c.draw_text(
@@ -327,11 +256,11 @@ impl Aurora {
         let fill_w = ((i32::from(self.settings.brightness_percent) - 10) * l.bar_w / 90).max(6);
         c.draw_round_rect(l.bar_x, l.bar_y, fill_w, 12, 6, Color::rgba(116, 213, 198, 220));
         let at_max = self.settings.brightness_percent >= 100;
-        c.draw_round_rect(l.bright_plus_x, l.bar_y - 8, 28, 28, 9, Color::rgba(234, 244, 248, 220));
+        c.draw_round_rect(l.bright_plus_x, l.bar_y - 10, 34, 34, 9, Color::rgba(234, 244, 248, 220));
         c.draw_text_center(
             &self.bold,
             "+",
-            l.bright_plus_x + 14,
+            l.bright_plus_x + 17,
             l.bar_y - 6,
             18.0,
             if at_max { MUTED } else { MINT_DARK },
@@ -367,49 +296,61 @@ impl Aurora {
             c.draw_text(&self.regular, &line, sx + 12, y, 11.5, BLUE);
         }
 
-        // The open list floats over the cards below the button: the panel's modes.
-        if open {
-            let start = self.settings.display_page * DISPLAY_PAGE_ROWS;
-            let rows = self.display_modes.len().saturating_sub(start).min(DISPLAY_PAGE_ROWS);
-            let paged = self.display_modes.len() > DISPLAY_PAGE_ROWS;
-            let (lx, ly, lw, lh) = l.list_rect(rows + usize::from(paged));
-            c.draw_round_rect(lx - 1, ly - 1, lw + 2, lh + 4, 11, Color::rgba(40, 60, 80, 40));
-            c.draw_round_rect(lx, ly, lw, lh, 10, Color::rgb(250, 253, 255));
-            if paged {
-                let y = l.list_row_y(rows);
-                c.draw_text(&self.bold, "‹ Previous", lx + 12, y + 5, 12.0, MINT_DARK);
-                c.draw_text_right(&self.bold, "Next ›", lx + lw - 12, y + 5, 12.0, MINT_DARK);
+        if self.settings.display_dropdown_open {
+            let kind = self.settings.display_selector;
+            let menu = self.display_menu(&l);
+            c.draw_round_rect(l.dd_x - 1, menu.y - 1, l.dd_w + 2, menu.height() + 3, 9, Color::rgb(175, 205, 211));
+            c.draw_round_rect(l.dd_x, menu.y, l.dd_w, menu.height(), 8, Color::rgb(249, 253, 254));
+            for row in 0..menu.count {
+                let idx = menu.first + row;
+                let y = menu.row_y(row);
+                if idx == self.settings.display_cursor {
+                    c.draw_round_rect(l.dd_x + 3, y, l.dd_w - 6, DISPLAY_LIST_ROW_H - 1, 6, Color::rgb(204, 239, 229));
+                }
+                let text = crate::settings_list::fit(&self.regular, &self.display_option(kind, idx), 13.0, l.dd_w - 20);
+                c.draw_text(&self.regular, &text, l.dd_x + 10, y + 11, 13.0, INK);
             }
-            for (row, mode) in self.display_modes.iter().skip(start).take(rows).enumerate() {
-                let idx = start + row;
-                let ry = l.list_row_y(row);
-                let selected = idx == self.settings.selected_mode;
-                if selected {
-                    c.draw_round_rect(lx + 4, ry, lw - 8, DISPLAY_LIST_ROW_H - 2, 7, Color::rgba(116, 213, 198, 90));
-                }
-                let color = if selected { MINT_DARK } else { INK };
-                c.draw_text(&self.regular, &format!("{} × {}", mode.width, mode.height), lx + 12, ry + 5, 12.5, color);
-                if mode.current {
-                    c.draw_text(&self.regular, "active", lx + 104, ry + 6, 11.0, MUTED);
-                }
-                if let Some(rate) = mode.refresh {
-                    c.draw_text_right(&self.regular, &format!("{rate:.2} Hz"), lx + lw - 12, ry + 6, 11.0, if selected { MINT_DARK } else { MUTED });
-                }
+            if menu.paged {
+                let y = menu.row_y(menu.count) + 11;
+                c.draw_text(&self.bold, "‹ Prev", l.dd_x + 8, y, 12.0, MINT_DARK);
+                c.draw_text_right(&self.bold, "Next ›", l.dd_x + l.dd_w - 8, y, 12.0, MINT_DARK);
             }
         }
+    }
+
+    pub(crate) fn display_option(&self, kind: DisplaySelector, idx: usize) -> String {
+        match kind {
+            DisplaySelector::Resolution => self.display_modes.get(idx).map(|m| {
+                let mut text = format!("{} × {}", m.width, m.height);
+                if let Some(hz) = m.refresh { text.push_str(&format!(" · {hz:.2} Hz")); }
+                if m.current { text.push_str(" · active"); }
+                text
+            }).unwrap_or_else(|| "Unavailable".into()),
+            DisplaySelector::Scale => format!("{}×", GDK_SCALE_CHOICES[idx]),
+            DisplaySelector::Rotation => ROTATION_CHOICES[idx].1.into(),
+        }
+    }
+
+    pub(crate) fn display_menu(&self, layout: &DisplayLayout) -> DisplayMenu {
+        let kind = self.settings.display_selector;
+        let total = match kind {
+            DisplaySelector::Resolution => self.display_modes.len(),
+            DisplaySelector::Scale => GDK_SCALE_CHOICES.len(),
+            DisplaySelector::Rotation => ROTATION_CHOICES.len(),
+        };
+        layout.menu(kind, total, self.settings.display_cursor, i32::from(self.settings_geometry().3))
     }
 
     pub(crate) fn draw_power_tab(&self, c: &mut Canvas) {
         let sx = SIDEBAR_WIDTH + 24;
         c.draw_text(&self.bold, "Power", sx, 22, 24.0, INK);
-        c.draw_text(
-            &self.regular,
-            "Battery mode and live resource pressure.",
-            sx,
-            54,
-            13.0,
-            MUTED,
-        );
+        let hint = if self.metrics.gpu_usage.iter().any(|g| matches!(g.load, GpuLoad::VisibleEngines(_))) {
+            GPU_CLIENT_HINT
+        } else { "Battery mode and live resource pressure." };
+        let width = i32::from(c.width) - sx - 24;
+        for (i, line) in crate::settings_list::wrapped(&self.regular, hint, width).iter().take(2).enumerate() {
+            c.draw_text(&self.regular, line, sx, 52 + i as i32 * 15, 12.5, MUTED);
+        }
         draw_card(c, sx, 86, i32::from(c.width) - sx - 12, 206);
         c.draw_text(&self.bold, "Auto power saver", sx + 16, 106, 15.0, INK);
         let switch_x = i32::from(c.width) - 78;
@@ -549,131 +490,57 @@ impl Aurora {
             );
         }
 
-        draw_card(c, sx, 304, i32::from(c.width) - sx - 12, 166);
-        c.draw_text(&self.bold, "System", sx + 16, 324, 15.0, INK);
-        // Plain text rows with the usage percent pinned to the card's right
-        // edge: the clock says more than a bar on a two-core tablet, and
-        // memory reads best as used / total.
-        let label_x = sx + 16;
-        let value_x = sx + 64;
-        let pct_right = i32::from(c.width) - 14;
-        let pct_w = measure_text(&self.bold, "100%", 13.0);
-        let max_w = pct_right - pct_w - 12 - value_x;
-        let fit_in = |text: &str, size: f32, max_w: i32| {
-            let mut t = text.to_string();
-            if measure_text(&self.regular, &t, size) <= max_w {
-                return t;
-            }
-            while measure_text(&self.regular, &format!("{t}…"), size) > max_w && t.chars().count() > 2 {
-                t.pop();
-            }
-            format!("{}…", t.trim_end())
-        };
-        let fit = |text: &str, size: f32| fit_in(text, size, max_w);
-        let pct_text = |v: f32| format!("{:.0}%", v.clamp(0.0, 100.0));
-        let pct = |c: &mut Canvas, value: Option<f32>, y: i32| {
-            if let Some(v) = value {
-                let color = if v >= 85.0 { Color::rgb(196, 72, 72) } else { MINT_DARK };
-                c.draw_text_right(&self.bold, &pct_text(v), pct_right, y, 13.0, color);
-            }
-        };
-        let ratio = |used: u64, total: u64| (total > 0).then(|| used as f32 * 100.0 / total as f32);
-        const ROW: i32 = 24;
+        draw_card(c, sx, 304, i32::from(c.width) - sx - 24, 0);
+        c.draw_text(&self.bold, "System", sx + 16, 318, 15.0, INK);
+        let view = self.power_view();
+        let rows = self.power_rows();
+        let offset = (self.settings.scroll.max(0) as usize).min(view.max_offset(rows.len()));
+        let right = i32::from(c.width) - 38;
+        for (i, (label, value, status)) in rows.iter().skip(offset).take(view.rows).enumerate() {
+            let y = view.top + i as i32 * view.step;
+            let value_x = sx + 74;
+            let status_w = if status.is_empty() { 0 } else { measure_text(&self.bold, status, 12.5) + 12 };
+            c.draw_text(&self.regular, label, sx + 12, y, 12.0, MUTED);
+            let value = crate::settings_list::fit(&self.regular, value, 12.5, right - value_x - status_w);
+            c.draw_text(&self.regular, &value, value_x, y, 12.5, INK);
+            c.draw_text_right(&self.bold, status, right, y, 12.5, MINT_DARK);
+        }
+        view.rail(c, right + 9, offset, rows.len());
+    }
 
-        // CPU: the clock sits right next to the usage percent.
-        let mut row_y = 350;
-        c.draw_text(&self.regular, "CPU", label_x, row_y, 12.0, MUTED);
-        pct(c, Some(self.metrics.cpu_usage), row_y);
-        let clock = format_cpu_clock(self.metrics.cpu_mhz);
-        let clock_right = pct_right - measure_text(&self.bold, &pct_text(self.metrics.cpu_usage), 13.0) - 10;
-        c.draw_text_right(&self.bold, &clock, clock_right, row_y, 13.0, INK);
-        let model_w = clock_right - measure_text(&self.bold, &clock, 13.0) - 12 - value_x;
-        if !self.metrics.cpu_model.is_empty() && model_w > 40 {
-            c.draw_text(&self.regular, &fit_in(&self.metrics.cpu_model, 12.0, model_w), value_x, row_y + 1, 12.0, MUTED);
-        }
-        row_y += ROW;
-        let gpu_rows: Vec<(String, Option<f32>)> = if self.metrics.gpu_info.is_empty() {
-            vec![("No GPU exposed".to_string(), None)]
-        } else {
-            self.metrics.gpu_info.iter().take(2).cloned().collect()
-        };
-        for (line, load) in gpu_rows.iter() {
-            c.draw_text(&self.regular, "GPU", label_x, row_y, 12.0, MUTED);
-            c.draw_text(&self.regular, &fit(line, 12.5), value_x, row_y, 12.5, INK);
-            pct(c, *load, row_y);
-            row_y += ROW;
-        }
-        let ram = if self.metrics.ram_total_kb > 0 {
-            format!(
-                "{} / {}",
-                format_gb(self.metrics.ram_used_kb),
-                format_gb(self.metrics.ram_total_kb)
-            )
-        } else {
-            "unknown".to_string()
-        };
-        c.draw_text(&self.regular, "RAM", label_x, row_y, 12.0, MUTED);
-        c.draw_text(&self.regular, &ram, value_x, row_y, 12.5, INK);
-        pct(c, ratio(self.metrics.ram_used_kb, self.metrics.ram_total_kb), row_y);
-        row_y += ROW;
+    pub(crate) fn power_view(&self) -> crate::settings_list::Viewport {
+        crate::settings_list::Viewport::new(346, i32::from(self.settings_geometry().3) - 8, 24)
+    }
 
-        // Swap: zram and disk swap each get their own used / total rows.
-        let used_total = |area: &SwapArea| {
-            format!("{} / {}", format_swap_size(area.used_kb), format_swap_size(area.size_kb))
-        };
-        let zram: Vec<&SwapArea> = self.metrics.swaps.iter().filter(|a| a.zram).collect();
-        let disk: Vec<&SwapArea> = self.metrics.swaps.iter().filter(|a| !a.zram).collect();
-        if zram.is_empty() {
-            c.draw_text(&self.regular, "Zram", label_x, row_y, 12.0, MUTED);
-            c.draw_text(&self.regular, "off", value_x, row_y, 12.5, MUTED);
-            row_y += ROW;
+    pub(crate) fn power_rows(&self) -> Vec<(String, String, String)> {
+        let m = &self.metrics;
+        let mut rows = Vec::new();
+        let battery = m.battery.as_deref().unwrap_or("No system battery");
+        let width = i32::from(self.settings_geometry().2) - 38 - (SIDEBAR_WIDTH + 24 + 74);
+        for (i, line) in crate::settings_list::wrapped(&self.regular, battery, width - 5).into_iter().enumerate() {
+            rows.push((if i == 0 { "Battery" } else { "" }.into(), line, String::new()));
         }
-        for area in zram.iter().take(2) {
-            let name = area.path.trim_start_matches("/dev/");
-            let mut parts = vec![name.to_string()];
-            if let Some(algo) = area.zram_algorithm.as_deref() {
-                parts.push(algo.to_string());
+        rows.push(("CPU".into(), format!("{} · {}", format_cpu_clock(m.cpu_mhz), m.cpu_model), format!("{:.0}%", m.cpu_usage)));
+        if m.gpu_usage.is_empty() {
+            let msg = if self.settings_cache.gpu_usage.is_none() { "Reading GPUs…" } else { "No GPU reported" };
+            rows.push(("GPU".into(), msg.into(), String::new()));
+        }
+        for gpu in &m.gpu_usage { rows.push(("GPU".into(), gpu.name.clone(), gpu.load.label())); }
+        let percent = |used: u64, total: u64| if total == 0 { "Unavailable".into() } else { format!("{:.0}%", used as f64 * 100.0 / total as f64) };
+        rows.push(("RAM".into(), format!("{} / {}", format_gb(m.ram_used_kb), format_gb(m.ram_total_kb)), percent(m.ram_used_kb, m.ram_total_kb)));
+        for zram in [true, false] {
+            let label = if zram { "Zram" } else { "Swap" };
+            if !m.swaps.iter().any(|s| s.zram == zram) {
+                rows.push((label.into(), "Off".into(), String::new()));
             }
-            parts.push(used_total(area));
-            let mut text = parts.join("  ·  ");
-            if let Some(ram) = area.zram_ram_kb {
-                let with_ram = format!("{text}  ·  {} in RAM", format_swap_size(ram));
-                if measure_text(&self.regular, &with_ram, 12.5) <= max_w {
-                    text = with_ram;
-                }
+            for area in m.swaps.iter().filter(|s| s.zram == zram) {
+                let mut value = format!("{} · {} / {}", area.path.trim_start_matches("/dev/"), format_swap_size(area.used_kb), format_swap_size(area.size_kb));
+                if let Some(algo) = &area.zram_algorithm { value.push_str(&format!(" · {algo}")); }
+                if let Some(kb) = area.zram_ram_kb { value.push_str(&format!(" · {} in RAM", format_swap_size(kb))); }
+                rows.push((label.into(), value, percent(area.used_kb, area.size_kb)));
             }
-            c.draw_text(&self.regular, "Zram", label_x, row_y, 12.0, MUTED);
-            c.draw_text(&self.regular, &fit(&text, 12.5), value_x, row_y, 12.5, INK);
-            pct(c, ratio(area.used_kb, area.size_kb), row_y);
-            row_y += ROW;
         }
-        if disk.is_empty() {
-            c.draw_text(&self.regular, "Swap", label_x, row_y, 12.0, MUTED);
-            c.draw_text(&self.regular, "no swap file", value_x, row_y, 12.5, MUTED);
-            row_y += ROW;
-        }
-        for area in disk.iter().take(2) {
-            let text = format!("{}  ·  {}", area.path, used_total(area));
-            c.draw_text(&self.regular, "Swap", label_x, row_y, 12.0, MUTED);
-            c.draw_text(&self.regular, &fit(&text, 12.5), value_x, row_y, 12.5, INK);
-            pct(c, ratio(area.used_kb, area.size_kb), row_y);
-            row_y += ROW;
-        }
-
-        let battery_y = row_y + 10;
-        draw_card(c, sx, battery_y, i32::from(c.width) - sx - 12, 64);
-        c.draw_text(&self.bold, "Battery", sx + 16, battery_y + 14, 15.0, INK);
-        c.draw_text(
-            &self.regular,
-            self.metrics
-                .battery
-                .as_deref()
-                .unwrap_or("No battery exposed"),
-            sx + 16,
-            battery_y + 38,
-            14.0,
-            MINT_DARK,
-        );
+        rows
     }
 
     pub(crate) fn draw_wallpaper_tab(&self, c: &mut Canvas) {
@@ -1427,72 +1294,11 @@ impl Aurora {
         }
     }
 
-    pub(crate) fn draw_about_tab(&self, c: &mut Canvas) {
-        let sx = SIDEBAR_WIDTH + 24;
-        c.draw_text(&self.bold, "About", sx, 22, 24.0, INK);
-        c.draw_text(
-            &self.regular,
-            "Hardware and network telemetry.",
-            sx,
-            54,
-            12.0,
-            MUTED,
-        );
-        draw_card(c, sx, 86, i32::from(c.width) - sx - 24, 248);
-        c.draw_text(&self.bold, "Computer", sx + 16, 106, 15.0, INK);
-        let cpu = compact(&self.metrics.cpu_model, 34);
-        draw_info_row(c, &self.regular, sx + 16, 136, "CPU", &cpu);
-        draw_info_row(
-            c,
-            &self.regular,
-            sx + 16,
-            164,
-            "Status",
-            &self.metrics.cpu_status,
-        );
-        draw_info_row(
-            c,
-            &self.regular,
-            sx + 16,
-            192,
-            "RAM",
-            &format!(
-                "{} / {}",
-                format_kib(self.metrics.ram_used_kb),
-                format_kib(self.metrics.ram_total_kb)
-            ),
-        );
-        draw_info_row(
-            c,
-            &self.regular,
-            sx + 16,
-            220,
-            "Swap",
-            &format!(
-                "{} / {}",
-                format_kib(self.metrics.swap_used_kb),
-                format_kib(self.metrics.swap_total_kb)
-            ),
-        );
-        let gpus = if self.metrics.gpus.is_empty() {
-            "No GPU info".to_string()
-        } else {
-            compact(&self.metrics.gpus.join(", "), 32)
-        };
-        draw_info_row(c, &self.regular, sx + 16, 248, "GPU", &gpus);
-        let nics = if self.metrics.nics.is_empty() {
-            "No network card".to_string()
-        } else {
-            compact(&self.metrics.nics.join(", "), 32)
-        };
-        draw_info_row(c, &self.regular, sx + 16, 276, "NIC", &nics);
-        draw_info_row(c, &self.regular, sx + 16, 304, "Display", &self.display);
-    }
 
 }
 
 /// Row height of the open resolution dropdown.
-pub(crate) const DISPLAY_LIST_ROW_H: i32 = 28;
+pub(crate) const DISPLAY_LIST_ROW_H: i32 = 38;
 
 /// Multitask tab: the topbar icon grid (two columns, four rows).
 pub(crate) const MULTITASK_ICONS_CARD_Y: i32 = 232;
@@ -1514,23 +1320,47 @@ pub(crate) fn multitask_icon_items(icons: TopbarIcons) -> [(&'static str, bool);
 
 pub(crate) const DISPLAY_PAGE_ROWS: usize = 7;
 
-/// Display tab geometry shared by drawing and hit testing.
+pub(crate) const SELECT_H: i32 = 38;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DisplaySelector {
+    #[default]
+    Resolution,
+    Scale,
+    Rotation,
+}
+
+impl DisplaySelector {
+    pub(crate) const ALL: [Self; 3] = [Self::Resolution, Self::Scale, Self::Rotation];
+    pub(crate) fn y(self) -> i32 {
+        match self { Self::Resolution => 156, Self::Scale => 204, Self::Rotation => 266 }
+    }
+    fn label(self) -> &'static str {
+        match self { Self::Resolution => "Resolution", Self::Scale => "Scale", Self::Rotation => "Rotation" }
+    }
+}
+
+pub(crate) struct DisplayMenu {
+    pub(crate) y: i32,
+    pub(crate) first: usize,
+    pub(crate) count: usize,
+    pub(crate) total: usize,
+    pub(crate) page_size: usize,
+    pub(crate) paged: bool,
+}
+impl DisplayMenu {
+    fn height(&self) -> i32 { 8 + (self.count + usize::from(self.paged)) as i32 * DISPLAY_LIST_ROW_H }
+    fn row_y(&self, row: usize) -> i32 { self.y + 4 + row as i32 * DISPLAY_LIST_ROW_H }
+    pub(crate) fn hit(&self, y: i32) -> Option<usize> {
+        (self.row_y(0)..self.y + self.height() - 4).contains(&y)
+            .then(|| ((y - self.row_y(0)) / DISPLAY_LIST_ROW_H) as usize)
+    }
+}
+
 pub(crate) struct DisplayLayout {
     pub(crate) card_w: i32,
     pub(crate) dd_x: i32,
-    pub(crate) dd_y: i32,
     pub(crate) dd_w: i32,
-    pub(crate) dd_h: i32,
-    /// Scale row: label, 1×/2×/3× selector box, and its hint line.
-    pub(crate) scale_y: i32,
-    pub(crate) scale_seg_y: i32,
-    pub(crate) scale_hint_y: i32,
-    pub(crate) rotate_y: i32,
-    /// Rotation selector box (five equal segments).
-    pub(crate) seg_x: i32,
-    pub(crate) seg_y: i32,
-    pub(crate) seg_w: i32,
-    pub(crate) seg_h: i32,
     pub(crate) switch_x: i32,
     pub(crate) refresh_card_y: i32,
     pub(crate) refresh_y: i32,
@@ -1539,7 +1369,6 @@ pub(crate) struct DisplayLayout {
     pub(crate) bar_x: i32,
     pub(crate) bar_y: i32,
     pub(crate) bar_w: i32,
-    /// Left edge of the brightness "+" button (28x28, centred on the bar).
     pub(crate) bright_plus_x: i32,
     pub(crate) sleep_card_y: i32,
     pub(crate) sleep_y: i32,
@@ -1551,106 +1380,34 @@ pub(crate) struct DisplayLayout {
 impl DisplayLayout {
     pub(crate) fn new(width: i32) -> Self {
         let sx = SIDEBAR_WIDTH + 24;
-        let right = width - 38;
-        let dd_x = sx + 130;
-        // Rotation selector: right-aligned, clear of the "Rotation" label.
-        let seg_w = 280.min(right - (sx + 16 + 96)).max(5 * 34);
+        let right = width - 30;
+        let card_w = width - sx - 24;
+        let dd_x = sx + (card_w / 3).clamp(75, 130);
         Self {
-            card_w: width - sx - 24,
-            dd_x,
-            dd_y: 98,
-            dd_w: (right - dd_x).max(140),
-            dd_h: 30,
-            scale_y: 146,
-            scale_seg_y: 140,
-            scale_hint_y: 174,
-            rotate_y: 200,
-            seg_x: right - seg_w,
-            seg_y: 194,
-            seg_w,
-            seg_h: 28,
-            switch_x: width - 78,
-            refresh_card_y: 258,
-            refresh_y: 274,
-            bright_card_y: 326,
-            bright_y: 342,
-            // Room on the left for the current level ("100%").
-            bar_x: sx + 62,
-            bar_y: 370,
-            bar_w: (right - 28 - 12 - (sx + 62)).max(100),
-            bright_plus_x: right - 28,
-            sleep_card_y: 396,
-            sleep_y: 408,
-            minus_x: right - 150,
-            plus_x: right - 28,
-            status_y: 452,
+            card_w, dd_x, dd_w: (right - dd_x).max(1),
+            switch_x: right - 40, refresh_card_y: 331, refresh_y: 342,
+            bright_card_y: 54, bright_y: 64, bar_x: sx + 63, bar_y: 89,
+            bar_w: (right - 45 - (sx + 63)).max(1), bright_plus_x: right - 34,
+            sleep_card_y: 387, sleep_y: 398, minus_x: right - 130,
+            plus_x: right - 28, status_y: 437,
         }
     }
 
-    pub(crate) fn output_w(&self) -> i32 {
-        self.card_w - 145
-    }
-
+    pub(crate) fn output_w(&self) -> i32 { (self.card_w - 145).max(1) }
     pub(crate) fn layout_button(&self, i: i32) -> (i32, i32) {
         (SIDEBAR_WIDTH + 24 + self.output_w() + 7 + i * 69, 64)
     }
 
-    /// The open resolution list: one row per panel mode.
-    pub(crate) fn list_rect(&self, rows: usize) -> (i32, i32, i32, i32) {
-        let h = rows.max(1) as i32 * DISPLAY_LIST_ROW_H + 8;
-        (self.dd_x, self.dd_y + self.dd_h + 4, self.dd_w, h)
-    }
-
-    pub(crate) fn list_row_y(&self, idx: usize) -> i32 {
-        self.list_rect(0).1 + 4 + idx as i32 * DISPLAY_LIST_ROW_H
-    }
-
-    /// Left edge and width of scale segment `idx` (three equal segments).
-    pub(crate) fn scale_seg_rect(&self, idx: usize) -> (i32, i32) {
-        let n = GDK_SCALE_CHOICES.len() as i32;
-        let x0 = self.seg_x + self.seg_w * idx as i32 / n;
-        let x1 = self.seg_x + self.seg_w * (idx as i32 + 1) / n;
-        (x0, x1 - x0)
-    }
-
-    /// Scale segment under (x, y), with a little slack for touch.
-    pub(crate) fn scale_seg_at(&self, x: i32, y: i32) -> Option<usize> {
-        if y < self.scale_seg_y - 8 || y > self.scale_seg_y + self.seg_h + 8 || x < self.seg_x - 4 || x > self.seg_x + self.seg_w + 4 {
-            return None;
-        }
-        let n = GDK_SCALE_CHOICES.len();
-        Some((0..n).find(|&i| x < self.scale_seg_rect(i).0 + self.scale_seg_rect(i).1).unwrap_or(n - 1))
-    }
-
-    /// Left edge and width of rotation segment `idx`.
-    pub(crate) fn seg_rect(&self, idx: usize) -> (i32, i32) {
-        let n = ROTATION_CHOICES.len() as i32;
-        let x0 = self.seg_x + self.seg_w * idx as i32 / n;
-        let x1 = self.seg_x + self.seg_w * (idx as i32 + 1) / n;
-        (x0, x1 - x0)
-    }
-
-    /// Rotation segment under (x, y), with a little slack for touch.
-    pub(crate) fn seg_at(&self, x: i32, y: i32) -> Option<usize> {
-        if y < self.seg_y - 8 || y > self.seg_y + self.seg_h + 8 || x < self.seg_x - 4 || x > self.seg_x + self.seg_w + 4 {
-            return None;
-        }
-        let n = ROTATION_CHOICES.len();
-        Some((0..n).find(|&i| x < self.seg_rect(i).0 + self.seg_rect(i).1).unwrap_or(n - 1))
-    }
-
-    pub(crate) fn in_dropdown_button(&self, x: i32, y: i32) -> bool {
-        point_in_rect(x, y, self.dd_x, self.dd_y, self.dd_w, self.dd_h)
-    }
-
-    /// Index of the resolution row under (x, y) in a list of `rows`, if any.
-    pub(crate) fn list_row_at(&self, x: i32, y: i32, rows: usize) -> Option<usize> {
-        let (lx, ly, lw, lh) = self.list_rect(rows);
-        if !point_in_rect(x, y, lx, ly + 4, lw, lh - 8) {
-            return None;
-        }
-        let idx = ((y - ly - 4) / DISPLAY_LIST_ROW_H) as usize;
-        (idx < rows).then_some(idx)
+    pub(crate) fn menu(&self, kind: DisplaySelector, total: usize, cursor: usize, height: i32) -> DisplayMenu {
+        let room = ((height - 20) / DISPLAY_LIST_ROW_H).max(2) as usize;
+        let page_size = if total > room { room - 1 } else { room }.clamp(1, DISPLAY_PAGE_ROWS);
+        let first = cursor.min(total.saturating_sub(1)) / page_size * page_size;
+        let mut menu = DisplayMenu { y: 0, total, first, count: (total - first).min(page_size), page_size, paged: total > page_size };
+        let below = kind.y() + SELECT_H + 3;
+        let above = kind.y() - 3 - menu.height();
+        menu.y = if below + menu.height() <= height - 4 { below } else if above >= 4 { above }
+            else { (height - 4 - menu.height()).max(4) };
+        menu
     }
 }
 
@@ -1671,5 +1428,29 @@ pub(crate) fn draw_chevron(c: &mut Canvas, cx: i32, cy: i32, up: bool, color: Co
         let half = 4 - i;
         let y = if up { cy + 2 - i } else { cy - 2 + i };
         c.draw_rect(cx - half, y, half * 2 + 1, 1, color);
+    }
+}
+
+#[cfg(test)]
+mod display_selector_tests {
+    use super::*;
+
+    #[test]
+    fn every_dropdown_row_is_reachable_at_regular_and_narrow_sizes() {
+        for (w, h) in [(600, 578), (420, 440), (320, 400)] {
+            let layout = DisplayLayout::new(w);
+            assert!(layout.dd_x + layout.dd_w < w);
+            assert!(layout.bright_y < DisplaySelector::Resolution.y());
+            for (kind, total) in [(DisplaySelector::Resolution, 15), (DisplaySelector::Scale, 3), (DisplaySelector::Rotation, 5)] {
+                for cursor in 0..total {
+                    let menu = layout.menu(kind, total, cursor, h);
+                    assert!(menu.y >= 0 && menu.y + menu.height() <= h);
+                    assert!((menu.first..menu.first + menu.count).contains(&cursor));
+                    let row = cursor - menu.first;
+                    assert_eq!(menu.hit(menu.row_y(row) + DISPLAY_LIST_ROW_H / 2), Some(row));
+                    assert_eq!(menu.hit(menu.y - 1), None);
+                }
+            }
+        }
     }
 }

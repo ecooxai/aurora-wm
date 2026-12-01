@@ -1,19 +1,25 @@
 //! State and rendering for the standalone image viewer window that opens
 //! to the right of the file list: zoom at pointer, pan, rotate, flip, crop.
 
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use crate::canvas::{Canvas, Color, MINT_DARK};
 
+pub const FOOTER_H: i32 = 43;
 pub const IMG_TOP_BAR: i32 = crate::media_controls::CONTROL_H;
 /// Dark navy backdrop behind the image.
 pub const IMG_BACKDROP: Color = Color::rgb(21, 39, 66);
 
 pub struct ImgState {
     pub path: PathBuf,
+    pub pixels: (u16, u16),
     /// Current (possibly rotated/flipped/cropped) full-resolution image.
     pub img: image::RgbaImage,
     pub error: Option<String>,
+    file_size: Option<u64>,
+    format: Option<image::ImageFormat>,
+    source: (u32, u32),
     /// Absolute scale: screen pixels per image pixel.
     pub zoom: f32,
     /// Top-left corner of the drawn image, in window coordinates.
@@ -36,12 +42,25 @@ pub struct ImgState {
 
 impl ImgState {
     pub fn open(path: &Path) -> Self {
-        let (img, error) = match image::open(path) {
+        let mut file_size = None;
+        let mut format = None;
+        let decoded = (|| -> image::ImageResult<_> {
+            let file = std::fs::File::open(path)?;
+            file_size = file.metadata().ok().map(|m| m.len());
+            let reader = image::ImageReader::new(BufReader::new(file)).with_guessed_format()?;
+            format = reader.format();
+            reader.decode()
+        })();
+        let (img, error) = match decoded {
             Ok(img) => (img.to_rgba8(), None),
             Err(err) => (image::RgbaImage::new(1, 1), Some(err.to_string())),
         };
         Self {
             path: path.to_path_buf(),
+            pixels: (0, 0),
+            source: img.dimensions(),
+            format,
+            file_size,
             img,
             error,
             zoom: 1.0,
@@ -59,14 +78,54 @@ impl ImgState {
         }
     }
 
+    pub fn media_height(&self, height: i32) -> i32 {
+        (height - if self.controls || self.error.is_some() { FOOTER_H } else { 0 }).max(1)
+    }
+
+    pub fn toggle_controls(&mut self, width: i32, height: i32) {
+        self.controls = !self.controls;
+        if !self.user_zoomed { self.fit(width, height); }
+    }
+
+    pub fn draw_details(&self, canvas: &mut Canvas, font: &rusttype::Font<'static>) {
+        use crate::media_controls::{DisplayGeometry, draw_detail, file_size};
+        if !self.controls && self.error.is_none() { return; }
+        let top = self.media_height(i32::from(canvas.height));
+        canvas.draw_rect(0, top, i32::from(canvas.width), FOOTER_H, Color::rgb(27, 43, 58));
+        let fg = Color::rgb(239, 246, 250);
+        let detail = Color::rgb(190, 210, 224);
+        let format = self.format.map(|f| format!("{f:?}").to_ascii_uppercase())
+            .unwrap_or_else(|| "Unknown format".into());
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        let description = if self.status.is_empty() { &*name } else { &self.status };
+        let first = format!("{format}   ·   {}   ·   {description}", file_size(self.file_size));
+        draw_detail(canvas, font, &first, 12, top + 4, fg);
+        if let Some(error) = &self.error {
+            draw_detail(canvas, font, error, 12, top + 22, detail);
+        } else {
+            let geometry = DisplayGeometry::at_scale(self.img.dimensions(), f64::from(self.zoom));
+            let row = geometry.label(self.source, self.user_zoomed.then_some(self.zoom), canvas.width);
+            draw_detail(canvas, font, &row, 12, top + 22, detail);
+        }
+    }
+
+    pub fn resize(&mut self, pixels: (u16, u16)) -> (u16, u16) {
+        self.pixels = pixels;
+        let units = (crate::media_controls::ui_len(pixels.0), crate::media_controls::ui_len(pixels.1));
+        if !self.user_zoomed { self.fit(i32::from(units.0), i32::from(units.1)); }
+        units
+    }
+
     /// Fit and center the entire image in the unobstructed viewport.
     pub fn fit(&mut self, win_w: i32, win_h: i32) {
         let (iw, ih) = (self.img.width() as f32, self.img.height() as f32);
-        let vw = win_w.max(1) as f32;
-        let vh = win_h.max(1) as f32;
-        self.zoom = (vw / iw).min(vh / ih).min(1.0).max(0.001);
-        let sw = iw * self.zoom;
-        let sh = ih * self.zoom;
+        let vw = if self.pixels.0 == 0 { win_w.max(1) as f32 } else { f32::from(self.pixels.0) / 2. };
+        let occupied = win_h - self.media_height(win_h);
+        let vh = if self.pixels.1 == 0 { self.media_height(win_h) as f32 }
+                 else { (f32::from(self.pixels.1) / 2. - occupied as f32).max(0.5) };
+        self.zoom = (2.0 * vw / iw).min(2.0 * vh / ih).clamp(0.001, 1.0);
+        let sw = iw * self.zoom / 2.;
+        let sh = ih * self.zoom / 2.;
         self.origin = ((vw - sw) / 2.0, (vh - sh) / 2.0);
         self.user_zoomed = false;
     }
@@ -92,9 +151,9 @@ impl ImgState {
 
     /// Whether the image (at current zoom) overflows the view area.
     pub fn overflows(&self, win_w: i32, win_h: i32) -> bool {
-        let sw = self.img.width() as f32 * self.zoom;
-        let sh = self.img.height() as f32 * self.zoom;
-        sw > win_w as f32 || sh > win_h as f32
+        let sw = self.img.width() as f32 * self.zoom / 2.;
+        let sh = self.img.height() as f32 * self.zoom / 2.;
+        sw > win_w as f32 || sh > self.media_height(win_h) as f32
     }
 
     pub fn rotate90(&mut self, win_w: i32, win_h: i32) {
@@ -118,7 +177,7 @@ impl ImgState {
         let Some((x0, y0, x1, y1)) = self.crop_drag.take() else {
             return;
         };
-        let zoom = self.zoom.max(0.001);
+        let zoom = self.zoom.max(0.001) / 2.;
         let sx0 = ((x0.min(x1) as f32 - self.origin.0) / zoom).floor().max(0.0) as u32;
         let sy0 = ((y0.min(y1) as f32 - self.origin.1) / zoom).floor().max(0.0) as u32;
         let sx1 = (((x0.max(x1)) as f32 - self.origin.0) / zoom)
@@ -141,7 +200,7 @@ impl ImgState {
     /// Render the image area (nearest-neighbour sampling) into the canvas.
     pub fn render(&self, c: &mut Canvas) {
         let w = i32::from(c.width);
-        let h = i32::from(c.height);
+        let h = self.media_height(i32::from(c.height));
         c.draw_rect(0, 0, w, h, IMG_BACKDROP);
         if self.error.is_some() {
             return;
@@ -149,21 +208,17 @@ impl ImgState {
         let iw = self.img.width() as i32;
         let ih = self.img.height() as i32;
         let zoom = self.zoom.max(0.001);
-        let col_map: Vec<i32> = (0..w)
-            .map(|x| ((x as f32 - self.origin.0) / zoom).floor() as i32)
+        let (left, top) = (self.origin.0 * 2., self.origin.1 * 2.);
+        let col_map: Vec<i32> = (0..i32::from(c.pw))
+            .map(|x| ((x as f32 - left) / zoom).floor() as i32)
             .collect();
-        for y in 0..h {
-            let sy = ((y as f32 - self.origin.1) / zoom).floor() as i32;
-            if sy < 0 || sy >= ih {
-                continue;
-            }
-            for x in 0..w {
-                let sx = col_map[x as usize];
-                if sx < 0 || sx >= iw {
-                    continue;
-                }
-                let p = self.img.get_pixel(sx as u32, sy as u32);
-                c.blend_pixel(x, y, Color::rgba(p[0], p[1], p[2], p[3]));
+        for y in 0..(h * 2).min(i32::from(c.ph)) {
+            let sy = ((y as f32 - top) / zoom).floor() as i32;
+            if !(0..ih).contains(&sy) { continue; }
+            for (x, &sx) in col_map.iter().enumerate() {
+                if !(0..iw).contains(&sx) { continue; }
+                let pixel = self.img.get_pixel(sx as u32, sy as u32);
+                c.blend_phys(x as i32, y, Color::rgba(pixel[0], pixel[1], pixel[2], pixel[3]));
             }
         }
         // Crop selection overlay.
@@ -178,5 +233,45 @@ impl ImgState {
             c.draw_rect(rx, ry, 2, rh, MINT_DARK);
             c.draw_rect(rx + rw - 2, ry, 2, rh, MINT_DARK);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_format_survives_a_mismatched_extension_and_edits() {
+        let dir = std::env::temp_dir().join(format!("aurora-image-probe-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("wrong-extension.jpg");
+        let image = image::RgbaImage::new(100, 40);
+        image.save_with_format(&path, image::ImageFormat::Png).unwrap();
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        let mut state = ImgState::open(&path);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(state.error.is_none());
+        assert_eq!(state.format, Some(image::ImageFormat::Png));
+        assert_eq!(state.file_size, Some(bytes));
+        assert_eq!(state.source, (100, 40));
+        state.fit(40, 53);
+        assert_eq!(state.zoom, 0.5);
+        state.toggle_controls(40, 53);
+        assert!((state.zoom - 0.8).abs() < 0.001);
+        state.rotate90(80, 63);
+        assert_eq!(state.img.dimensions(), (40, 100));
+        assert_eq!(state.source, (100, 40));
+
+        // Three distinct source columns must remain three device pixels under
+        // an independently doubled control lattice, including an odd-sized X window.
+        state.img = image::RgbaImage::from_fn(3, 1, |x, _| image::Rgba([x as u8 + 1, 0, 0, 255]));
+        state.controls = false;
+        state.zoom = 1.;
+        state.origin = (0., 0.);
+        let mut canvas = Canvas::viewer(5, 3, IMG_BACKDROP);
+        state.render(&mut canvas);
+        assert_eq!((canvas.width, canvas.height, canvas.pw, canvas.ph), (3, 2, 5, 3));
+        assert_eq!((canvas.data[2], canvas.data[6], canvas.data[10]), (1, 2, 3));
     }
 }

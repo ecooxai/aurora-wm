@@ -166,12 +166,17 @@ impl Inventory {
             };
             let endpoint = format!("{proto} {}", fields[4]);
             let mut associated = false;
-            for tail in line.split("pid=").skip(1) {
+            // ss -e may disclose the socket cgroup even when -p cannot show the owner.
+            let socket_owner = fields.iter().find_map(|f| f.strip_prefix("cgroup:"))
+                .filter(|path| path.starts_with('/')).and_then(|path| service_cgroup(&format!("0::{path}")));
+            let process_owners = line.split("pid=").skip(1).filter_map(|tail| {
                 let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
-                let Some(pid) = tail[..digits].parse().ok() else { continue };
-                let unit = match owner(pid) {
-                    Some(Owner::User(id, name)) if id == uid => self.user.units.get_mut(&name),
-                    Some(Owner::System(name)) => self.system.units.get_mut(&name),
+                owner(tail[..digits].parse().ok()?)
+            });
+            for candidate in process_owners.chain(socket_owner) {
+                let unit = match candidate {
+                    Owner::User(id, name) if id == uid => self.user.units.get_mut(&name),
+                    Owner::System(name) => self.system.units.get_mut(&name),
                     _ => None,
                 };
                 if let Some(unit) = unit {
@@ -189,7 +194,7 @@ pub(crate) fn read() -> Inventory {
     // The WM runs as the seat user. Inherit its session bus and runtime directory for --user.
     let (user, system, sockets) = std::thread::scope(|scope| {
         let user = scope.spawn(|| list_scope(true));
-        let sockets = scope.spawn(|| capture("ss", &["-H", "-n", "-l", "-t", "-u", "-p"]));
+        let sockets = scope.spawn(|| capture("ss", &["-H", "-n", "-l", "-t", "-u", "-p", "-e"]));
         let system = list_scope(false);
         (user.join().unwrap_or_default(), system, sockets.join().unwrap_or_else(|_| Err("Listener probe unavailable".into())))
     });
@@ -222,6 +227,19 @@ mod tests {
         assert_eq!(inventory.user.units["example@.service"].status(), "disabled");
         assert_eq!(inventory.user.units["same.service"].status(), "active/running · enabled");
         assert_eq!(inventory.system.units["same.service"].status(), "failed/failed · disabled");
+    }
+
+    #[test]
+    fn socket_cgroup_can_attribute_a_hidden_pid_without_exposing_other_users() {
+        let mut data = Inventory::default();
+        data.system.add_files("server.service enabled enabled");
+        data.user.add_files("server.service enabled enabled");
+        data.add_listeners("tcp LISTEN 0 1 127.0.0.1:48123 0.0.0.0:* ino:1 cgroup:/system.slice/server.service
+odp ignored
+udp UNCONN 0 0 [::]:48124 [::]:* cgroup:/user.slice/user-1001.slice/user@1001.service/app.slice/server.service", 1000, |_| None);
+        assert!(data.system.units["server.service"].listeners.contains("TCP 127.0.0.1:48123"));
+        assert!(data.user.units["server.service"].listeners.is_empty());
+        assert_eq!(data.other_listeners, ["UDP [::]:48124"]);
     }
 
     #[test]

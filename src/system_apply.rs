@@ -126,7 +126,10 @@ impl Aurora {
         self.settings.selected_mode = self.display_modes.iter().position(|m| m.current).unwrap_or(0);
         if self.output_name != name { self.brightness_writes.invalidate(); }
         self.output_name = name;
-        self.settings.display_page = self.settings.selected_mode / DISPLAY_PAGE_ROWS;
+        if self.settings.display_dropdown_open && self.settings.display_selector == DisplaySelector::Resolution {
+            self.settings.display_cursor = self.settings.display_cursor.min(self.display_modes.len().saturating_sub(1));
+            if self.display_modes.is_empty() { self.settings.display_dropdown_open = false; }
+        }
     }
 
     pub(crate) fn current_external_layout(&self) -> Option<crate::outputs::Layout> {

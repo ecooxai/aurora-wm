@@ -40,16 +40,21 @@ impl Entry {
 
 pub(crate) fn inventory_entries(data: startup_inventory::Inventory) -> Entries {
     let mut rows = Vec::new();
-    let no_ports = data.listener_error.as_deref().unwrap_or("No attributed TCP/UDP endpoint");
-    for (name, scope) in [("Current user services", data.user), ("System services", data.system)] {
+    let no_ports = data.listener_error.as_deref().unwrap_or("No attributed network listener");
+    for (name, scope) in [(USER_SERVICES, data.user), (SYSTEM_SERVICES, data.system)] {
         let empty = scope.units.is_empty() && scope.errors.is_empty();
-        for (title, unit) in scope.units {
+        let mut units: Vec<_> = scope.units.into_iter().collect();
+        // BTreeMap iteration provides the name order within each group.
+        units.sort_by_key(|(_, unit)| unit.listeners.is_empty());
+        for (title, unit) in units {
             let status = unit.status();
-            let right = match (unit.listeners.first(), unit.listeners.len()) {
-                (Some(first), 1) => first.clone(),
-                (Some(first), len) => format!("{first}  +{}", len - 1),
-                _ => "—".into(),
-            };
+            let ports: std::collections::BTreeSet<_> = unit.listeners.iter().filter_map(|endpoint| {
+                let mut fields = endpoint.split_whitespace();
+                let protocol = fields.next()?;
+                let port = fields.next()?.rsplit(':').next()?.parse::<u16>().ok()?;
+                Some(format!("{protocol} {port}"))
+            }).collect();
+            let right = if ports.is_empty() { "—".to_owned() } else { ports.into_iter().collect::<Vec<_>>().join(" · ") };
             let mut notes = vec![unit.description];
             if unit.listeners.is_empty() { notes.push(no_ports.to_owned()); }
             notes.extend(unit.listeners);
@@ -71,17 +76,45 @@ pub(crate) fn inventory_entries(data: startup_inventory::Inventory) -> Entries {
     rows
 }
 
+const USER_SERVICES: &str = "Current user services";
+const SYSTEM_SERVICES: &str = "System services";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum StartupScope {
+    #[default]
+    User,
+    System,
+    Other,
+}
+
+impl StartupScope {
+    const CHOICES: [(Self, &'static str); 3] = [(Self::User, "User"), (Self::System, "System"), (Self::Other, "Other")];
+
+    fn includes(self, section: &str) -> bool {
+        match self {
+            Self::User => section == USER_SERVICES,
+            Self::System => section == SYSTEM_SERVICES,
+            Self::Other => !matches!(section, USER_SERVICES | SYSTEM_SERVICES),
+        }
+    }
+}
+
 enum Line {
     Heading(&'static str, usize),
     Item(Arc<Entry>),
 }
 
+#[cfg(test)]
 fn project(items: &[Arc<Entry>], query: &str) -> Vec<Line> {
+    scoped_rows(items, query, None)
+}
+
+fn scoped_rows(items: &[Arc<Entry>], query: &str, scope: Option<StartupScope>) -> Vec<Line> {
     let needle = query.trim().to_lowercase();
     let mut lines = Vec::new();
     let mut last = None;
     let mut heading = 0;
-    for item in items.iter().filter(|item| needle.is_empty() || item.searchable.contains(&needle)) {
+    for item in items.iter().filter(|item| scope.is_none_or(|s| s.includes(item.section)) && (needle.is_empty() || item.searchable.contains(&needle))) {
         if last != Some(item.section) {
             last = Some(item.section);
             heading = lines.len();
@@ -214,7 +247,7 @@ pub(crate) fn fit(font: &Font<'static>, text: &str, size: f32, width: i32) -> St
     format!("{}…", &text[..ends[n.saturating_sub(1)]])
 }
 
-fn wrapped(font: &Font<'static>, text: &str, width: i32) -> Vec<String> {
+pub(crate) fn wrapped(font: &Font<'static>, text: &str, width: i32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for c in text.chars() {
@@ -234,13 +267,15 @@ fn wrapped(font: &Font<'static>, text: &str, width: i32) -> Vec<String> {
 
 impl Aurora {
     pub(crate) fn browse_list(&self) -> bool {
-        self.settings.tab == SettingsTab::Startup || self.settings.list.search_open || self.settings.list.detail.is_some()
+        matches!(self.settings.tab, SettingsTab::Startup | SettingsTab::About) || self.settings.list.search_open || self.settings.list.detail.is_some()
     }
 
     fn list_view(&self) -> Viewport {
         let h = i32::from(self.settings_geometry().3);
         let detail = self.settings.list.detail.is_some();
-        let top = if detail { 96 } else if self.settings.list.search_open { 115 } else { 87 };
+        let top = if detail { 96 } else if self.settings.tab == SettingsTab::Startup {
+            if self.settings.list.search_open { 156 } else { 108 }
+        } else if self.settings.list.search_open { 115 } else { 87 };
         Viewport::new(top, h - 30, if detail { 24 } else { 39 })
     }
 
@@ -274,16 +309,23 @@ impl Aurora {
         let startup = self.settings.tab == SettingsTab::Startup;
         let entries = if startup { None } else { Some(self.current_tab_entries()) };
         let items = entries.as_ref().or(self.settings_cache.startup.as_ref());
-        let lines = items.map(|v| project(v, &state.query)).unwrap_or_default();
+        let lines = items.map(|v| scoped_rows(v, &state.query, startup.then_some(self.settings.startup_scope))).unwrap_or_default();
         self.settings.list.replace_lines(lines, view);
         let state = &self.settings.list;
         let lines = &state.lines;
         let offset = state.offset;
         let cursor = state.cursor;
         let count = lines.iter().filter(|line| matches!(line, Line::Item(_))).count();
-        if startup && !state.search_open {
-            c.draw_text(&self.regular, "Service state", sx + 14, 58, 12.0, MUTED);
-            c.draw_text_right(&self.regular, "Listening TCP / UDP", right - 14, 58, 12.0, MUTED);
+        if startup {
+            let y = view.top - 50;
+            let button_w = (width / 3).min(82);
+            for (i, (scope, label)) in StartupScope::CHOICES.iter().enumerate() {
+                let x = sx + i as i32 * button_w;
+                let selected = *scope == self.settings.startup_scope;
+                c.draw_round_rect(x, y, button_w - 4, 38, 8, if selected { MINT_DARK } else { Color::rgb(220, 235, 237) });
+                c.draw_text_center(&self.bold, label, x + (button_w - 4) / 2, y + 11, 13.0,
+                    if selected { Color::rgb(255, 255, 255) } else { INK });
+            }
         }
         draw_card(c, sx, view.top - 6, width, (view.rows as i32 * view.step + 12).max(35));
         if lines.is_empty() {
@@ -457,6 +499,16 @@ impl Aurora {
             }
             return Ok(true);
         }
+        if self.settings.tab == SettingsTab::Startup && (view.top - 50..view.top - 12).contains(&y) {
+            let w = ((right - sx) / 3).min(82).max(1);
+            if (sx..sx + w * 3).contains(&x) {
+                self.settings.startup_scope = StartupScope::CHOICES[((x - sx) / w) as usize].0;
+                self.settings.list.cursor = None;
+                self.settings.list.filter_changed = true;
+                self.redraw_settings()?;
+            }
+            return Ok(true);
+        }
         let n = self.settings.list.lines.len();
         if (right - 17..right).contains(&x) && (view.top..view.top + view.rows as i32 * view.step).contains(&y) {
             self.settings.list.offset = view.rail_offset(n, y);
@@ -480,6 +532,7 @@ impl Aurora {
     }
 
     pub(crate) fn settings_list_key(&mut self, keysym: u32, ctrl: bool, alt: bool, command: bool) -> AnyResult<bool> {
+        if !ctrl && !alt && !command && self.display_selector_key(keysym)? { return Ok(true); }
         if !self.browse_list() { return Ok(false); }
         let view = self.list_view();
         let state = &mut self.settings.list;
@@ -494,6 +547,11 @@ impl Aurora {
                 0xff56 => (state.detail_offset + view.rows).min(last),
                 _ => return Ok(state.search_open),
             };
+        } else if self.settings.tab == SettingsTab::Startup && ctrl && matches!(keysym, 0xff51 | 0xff53) {
+            let index = StartupScope::CHOICES.iter().position(|(s, _)| *s == self.settings.startup_scope).unwrap_or(0);
+            self.settings.startup_scope = StartupScope::CHOICES[(index + if keysym == 0xff51 { 2 } else { 1 }) % 3].0;
+            state.cursor = None;
+            state.filter_changed = true;
         } else if matches!(keysym, 0xff50 | 0xff57 | 0xff52 | 0xff54 | 0xff55 | 0xff56) {
             state.navigate(keysym, view);
         } else if keysym == 0xff0d {
@@ -520,6 +578,25 @@ impl Aurora {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_scopes_services_and_sorts_and_searches_all_ports() {
+        let mut data = startup_inventory::Inventory::default();
+        for scope in [&mut data.user, &mut data.system] {
+            scope.units.entry("aaa.service".into()).or_default();
+            let svc = scope.units.entry("zzz.service".into()).or_default();
+            svc.listeners.extend(["TCP [::]:4123".into(), "UDP 127.0.0.1:5123".into()]);
+        }
+        let entries = inventory_entries(data);
+        for scope in [StartupScope::User, StartupScope::System] {
+            let rows = scoped_rows(&entries, "", Some(scope));
+            assert_eq!(rows.len(), 3);
+            assert!(matches!(&rows[1], Line::Item(row) if row.id == "zzz.service" && row.right == "TCP 4123 · UDP 5123"));
+            assert_eq!(scoped_rows(&entries, "udp", Some(scope)).len(), 2);
+            let hits = scoped_rows(&entries, "udp 5123", Some(scope));
+            assert!(matches!(&hits[1], Line::Item(row) if scope.includes(row.section) && row.id == "zzz.service"));
+        }
+    }
+
     #[test]
     fn filtered_hit_at_the_bottom_resolves_the_exact_identity() {
         let items: Entries = (0..47).map(|n| {

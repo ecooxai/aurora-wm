@@ -442,6 +442,11 @@ impl Aurora {
             self.redraw_topbar()?;
             return Ok(());
         }
+        self.show_settings_tab(tab)
+    }
+
+    /// Open the requested tab even when that tab is already in front.
+    pub(crate) fn show_settings_tab(&mut self, tab: SettingsTab) -> AnyResult<()> {
         self.settings.tab = tab;
         self.settings.list = Default::default();
         self.settings.scroll = 0;
@@ -453,6 +458,7 @@ impl Aurora {
         self.media_front = false;
         self.conn.map_window(self.ui.settings)?;
         self.raise_ui()?;
+        self.conn.set_input_focus(InputFocus::POINTER_ROOT, self.ui.settings, CURRENT_TIME)?;
         if tab == SettingsTab::Network {
             self.ensure_wifi_refresh_started(false);
         }

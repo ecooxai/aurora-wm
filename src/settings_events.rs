@@ -119,7 +119,17 @@ impl Aurora {
                 }
             }
             SettingsTab::Power | SettingsTab::About => {
-                if self.settings_data_pending & settings_pending::GPU == 0 {
+                if tab == SettingsTab::About && self.settings_cache.about.is_none() && self.settings_data_pending & settings_pending::ABOUT == 0 {
+                    self.settings_data_pending |= settings_pending::ABOUT;
+                    let peer = crate::panel::x_peer_pid(self);
+                    let setup = self.conn.setup();
+                    let vendor = String::from_utf8_lossy(&setup.vendor).into_owned();
+                    let release = setup.release_number;
+                    let tx = self.settings_data_tx.clone();
+                    thread::spawn(move || { let _ = tx.send(SettingsData::About(crate::about::read(peer, &vendor, release))); });
+                }
+                if self.settings_data_pending & settings_pending::GPU == 0
+                    && self.settings_cache.gpu_updated.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
                     self.settings_data_pending |= settings_pending::GPU;
                     let tx = self.settings_data_tx.clone();
                     thread::spawn(move || {
@@ -136,6 +146,7 @@ impl Aurora {
     pub(crate) fn poll_settings_data(&mut self) -> AnyResult<bool> {
         let mut redraw_tabs: [bool; 4] = [false; 4]; // audio, network, bt, startup
         let mut gpu_updated = false;
+        let mut about_updated = false;
         let mut display_updated = false;
         loop {
             match self.settings_data_rx.try_recv() {
@@ -192,10 +203,16 @@ impl Aurora {
                     self.settings_cache.startup_updated = Some(Instant::now());
                     redraw_tabs[3] = true;
                 }
+                Ok(SettingsData::About(session)) => {
+                    self.settings_data_pending &= !settings_pending::ABOUT;
+                    self.settings_cache.about = Some(session);
+                    about_updated = true;
+                }
                 Ok(SettingsData::GpuUsage(usage)) => {
                     self.settings_data_pending &= !settings_pending::GPU;
                     self.metrics.gpu_usage = usage.clone();
                     self.settings_cache.gpu_usage = Some(usage);
+                    self.settings_cache.gpu_updated = Some(Instant::now());
                     gpu_updated = true;
                 }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
@@ -209,7 +226,8 @@ impl Aurora {
             SettingsTab::Network => redraw_tabs[1],
             SettingsTab::Bluetooth => redraw_tabs[2],
             SettingsTab::Startup => redraw_tabs[3],
-            SettingsTab::Power | SettingsTab::About => gpu_updated,
+            SettingsTab::Power => gpu_updated,
+            SettingsTab::About => about_updated || gpu_updated,
             SettingsTab::Display => display_updated,
             _ => false,
         };
@@ -354,10 +372,13 @@ impl Aurora {
                 .saturating_sub(6)
                 .saturating_mul(29) as i32,
             SettingsTab::Display => 0,
-            SettingsTab::Power | SettingsTab::Bluetooth => 40,
+            SettingsTab::Power => self.power_view().max_offset(self.power_rows().len()) as i32,
+            SettingsTab::Bluetooth => 40,
         };
         let old_scroll = self.settings.scroll;
-        let step = if self.settings.tab == SettingsTab::Apps {
+        let step = if self.settings.tab == SettingsTab::Power {
+            2
+        } else if self.settings.tab == SettingsTab::Apps {
             29
         } else if self.settings.tab == SettingsTab::Network {
             24
@@ -400,34 +421,106 @@ impl Aurora {
         Ok(true)
     }
 
+    fn open_display_choices(&mut self, kind: DisplaySelector) -> AnyResult<()> {
+        self.settings.display_selector = kind;
+        self.settings.display_cursor = match kind {
+            DisplaySelector::Resolution if self.display_modes.is_empty() => return self.redraw_settings(),
+            DisplaySelector::Resolution => self.settings.selected_mode,
+            DisplaySelector::Scale => GDK_SCALE_CHOICES.iter().position(|&s| s == crate::scale::gdk_scale()).unwrap_or(0),
+            DisplaySelector::Rotation => ROTATION_CHOICES.iter().position(|&(r, _)| r == rotation_mode()).unwrap_or(0),
+        };
+        self.settings.display_dropdown_open = true;
+        self.conn.set_input_focus(InputFocus::POINTER_ROOT, self.ui.settings, CURRENT_TIME)?;
+        self.redraw_settings()
+    }
+
+    fn apply_display_choice(&mut self, kind: DisplaySelector, idx: usize) -> AnyResult<()> {
+        match kind {
+            DisplaySelector::Resolution => {
+                if self.display_modes.get(idx).is_some_and(|mode| !mode.current) {
+                    self.apply_output_mode(idx, self.current_external_layout());
+                }
+            }
+            DisplaySelector::Scale => {
+                let scale = GDK_SCALE_CHOICES[idx];
+                if scale != crate::scale::gdk_scale() {
+                    self.settings.gdk_scale = scale;
+                    save_app_commands(&self.settings)?;
+                    let value = scale.to_string();
+                    self.restart_in_place_with(&[("GDK_SCALE", value.as_str())]);
+                }
+            }
+            DisplaySelector::Rotation => {
+                let (mode, label) = ROTATION_CHOICES[idx];
+                self.settings.display_status = Some(match set_rotation_mode(mode) {
+                    Ok(()) if mode == RotationMode::Auto && !accelerometer_available() => "Auto on, sensor unavailable this boot".into(),
+                    Ok(()) if mode == RotationMode::Auto => "Auto rotate on".into(),
+                    Ok(()) if mode == RotationMode::Normal => "Rotation off: upright".into(),
+                    Ok(()) => format!("Rotation locked at {label}"),
+                    Err(err) => err,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn display_selector_key(&mut self, key: u32) -> AnyResult<bool> {
+        if self.settings.tab != SettingsTab::Display || self.browse_list() { return Ok(false); }
+        let kind = self.settings.display_selector;
+        if !self.settings.display_dropdown_open {
+            if matches!(key, 0xff09 | 0xfe20) {
+                let position = DisplaySelector::ALL.iter().position(|&s| s == kind).unwrap_or(0);
+                self.settings.display_selector = if self.settings.display_key_focus {
+                    DisplaySelector::ALL[(position + if key == 0xfe20 { 2 } else { 1 }) % 3]
+                } else { DisplaySelector::Resolution };
+                self.settings.display_key_focus = true;
+            } else if self.settings.display_key_focus && matches!(key, 0xff0d | 0x20 | 0xff54) {
+                self.open_display_choices(kind)?;
+                return Ok(true);
+            } else { return Ok(false); }
+        } else {
+            let menu = self.display_menu(&DisplayLayout::new(i32::from(self.settings_geometry().2)));
+            let last = menu.total.saturating_sub(1);
+            match key {
+                0xff1b | 0xff09 | 0xfe20 => self.settings.display_dropdown_open = false,
+                0xff50 => self.settings.display_cursor = 0,
+                0xff57 => self.settings.display_cursor = last,
+                0xff52 => self.settings.display_cursor = self.settings.display_cursor.saturating_sub(1),
+                0xff54 => self.settings.display_cursor = (self.settings.display_cursor + 1).min(last),
+                0xff55 => self.settings.display_cursor = self.settings.display_cursor.saturating_sub(menu.page_size),
+                0xff56 => self.settings.display_cursor = (self.settings.display_cursor + menu.page_size).min(last),
+                0xff0d | 0x20 => {
+                    self.settings.display_dropdown_open = false;
+                    if menu.total > 0 { self.apply_display_choice(kind, self.settings.display_cursor.min(last))?; }
+                }
+                _ => return Ok(true),
+            }
+            self.settings.display_key_focus = true;
+        }
+        self.redraw_settings()?;
+        Ok(true)
+    }
+
     pub(crate) fn handle_display_click(&mut self, x: i32, y: i32) -> AnyResult<()> {
         let width = i32::from(self.settings_geometry().2);
         let l = DisplayLayout::new(width);
-        // An open resolution list takes the click: pick a mode, or close it.
         if self.settings.display_dropdown_open {
-            let start = self.settings.display_page * DISPLAY_PAGE_ROWS;
-            let rows = self.display_modes.len().saturating_sub(start).min(DISPLAY_PAGE_ROWS);
-            let paged = self.display_modes.len() > DISPLAY_PAGE_ROWS;
-            let row = l.list_row_at(x, y, rows + usize::from(paged));
-            if paged && row == Some(rows) {
-                if x < l.dd_x + l.dd_w / 2 {
-                    self.settings.display_page = self.settings.display_page.saturating_sub(1);
-                } else if start + rows < self.display_modes.len() {
-                    self.settings.display_page += 1;
-                }
+            let menu = self.display_menu(&l);
+            let row = (l.dd_x..l.dd_x + l.dd_w).contains(&x).then(|| menu.hit(y)).flatten();
+            if menu.paged && row == Some(menu.count) {
+                self.settings.display_cursor = if x < l.dd_x + l.dd_w / 2 {
+                    menu.first.saturating_sub(menu.page_size)
+                } else { (menu.first + menu.page_size).min(menu.total - 1) };
             } else {
                 self.settings.display_dropdown_open = false;
-                if let Some(row) = row.filter(|r| *r < rows) {
-                    let idx = start + row;
-                    if !self.display_modes[idx].current {
-                        self.apply_output_mode(idx, self.current_external_layout());
-                    }
+                if let Some(row) = row.filter(|&row| row < menu.count) {
+                    self.apply_display_choice(self.settings.display_selector, menu.first + row)?;
                 }
             }
-            self.redraw_settings()?;
-            return Ok(());
+            return self.redraw_settings();
         }
-        if (48..=83).contains(&y) {
+        self.settings.display_key_focus = false;
+        if (117..=151).contains(&y) {
             let sx = SIDEBAR_WIDTH + 24;
             if x >= sx && x <= sx + l.output_w() && self.outputs.len() > 1 {
                 let index = self.outputs.iter().position(|o| Some(o.name.as_str()) == self.current_display_output()).unwrap_or(0);
@@ -443,36 +536,10 @@ impl Aurora {
             self.redraw_settings()?;
             return Ok(());
         }
-        // Scale (GDK_SCALE) 1x / 2x / 3x: save it, then re-exec with the variable set.
-        if let Some(idx) = l.scale_seg_at(x, y) {
-            let scale = GDK_SCALE_CHOICES[idx];
-            if scale != crate::scale::gdk_scale() {
-                self.settings.gdk_scale = scale;
-                save_app_commands(&self.settings)?;
-                let value = scale.to_string();
-                self.restart_in_place_with(&[("GDK_SCALE", value.as_str())]);
+        for kind in DisplaySelector::ALL {
+            if point_in_rect(x, y, l.dd_x, kind.y(), l.dd_w, SELECT_H) {
+                return self.open_display_choices(kind);
             }
-            self.redraw_settings()?;
-            return Ok(());
-        }
-        if !self.display_modes.is_empty() && l.in_dropdown_button(x, y) {
-            self.settings.display_dropdown_open = true;
-            self.redraw_settings()?;
-            return Ok(());
-        }
-        if let Some(idx) = l.seg_at(x, y) {
-            let (mode, label) = ROTATION_CHOICES[idx];
-            self.settings.display_status = Some(match set_rotation_mode(mode) {
-                Ok(()) if mode == RotationMode::Auto && !accelerometer_available() => {
-                    "Auto on, but no accelerometer this boot".to_string()
-                }
-                Ok(()) if mode == RotationMode::Auto => "Auto rotate on".to_string(),
-                Ok(()) if mode == RotationMode::Normal => "Rotation off: upright".to_string(),
-                Ok(()) => format!("Rotation locked at {label}"),
-                Err(err) => err,
-            });
-            self.redraw_settings()?;
-            return Ok(());
         }
         if (l.refresh_y - 6..=l.refresh_y + 26).contains(&y) && x >= l.switch_x - 4 && x <= l.switch_x + 44 {
             self.set_compositor_enabled(!self.settings.compositor_enabled)?;
@@ -683,6 +750,11 @@ impl Aurora {
 
     pub(crate) fn handle_power_click(&mut self, x: i32, y: i32) -> AnyResult<()> {
         let width = i32::from(self.settings_geometry().2);
+        let view = self.power_view();
+        if (width - 39..width - 15).contains(&x) && (view.top..view.top + view.step * view.rows as i32).contains(&y) {
+            self.settings.scroll = view.rail_offset(self.power_rows().len(), y) as i32;
+            return self.redraw_settings();
+        }
         let switch_x = width - 78;
         if y >= 98 && y <= 122 && x >= switch_x && x <= switch_x + 40 {
             self.settings.auto_power_saver_enabled = !self.settings.auto_power_saver_enabled;

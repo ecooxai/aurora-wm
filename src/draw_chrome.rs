@@ -817,7 +817,7 @@ impl Aurora {
             SettingsTab::Startup => unreachable!(),
             SettingsTab::Apps => self.draw_apps_tab(&mut c),
             SettingsTab::Shortcuts => self.draw_shortcuts_tab(&mut c),
-            SettingsTab::About => self.draw_about_tab(&mut c),
+            SettingsTab::About => unreachable!(),
         }
             if let Some(y) = self.settings.list.reveal_y {
                 c.draw_round_rect(SIDEBAR_WIDTH + 24, y - 9, 4, 23, 2, MINT_DARK);
@@ -1245,25 +1245,24 @@ impl Aurora {
                 c.draw_text(&self.regular, "Fuzzy match", 58, row_y + 17, 10.0, MUTED);
             }
         } else {
-            let apps = app_menu_items();
-            for (idx, app) in apps.iter().enumerate() {
-                let row_y = 64 + idx as i32 * 42;
+            let step = launcher_step(h);
+            for (idx, app) in app_menu_items().iter().enumerate() {
+                let y = LAUNCHER_TOP + idx as i32 * step;
                 let row_w = if self.app_menu_more { 238 } else { i32::from(w) - 28 };
-                c.draw_round_rect(
-                    14,
-                    row_y - 5,
-                    row_w,
-                    34,
-                    9,
-                    Color::rgba(255, 255, 255, 120),
-                );
-                if idx == 3 && self.recording.as_ref().is_some_and(|state| state.is_recording()) {
-                    draw_record_icon(&mut c, 34, row_y + 12, RED_LIGHT);
+                let row_h = (step - 4).max(1);
+                c.draw_round_rect(14, y, row_w, row_h, 9, Color::rgba(255, 255, 255, 120));
+                let cy = y + row_h / 2;
+                if app.action == AppAction::Recorder && self.recording.as_ref().is_some_and(|s| s.is_recording()) {
+                    draw_record_icon(&mut c, 34, cy, RED_LIGHT);
                 } else {
-                    draw_launcher_icon(&mut c, idx, 34, row_y + 12);
+                    draw_launcher_icon(&mut c, app.action, 34, cy);
                 }
-                c.draw_text(&self.bold, app.label, 58, row_y, 13.0, INK);
-                c.draw_text(&self.regular, app.hint, 58, row_y + 17, 10.0, MUTED);
+                if row_h >= 32 {
+                    c.draw_text(&self.bold, app.label, 58, y + 4, 13.0, INK);
+                    c.draw_text(&self.regular, app.hint, 58, y + 21, 10.0, MUTED);
+                } else {
+                    c.draw_text(&self.bold, app.label, 58, cy - 7, 13.0, INK);
+                }
             }
         }
 

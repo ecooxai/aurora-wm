@@ -14,6 +14,7 @@ mod canvas;
 mod fsmodel;
 mod imgwin;
 mod media_controls;
+mod viewer_move;
 mod video_backend;
 mod video_surface;
 mod video_ui;
@@ -96,7 +97,7 @@ impl ImageMenuLayout {
     fn new(w:i32,h:i32)->Self {
         let y=IMG_TOP_BAR;
         let available=(h-y-4).max(1);
-        let columns=if available<8*44 && w>=260 {2} else {1};
+        let columns=if available<8*44 && w>=180 {2} else {1};
         let rows=8 / columns;
         let cell_w=((w-8)/columns).clamp(1,190);
         let row_h=(available/rows).clamp(1,44);
@@ -287,6 +288,7 @@ struct App {
     media_embed: Window,
     media_player: Option<MediaView>,
     video_win: Option<video_ui::VideoWindow>,
+    viewer_move: viewer_move::State,
     gc: Gcontext,
     depth: u8,
     width: u16,
@@ -603,7 +605,8 @@ fn run(args: &[String]) -> AnyResult<()> {
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|v| (1..=3).contains(v))
         .unwrap_or(1) as f32;
-    scale::set_ui_scale(ui_scale);
+    let direct_media = viewer_only && matches!(direct_kind, Some(FileKind::Image | FileKind::Video));
+    scale::set_ui_scale(if direct_media { 1. } else { ui_scale });
     let conn = scale::ScaledConn(conn);
     let mut screen = conn.setup().roots[screen_num].clone();
     screen.width_in_pixels = scale::lg_len(u32::from(screen.width_in_pixels)) as u16;
@@ -754,6 +757,7 @@ fn run(args: &[String]) -> AnyResult<()> {
         media_embed,
         media_player: None,
         video_win: None,
+        viewer_move: viewer_move::State::default(),
         gc,
         depth: screen.root_depth,
         width,
@@ -1365,10 +1369,10 @@ impl App {
         }
         if self.viewer_only && kind == FileKind::Image {
             let mut state = ImgState::open(path);
-            state.fit(i32::from(self.width),i32::from(self.height));
+            let (width, height) = state.resize(media_controls::desktop_size(self.width, self.height));
             media_controls::select_touch(&*self.conn,self.window);
-            self.img_win = Some(ImgWin { window: self.window, gc: self.gc, width: self.width,
-                height: self.height, maximized: false, compact: false, state, dirty: true });
+            self.img_win = Some(ImgWin { window: self.window, gc: self.gc, width,
+                height, maximized: false, compact: false, state, dirty: true });
             return;
         }
         if !self.viewer_only {
@@ -1568,17 +1572,19 @@ impl App {
             return;
         };
         let mut state = ImgState::open(path);
-        state.fit(i32::from(w), i32::from(h));
+        let pixels = media_controls::desktop_size(w, h);
+        let (width, height) = state.resize(pixels);
         if let Some(win) = self.img_win.as_mut() {
             if win.state.path == path {
-                win.state.fit(i32::from(w), i32::from(h));
+                win.state.user_zoomed = false;
+                win.state.resize(pixels);
             } else {
                 win.state = state;
             }
             win.maximized = false;
             win.compact = compact;
-            win.width = w;
-            win.height = h;
+            win.width = width;
+            win.height = height;
             win.dirty = true;
             let _ = self.conn.configure_window(
                 win.window,
@@ -1615,8 +1621,8 @@ impl App {
             self.img_win = Some(ImgWin {
                 window: old.window,
                 gc: old.gc,
-                width: w,
-                height: h,
+                width,
+                height,
                 maximized: false,
                 compact,
                 state,
@@ -1697,12 +1703,13 @@ impl App {
         media_controls::select_touch(&*self.conn,window);
         self.conn.map_window(window)?;
         self.conn.flush()?;
-        state.fit(i32::from(w), i32::from(h));
+        let pixels = media_controls::desktop_size(w, h);
+        let (width, height) = state.resize(pixels);
         Ok(ImgWin {
             window,
             gc,
-            width: w,
-            height: h,
+            width,
+            height,
             maximized: false,
             compact,
             state,
@@ -1833,7 +1840,7 @@ impl App {
                     Close => self.close_image_window(),
                     Maximize => { let _ = self.toggle_img_maximize(); }
                     Menu => win.state.menu_open = true,
-                    Hide | Reveal => win.state.controls = !win.state.controls,
+                    Hide | Reveal => win.state.toggle_controls(w, h),
                 }
                 return;
             }
@@ -1958,7 +1965,7 @@ impl App {
             return;
         };
         if win.state.press.take().is_some() {
-            win.state.controls = !win.state.controls;
+            win.state.toggle_controls(i32::from(win.width), i32::from(win.height));
             win.dirty = true;
         }
         if win.state.crop_drag.is_some() {
@@ -1991,6 +1998,7 @@ impl App {
                 0x2d => win.state.step_at(w / 2, h / 2, -1),
                 0x72 => win.state.rotate90(w, h),
                 0x30 => win.state.fit(w, h),
+                0x31 => win.state.zoom_at(w / 2, h / 2, 1.),
                 _ => {}
             }
             win.dirty = true;
@@ -2005,22 +2013,12 @@ impl App {
         let Some(win) = self.img_win.as_ref() else {
             return Ok(());
         };
-        let mut c = Canvas::new(win.width, win.height, PAPER);
+        let mut c = Canvas::viewer(win.state.pixels.0, win.state.pixels.1, PAPER);
         let w = i32::from(win.width);
         let h = i32::from(win.height);
         win.state.render(&mut c);
         media_controls::draw_chrome(&mut c,w,win.state.controls);
-        if win.state.controls || win.state.error.is_some() {
-            let scale = if win.state.user_zoomed { format!("{}%", (win.state.zoom*100.0).round() as i32) } else { "Fit".into() };
-            let name = win.state.path.file_name().unwrap_or_default().to_string_lossy();
-            let label = if let Some(err) = &win.state.error { err.clone() } else if win.state.status.is_empty() {
-                format!("{scale}   ·   {name}")
-            } else { format!("{scale}   ·   {}",win.state.status) };
-            let label = compact(&label, ((w-42)/7).max(5) as usize);
-            let chip = measure_text(&self.regular,&label,12.0)+20;
-            c.draw_round_rect(8,h-37,chip,29,10,Color::rgb(40,61,78));
-            c.draw_text(&self.regular,&label,18,h-31,12.0,Color::rgb(245,250,255));
-        }
+        win.state.draw_details(&mut c, &self.regular);
         // Dropdown menu
         if win.state.menu_open {
             let menu=ImageMenuLayout::new(w,h);
@@ -2544,6 +2542,37 @@ impl App {
 
     // ------------------------------------------------------------ event loop
 
+    /// Keep viewer-local input in fixed two-pixel UI units, root coordinates in
+    /// desktop units for XDND, and native window measurements in device pixels.
+    fn files_event(&self, raw: Event) -> Event {
+        let target = match &raw {
+            Event::ConfigureNotify(e) => e.window,
+            Event::ButtonPress(e) | Event::ButtonRelease(e) => e.event,
+            Event::MotionNotify(e) => e.event,
+            _ => return scale::scale_event(raw),
+        };
+        let media = self.img_win.as_ref().is_some_and(|v| v.window == target)
+            || self.video_win.as_ref().is_some_and(|v| v.owns_input_or_window(target));
+        if !media { return scale::scale_event(raw); }
+        let point = |x: i16| media_controls::ui_coord(i32::from(x)) as i16;
+        let root = |x: i16| scale::lg(i32::from(x)) as i16;
+        let button = |mut e: ButtonPressEvent| {
+            e.event_x = point(e.event_x); e.event_y = point(e.event_y);
+            e.root_x = root(e.root_x); e.root_y = root(e.root_y);
+            e
+        };
+        match raw {
+            Event::ButtonPress(e) => Event::ButtonPress(button(e)),
+            Event::ButtonRelease(e) => Event::ButtonRelease(button(e)),
+            Event::MotionNotify(mut e) => {
+                e.event_x = point(e.event_x); e.event_y = point(e.event_y);
+                e.root_x = root(e.root_x); e.root_y = root(e.root_y);
+                Event::MotionNotify(e)
+            }
+            event => event,
+        }
+    }
+
     fn event_loop(&mut self) -> AnyResult<()> {
         if !self.picker_service && self.picker.is_none() {
             self.startup_until = Some(Instant::now() + Duration::from_secs(3));
@@ -2568,11 +2597,12 @@ impl App {
             // Give PTYs a turn even during an uninterrupted stream of X events.
             let mut event_count = 0;
             while event_count < 64 {
-                let Some(event) = self.conn.poll_for_event()? else { break; };
+                let Some(raw) = self.conn.0.poll_for_event()? else { break; };
+                let event = self.files_event(raw);
                 event_count += 1;
                 let img_window = self.img_win.as_ref().map(|w| w.window);
                 let txt_window = self.txt_win.as_ref().map(|w| w.window);
-                if self.handle_video_event(&event)? || self.handle_image_touch(&event) { continue; }
+                if self.handle_viewer_move(&event)? || self.handle_video_event(&event)? || self.handle_image_touch(&event) { continue; }
                 match event {
                     Event::Expose(ev) if ev.count == 0 => {
                         if Some(ev.window) == img_window {
@@ -2589,13 +2619,11 @@ impl App {
                     }
                     Event::ConfigureNotify(ev) if Some(ev.window) == img_window => {
                         if let Some(win) = self.img_win.as_mut() {
-                            if ev.width != win.width || ev.height != win.height {
-                                win.width = ev.width;
-                                win.height = ev.height;
-                                if self.viewer_only { self.width = ev.width; self.height = ev.height; }
-                                if !win.state.user_zoomed {
-                                    win.state
-                                        .fit(i32::from(ev.width), i32::from(ev.height));
+                            if (ev.width, ev.height) != win.state.pixels {
+                                (win.width, win.height) = win.state.resize((ev.width, ev.height));
+                                if self.viewer_only {
+                                    self.width = scale::lg_len(u32::from(ev.width)) as u16;
+                                    self.height = scale::lg_len(u32::from(ev.height)) as u16;
                                 }
                                 win.dirty = true;
                             }

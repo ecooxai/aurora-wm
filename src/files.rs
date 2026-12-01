@@ -62,12 +62,17 @@ use crate::system::*;
 use crate::textutil::*;
 use crate::procutil::*;
 
-pub(crate) fn app_menu_items() -> Vec<AppMenuItem> {
-    vec![
+pub(crate) fn app_menu_items() -> [AppMenuItem; 8] {
+    [
         AppMenuItem {
             label: "Terminal",
             hint: "Open shell",
             action: AppAction::Terminal,
+        },
+        AppMenuItem {
+            label: "File Manager",
+            hint: "Open Aurora Files",
+            action: AppAction::Files,
         },
         AppMenuItem {
             label: "Browser",
@@ -94,7 +99,25 @@ pub(crate) fn app_menu_items() -> Vec<AppMenuItem> {
             hint: "All desktop apps",
             action: AppAction::More,
         },
+        AppMenuItem {
+            label: "About Aurora",
+            hint: "Version and session details",
+            action: AppAction::About,
+        },
     ]
+}
+
+pub(crate) const LAUNCHER_TOP: i32 = 59;
+
+pub(crate) fn launcher_step(height: u16) -> i32 {
+    ((i32::from(height) - LAUNCHER_TOP - 8) / app_menu_items().len() as i32).clamp(1, 42)
+}
+
+pub(crate) fn launcher_hit(height: u16, y: i32) -> Option<AppAction> {
+    let step = launcher_step(height);
+    let pos = y.checked_sub(LAUNCHER_TOP)?;
+    if pos < 0 || pos % step >= (step - 4).max(1) { return None; }
+    app_menu_items().get((pos / step) as usize).map(|item| item.action)
 }
 
 fn normalized_search_text(value: &str) -> String {
@@ -507,4 +530,21 @@ pub(crate) fn draw_info_menu_icon(c: &mut Canvas, cx: i32, cy: i32, color: Color
     draw_arc(c, cx, cy, 7, 0.0, 359.9, 0, 2, color);
     c.draw_circle(cx, cy - 3, 1, color);
     draw_round_line(c, cx, cy - 1, cx, cy + 3, 2, color);
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+    #[test]
+    fn files_and_about_are_reachable_for_compact_and_expanded_menus() {
+        for h in [540, 410, 310, 235] {
+            let step = launcher_step(h);
+            assert_eq!(launcher_hit(h, 10), None);
+            assert_eq!(launcher_hit(h, LAUNCHER_TOP + step / 2), Some(AppAction::Terminal));
+            assert_eq!(launcher_hit(h, LAUNCHER_TOP + step + step / 2), Some(AppAction::Files));
+            let last = LAUNCHER_TOP + 7 * step + step / 2;
+            assert!(last < i32::from(h));
+            assert_eq!(launcher_hit(h, last), Some(AppAction::About));
+        }
+    }
 }

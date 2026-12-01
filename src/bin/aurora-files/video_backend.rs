@@ -24,7 +24,7 @@ pub struct VideoFrame {
     pub pixels: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Request {
     full_hd: bool,
     generation: u64,
@@ -32,21 +32,40 @@ struct Request {
     paused: bool,
 }
 
+/// The decoder finishes at most one in-flight scrub frame, then takes only the
+/// newest target. Reversing direction invalidates frames from the previous pass.
+struct Scrub {
+    origin: i64,
+    target: i64,
+    direction: i8,
+    dispatched: Option<i64>,
+}
+
+#[derive(Default)]
 struct State {
     request: Request,
     stopped: bool,
+    scrub: Option<Scrub>,
     external_hold: bool,
     decoding: bool,
     ended: bool,
     position: i64,
     duration: Option<i64>,
-    size: Option<(u32, u32)>,
+    details: Option<Arc<VideoDetails>>,
     frame: Option<VideoFrame>,
     serial: u64,
     error: Option<String>,
     audio_warning: Option<String>,
 }
 
+impl State {
+    fn publish(&mut self, width: u16, height: u16, pixels: Vec<u8>) -> Option<VideoFrame> {
+        self.serial = self.serial.wrapping_add(1);
+        self.frame.replace(VideoFrame { serial: self.serial, width, height, pixels })
+    }
+}
+
+#[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
@@ -73,28 +92,7 @@ impl VideoBackend {
         let ffmpeg = executable("ffmpeg")?;
         let ffprobe = executable("ffprobe")?;
         let path = path.to_owned();
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                request: Request {
-                    full_hd: false,
-                    generation: 0,
-                    position: 0,
-                    paused: false,
-                },
-                stopped: false,
-                external_hold: false,
-                decoding: false,
-                ended: false,
-                position: 0,
-                duration: None,
-                size: None,
-                frame: None,
-                serial: 0,
-                error: None,
-                audio_warning: None,
-            }),
-            changed: Condvar::new(),
-        });
+        let shared = Arc::new(Shared::default());
         let control = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("aurora-video".into())
@@ -119,8 +117,8 @@ impl VideoBackend {
     pub fn time_ms(&self) -> i64 {
         self.shared.lock().position
     }
-    pub fn size(&self) -> Option<(u32, u32)> {
-        self.shared.lock().size
+    pub fn details(&self) -> Option<Arc<VideoDetails>> {
+        self.shared.lock().details.clone()
     }
     pub fn take_frame(&mut self) -> Option<VideoFrame> {
         self.shared.lock().frame.take()
@@ -148,6 +146,7 @@ impl VideoBackend {
             position,
             paused,
         };
+        s.scrub = None;
         s.frame = None;
         s.position = position;
         s.ended = false;
@@ -160,15 +159,48 @@ impl VideoBackend {
         self.request(&mut s, position, paused);
     }
 
+    pub fn scrub_ms(&mut self, position: i64) {
+        let mut s = self.shared.lock();
+        let target = position.clamp(0, s.duration.unwrap_or(i64::MAX));
+        if let Some(scrub) = &mut s.scrub {
+            if target == scrub.target { return; }
+            let direction = (target - scrub.target).signum() as i8;
+            let reversed = scrub.direction != 0 && scrub.direction != direction;
+            scrub.target = target;
+            scrub.direction = direction;
+            if reversed {
+                scrub.dispatched = None;
+                s.request.generation = s.request.generation.wrapping_add(1);
+                s.frame = None;
+            }
+        } else {
+            let origin = s.position;
+            let paused = s.request.paused || s.ended;
+            self.request(&mut s, target, paused);
+            s.scrub = Some(Scrub { origin, target, direction: 0, dispatched: None });
+        }
+        s.position = target;
+        self.shared.changed.notify_one();
+    }
+
+    pub fn cancel_scrub(&mut self) {
+        let mut s = self.shared.lock();
+        if let Some(scrub) = s.scrub.take() {
+            let paused = s.request.paused;
+            self.request(&mut s, scrub.origin, paused);
+        }
+    }
+
     /// Upgrade once when the native viewport needs finer source detail.
     /// A smaller viewport keeps the decoded tier and the existing A/V clock.
     pub fn request_full_hd(&mut self) {
         let mut s = self.shared.lock();
-        let Some(size) = s.size else { return };
+        let Some(size) = s.details.as_ref().map(|d| d.presentation) else { return };
         if s.request.full_hd || bounded_frame(size, false) == bounded_frame(size, true) {
             return;
         }
         s.request.full_hd = true;
+        if s.scrub.is_some() { return; }
         s.request.generation = s.request.generation.wrapping_add(1);
         s.request.position = s.position;
         s.request.paused |= s.ended;
@@ -180,6 +212,7 @@ impl VideoBackend {
     /// The UI continues dispatching X events while the worker reaps its child.
     pub fn hold_for_external(&mut self) {
         let mut s = self.shared.lock();
+        s.scrub = None;
         s.external_hold = true;
         s.request.generation = s.request.generation.wrapping_add(1);
         s.request.position = s.position;
@@ -290,11 +323,47 @@ fn drain(reader: &mut impl Read, output: &mut Vec<u8>, limit: usize) {
 
 struct MediaInfo {
     stream: usize,
-    source: (u32, u32),
+    video_duration: Option<i64>,
+    details: Arc<VideoDetails>,
     frame: (u16, u16),
     fps_milli: u32,
     duration: Option<i64>,
-    audio: bool,
+}
+
+pub struct VideoDetails {
+    pub encoded: (u32, u32),
+    /// Source dimensions after sample-aspect and display rotation correction.
+    pub presentation: (u32, u32),
+    pub file_size: Option<u64>,
+    pub video: StreamDetails,
+    pub audio: Option<StreamDetails>,
+}
+
+pub struct StreamDetails {
+    codec: Option<String>,
+    bit_rate: Option<u64>,
+}
+
+impl StreamDetails {
+    fn from_probe(codec: Option<&str>, rate: Option<&str>, track_rate: Option<&str>) -> Self {
+        let codec = codec.filter(|name| !matches!(*name, "" | "unknown" | "N/A"))
+            .map(str::to_owned);
+        let bit_rate = [rate, track_rate].into_iter().flatten()
+            .filter_map(|v| v.parse::<u64>().ok()).find(|&r| r > 0);
+        Self { codec, bit_rate }
+    }
+
+    pub fn label(&self, compact: bool) -> String {
+        let codec = self.codec.as_deref().unwrap_or("unknown codec");
+        let rate = match self.bit_rate {
+            Some(n) if n >= 1_000_000 => format!("{:.2} Mb/s", n as f64 / 1e6),
+            Some(n) if n >= 1_000 => format!("{:.0} kb/s", n as f64 / 1e3),
+            Some(n) => format!("{n} b/s"),
+            None if compact => "rate n/a".into(),
+            None => "bitrate unknown".into(),
+        };
+        format!("{codec} · {rate}")
+    }
 }
 
 fn rational(value: &str, sep: char) -> Option<f64> {
@@ -305,7 +374,9 @@ fn rational(value: &str, sep: char) -> Option<f64> {
 
 fn parse_info(text: &str) -> Result<MediaInfo, String> {
     let mut video = None;
-    let mut audio = false;
+    let mut video_duration = None;
+    let mut audio = None;
+    let mut file_size = None;
     let mut duration = None;
     let seconds = |s: &str| {
         s.parse::<f64>()
@@ -322,10 +393,15 @@ fn parse_info(text: &str) -> Result<MediaInfo, String> {
         };
         if line.starts_with("format|") {
             duration = field("duration").and_then(seconds).or(duration);
+            file_size = field("size").and_then(|s| s.parse().ok());
             continue;
         }
-        if field("codec_type") == Some("audio") {
-            audio = true;
+        let stream_details = || StreamDetails::from_probe(
+            field("codec_name"), field("bit_rate"), field("tag:BPS").or_else(|| field("tag:BPS-eng"))
+        );
+        // The playback command maps 0:a:0; report that same stream.
+        if audio.is_none() && field("codec_type") == Some("audio") {
+            audio = Some(stream_details());
         }
         if video.is_some()
             || field("codec_type") != Some("video")
@@ -349,7 +425,12 @@ fn parse_info(text: &str) -> Result<MediaInfo, String> {
             (f64::from(w) * sar).round().clamp(1., u32::MAX as f64) as u32,
             h,
         );
-        let rot = field("rotation")
+        // Compact ffprobe uses a bare name on older releases and a qualified
+        // display-matrix field on newer releases.
+        let rot = line.split('|').filter_map(|f| f.split_once('='))
+            .find(|(key, _)| key.rsplit(':').next() == Some("rotation"))
+            .map(|(_, angle)| angle)
+            .or_else(|| field("tag:rotate"))
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(0)
             .rem_euclid(360);
@@ -360,20 +441,22 @@ fn parse_info(text: &str) -> Result<MediaInfo, String> {
             .and_then(|s| rational(s, '/'))
             .unwrap_or(25.)
             .clamp(1., 30.);
-        video = Some((index, size, (fps * 1000.).round() as u32));
-        duration = field("duration").and_then(seconds).or(duration);
+        video = Some((index, (w, h), size, (fps * 1000.).round() as u32,
+                      stream_details()));
+        video_duration = field("duration").and_then(seconds);
+        duration = video_duration.or(duration);
     }
-    let (stream, source, fps_milli) = video.ok_or_else(|| {
+    let (stream, encoded, presentation, fps_milli, video) = video.ok_or_else(|| {
         "FFmpeg found no playable video stream. Open the file in an external player.".to_owned()
     })?;
-    let frame = bounded_frame(source, false);
+    let frame = bounded_frame(presentation, false);
     Ok(MediaInfo {
         stream,
-        source,
+        video_duration,
+        details: Arc::new(VideoDetails { encoded, presentation, file_size, video, audio }),
         frame,
         fps_milli,
         duration,
-        audio,
     })
 }
 
@@ -383,6 +466,10 @@ fn bounded_frame(source: (u32, u32), full_hd: bool) -> (u16, u16) {
     } else {
         (1280.0, 720.0)
     };
+    fit_frame(source, long, short)
+}
+
+fn fit_frame(source: (u32, u32), long: f64, short: f64) -> (u16, u16) {
     let (w, h) = (f64::from(source.0), f64::from(source.1));
     let ratio = 1.0_f64
         .min(long / w.max(h))
@@ -395,7 +482,7 @@ fn bounded_frame(source: (u32, u32), full_hd: bool) -> (u16, u16) {
 
 fn inspect(tool: &Path, path: &Path, shared: &Shared) -> Result<Option<MediaInfo>, String> {
     let mut child=OwnedChild(media_command(tool).args(["-v","error","-show_entries",
-        "stream=index,codec_type,width,height,sample_aspect_ratio,avg_frame_rate,duration:stream_side_data=rotation:stream_disposition=attached_pic:format=duration",
+        "stream=index,codec_type,codec_name,bit_rate,width,height,sample_aspect_ratio,avg_frame_rate,duration:stream_side_data=rotation:stream_tags=BPS,BPS-eng,rotate:stream_disposition=attached_pic:format=duration,size",
         "-of","compact=p=1:nk=0","-i"]).arg(path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
         .spawn().map_err(|e|format!("Cannot start ffprobe: {e}"))?);
     let mut out = child.0.stdout.take().expect("piped ffprobe output");
@@ -472,7 +559,7 @@ fn playback(path: &Path, ffmpeg: &Path, ffprobe: &Path, shared: &Shared) -> Resu
     let Some(info) = inspect(ffprobe, path, shared)? else {
         return Ok(());
     };
-    let sinks = if info.audio {
+    let sinks = if info.details.audio.is_some() {
         audio_sinks()
     } else {
         Vec::new()
@@ -480,42 +567,51 @@ fn playback(path: &Path, ffmpeg: &Path, ffprobe: &Path, shared: &Shared) -> Resu
     let mut sink_index = 0;
     {
         let mut s = shared.lock();
-        s.size = Some(info.source);
+        s.details = Some(Arc::clone(&info.details));
         s.duration = info.duration;
-        if info.audio && sinks.is_empty() {
+        if info.details.audio.is_some() && sinks.is_empty() {
             s.audio_warning = Some("Audio output unavailable. Playing video silently.".into());
         }
     }
-    let mut previous_spawn = None;
+    let mut last_preview: Option<Instant> = None;
     loop {
-        // Coalesce scrub requests and use only the position current at launch.
-        if let Some(t) = previous_spawn {
-            let elapsed = Instant::now().saturating_duration_since(t);
-            if elapsed < Duration::from_millis(75) {
-                thread::sleep(Duration::from_millis(75) - elapsed);
-            }
-        }
-        let request = {
+        let (request, preview) = {
             let mut s = shared.lock();
-            while s.external_hold && !s.stopped {
-                s = shared.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+            loop {
+                if s.stopped { return Ok(()); }
+                if s.external_hold || s.scrub.as_ref().is_some_and(|p| p.dispatched == Some(p.target)) {
+                    s = shared.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                let mut request = s.request;
+                let preview = s.scrub.is_some();
+                if let Some(scrub) = &mut s.scrub {
+                    // Bound child starts while allowing a release to wake the
+                    // worker and start accurate playback immediately.
+                    let delay = last_preview.map_or(Duration::ZERO, |t|
+                        Duration::from_millis(90).saturating_sub(t.elapsed()));
+                    if !delay.is_zero() {
+                        s = shared.changed.wait_timeout(s, delay).unwrap_or_else(|e| e.into_inner()).0;
+                        continue;
+                    }
+                    request.position = scrub.target;
+                    request.paused = true;
+                    scrub.dispatched = Some(scrub.target);
+                    last_preview = Some(Instant::now());
+                } else {
+                    last_preview = None;
+                }
+                s.decoding = true;
+                break (request, preview);
             }
-            if s.stopped {
-                return Ok(());
-            }
-            // Serialize decoder launch with the external player's hold request.
-            s.decoding = true;
-            s.request
         };
-        let sink = if request.paused {
-            None
-        } else {
-            sinks.get(sink_index).copied()
-        };
-        previous_spawn = Some(Instant::now());
-        let decoded = decode(path, ffmpeg, &info, sink, request, shared);
-        // decode's OwnedChild has now finished or has been killed and reaped.
+        let endpoint = info.duration.is_some_and(|end| request.position >= end);
+        let sink = if request.paused || endpoint { None } else { sinks.get(sink_index).copied() };
+        let decoded = decode(path, ffmpeg, &info, sink, request, preview, shared);
+        // The owned child has finished or was killed and reaped before another
+        // decode can start. A failed preview remains recoverable on release.
         shared.lock().decoding = false;
+        if preview { continue; }
         match decoded? {
             ResultKind::Superseded => continue,
             ResultKind::DecodeError(_) if sink.is_some() => {
@@ -559,18 +655,30 @@ fn decode(
     info: &MediaInfo,
     sink: Option<Sink>,
     request: Request,
+    preview: bool,
     shared: &Shared,
 ) -> Result<ResultKind, String> {
-    let (w, h) = if request.full_hd {
-        bounded_frame(info.source, true)
+    let (w, h) = if preview {
+        fit_frame(info.details.presentation, 640., 360.)
+    } else if request.full_hd {
+        bounded_frame(info.details.presentation, true)
     } else {
         info.frame
     };
     let frame_ms = 1_000_000.0 / f64::from(info.fps_milli);
-    let start = request.position.min(
-        info.duration
-            .map_or(i64::MAX, |d| (d - frame_ms.ceil() as i64 - 1).max(0)),
-    );
+    // A container may include a long audio tail or a variable-duration last
+    // picture. Starting an accurate seek at EOF can produce zero video frames.
+    // In this case seek to the preceding keyframe and retain only the last
+    // decoded picture. No frame queue or audio output is needed for the endpoint.
+    let end = info.video_duration.or(info.duration);
+    let tail = info.duration.is_some_and(|d| request.position >= d)
+        || (request.paused && end.is_some_and(|d| request.position >= d));
+    let start = if tail {
+        end.unwrap_or(request.position).saturating_sub(1).max(0)
+    } else {
+        request.position.min(info.duration.map_or(i64::MAX,
+            |d| (d - frame_ms.ceil() as i64 - 1).max(0)))
+    };
     let mut cmd = media_command(ffmpeg);
     cmd.args([
         "-nostdin",
@@ -582,23 +690,27 @@ fn decode(
         "-filter_threads",
         "1",
     ]);
+    if tail { cmd.arg("-noaccurate_seek"); }
     if start > 0 {
         cmd.arg("-ss").arg(format!("{:.3}", start as f64 / 1000.));
     }
-    if !request.paused {
+    if !request.paused && !tail {
         cmd.arg("-re");
     }
+    let resize = format!("scale={w}:{h}:flags=fast_bilinear,setsar=1");
+    let filter = if preview || tail { resize } else {
+        format!("fps={}/1000:start_time=0,{resize}", info.fps_milli)
+    };
     cmd.arg("-i")
         .arg(path)
         .arg("-map")
         .arg(format!("0:{}", info.stream))
         .args(["-an", "-sn", "-dn", "-vf"])
-        .arg(format!(
-            "fps={}/1000:start_time=0,scale={w}:{h}:flags=fast_bilinear,setsar=1",
-            info.fps_milli
-        ))
+        .arg(filter)
         .args(["-pix_fmt", "bgr0", "-threads:v", "1"]);
-    if request.paused {
+    if tail {
+        cmd.args(["-fps_mode", "passthrough"]);
+    } else if request.paused {
         cmd.args(["-frames:v", "1"]);
     }
     cmd.args(["-f", "rawvideo", "pipe:1"]);
@@ -652,6 +764,7 @@ fn decode(
     }
     let len = usize::from(w) * usize::from(h) * 4;
     let mut frame = vec![0; len];
+    let mut last_picture = Vec::new();
     let mut offset = 0;
     let mut n: u64 = 0;
     let mut diag = Vec::new();
@@ -667,6 +780,14 @@ fn decode(
                 if let Some(status) = child.0.try_wait().map_err(|e| e.to_string())? {
                     drain(&mut err, &mut diag, MAX_DIAGNOSTIC);
                     if status.success() && n > 0 && offset == 0 {
+                        if tail {
+                            let mut s = shared.lock();
+                            if s.stopped || s.request.generation != request.generation {
+                                return Ok(ResultKind::Superseded);
+                            }
+                            s.publish(w, h, last_picture);
+                            if !preview { s.position = request.position; }
+                        }
                         return Ok(ResultKind::Complete);
                     }
                     let message = String::from_utf8_lossy(&diag);
@@ -684,6 +805,13 @@ fn decode(
                 last_bytes = Instant::now();
                 offset += count;
                 if offset != len {
+                    continue;
+                }
+                if tail {
+                    std::mem::swap(&mut last_picture, &mut frame);
+                    if frame.is_empty() { frame.resize(len, 0); }
+                    offset = 0;
+                    n += 1;
                     continue;
                 }
                 // FFmpeg can read ahead even with -re. Hold a completed frame
@@ -705,19 +833,13 @@ fn decode(
                 if s.request.generation != request.generation || s.stopped {
                     return Ok(ResultKind::Superseded);
                 }
-                s.serial = s.serial.wrapping_add(1);
-                let serial = s.serial;
                 // The fps filter produces a known CFR timebase, including
                 // VFR inputs. Move time only when a full frame is available.
                 let ms = start + (n as f64 * frame_ms).round() as i64;
-                s.position = ms.min(info.duration.unwrap_or(i64::MAX));
-                let old = s.frame.replace(VideoFrame {
-                    serial,
-                    width: w,
-                    height: h,
-                    pixels: frame,
-                });
+                if !preview { s.position = ms.min(info.duration.unwrap_or(i64::MAX)); }
+                let old = s.publish(w, h, frame);
                 drop(s);
+                if preview { return Ok(ResultKind::Complete); }
                 n += 1;
                 offset = 0;
                 frame = old.map_or_else(|| vec![0; len], |f| f.pixels);
@@ -738,14 +860,66 @@ fn decode(
 mod tests {
     use super::*;
     #[test]
+    fn scrub_coalesces_motion_and_release_preserves_playback_state() {
+        for paused in [false, true] {
+            let mut backend = VideoBackend { shared: Arc::new(Shared::default()), thread: None };
+            if paused { backend.toggle_pause(); }
+            backend.seek_ms(50);
+            backend.scrub_ms(100);
+            let first = backend.shared.lock().request.generation;
+            backend.scrub_ms(200);
+            backend.scrub_ms(300);
+            assert_eq!(backend.shared.lock().request.generation, first);
+            backend.scrub_ms(150);
+            assert_ne!(backend.shared.lock().request.generation, first);
+            backend.seek_ms(170);
+            assert_eq!((backend.time_ms(), backend.paused()), (170, paused));
+            assert!(backend.shared.lock().scrub.is_none());
+            backend.scrub_ms(500);
+            backend.cancel_scrub();
+            assert_eq!((backend.time_ms(), backend.paused()), (170, paused));
+        }
+    }
+
+    #[test]
     fn portrait_sar_and_attached_cover() {
         let s = "stream|index=0|codec_type=video|width=32|height=32|disposition:attached_pic=1\nstream|index=1|codec_type=video|width=720|height=576|sample_aspect_ratio=16:15|avg_frame_rate=25/1|disposition:attached_pic=0|side_data|rotation=-90\nstream|codec_type=audio\nformat|duration=12.345";
         let m = parse_info(s).unwrap();
         assert_eq!(
-            (m.stream, m.source, m.duration, m.audio),
+            (m.stream, m.details.presentation, m.duration, m.details.audio.is_some()),
             (1, (576, 768), Some(12345), true)
         );
     }
+    #[test]
+    fn reports_selected_streams_and_keeps_container_rate_separate() {
+        let s = concat!(
+            "stream|index=0|codec_type=video|codec_name=mjpeg|width=32|height=32|disposition:attached_pic=1\n",
+            "stream|index=1|codec_type=audio|codec_name=aac|bit_rate=128000\n",
+            "stream|index=2|codec_type=video|codec_name=h264|width=720|height=576|sample_aspect_ratio=16:15|bit_rate=N/A|side_datum/display_matrix:rotation=-90\n",
+            "stream|index=3|codec_type=audio|codec_name=opus|bit_rate=64000\n",
+            "format|size=1234567|bit_rate=3000000\n",
+        );
+        let info = parse_info(s).unwrap();
+        let d = &info.details;
+        assert_eq!((info.stream, d.encoded, d.presentation), (2, (720, 576), (576, 768)));
+        assert_eq!(d.file_size, Some(1_234_567));
+        assert_eq!(d.video.label(false), "h264 · bitrate unknown");
+        assert_eq!(d.video.label(true), "h264 · rate n/a");
+        assert_eq!(d.audio.as_ref().unwrap().label(false), "aac · 128 kb/s");
+    }
+
+    #[test]
+    fn reports_video_rate_and_handles_absent_audio_or_invalid_fields() {
+        let s = "stream|index=1|codec_type=video|width=1920|height=1080|bit_rate=2750000\nformat|size=N/A";
+        let info = parse_info(s).unwrap();
+        assert!(info.details.audio.is_none());
+        assert_eq!(info.details.file_size, None);
+        assert_eq!(info.details.video.label(false), "unknown codec · 2.75 Mb/s");
+        assert_eq!(StreamDetails::from_probe(Some("aac"), Some("0"), None).bit_rate, None);
+        assert_eq!(StreamDetails::from_probe(Some("aac"), Some("N/A"), Some("93000")).label(false),
+                   "aac · 93 kb/s");
+    }
+
     #[test]
     fn caps_large_frames_and_frame_rate() {
         let m = parse_info(
@@ -753,8 +927,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!((m.frame, m.fps_milli), ((1280, 720), 30000));
-        assert_eq!(bounded_frame(m.source, true), (1920, 1080));
+        assert_eq!(bounded_frame(m.details.presentation, true), (1920, 1080));
         assert_eq!(bounded_frame((180, 320), true), (180, 320));
-        assert!(!m.audio);
+        assert!(m.details.audio.is_none());
     }
 }

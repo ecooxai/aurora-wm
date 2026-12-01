@@ -1556,41 +1556,66 @@ pub(crate) fn read_net_totals() -> Option<NetTotals> {
 }
 
 pub(crate) fn read_battery() -> Option<String> {
-    let entries = fs::read_dir("/sys/class/power_supply").ok()?;
-    for entry in entries.flatten() {
-        let ty = fs::read_to_string(entry.path().join("type")).unwrap_or_default();
-        if ty.trim() != "Battery" {
-            continue;
-        }
-        let cap = fs::read_to_string(entry.path().join("capacity")).ok()?;
-        let status = fs::read_to_string(entry.path().join("status")).unwrap_or_default();
-        let mut label = format!("{}% {}", cap.trim(), status.trim());
-        // Optional detail: current draw in watts and a rough time estimate.
-        let read_u64 = |name: &str| {
-            fs::read_to_string(entry.path().join(name))
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-        };
-        let power_uw = read_u64("power_now")
-            .or_else(|| Some(read_u64("current_now")? * read_u64("voltage_now")? / 1_000_000));
-        if let Some(power_uw) = power_uw.filter(|&p| p > 0) {
-            label.push_str(&format!(" - {:.1} W", power_uw as f64 / 1_000_000.0));
-            let energy_uwh = read_u64("energy_now")
-                .or_else(|| Some(read_u64("charge_now")? * read_u64("voltage_now")? / 1_000_000));
-            if status.trim() == "Discharging" {
-                if let Some(energy) = energy_uwh.filter(|&e| e > 0) {
-                    let hours = energy as f64 / power_uw as f64;
-                    label.push_str(&format!(
-                        ", ~{}h {:02}m left",
-                        hours as u64,
-                        ((hours * 60.0) as u64) % 60
-                    ));
+    battery_summary(Path::new("/sys/class/power_supply"))
+}
+
+fn battery_summary(root: &Path) -> Option<String> {
+    let read = |path: &Path, key: &str| fs::read_to_string(path.join(key)).ok().map(|s| s.trim().to_owned());
+    let mut batteries = Vec::new();
+    let mut plugged = None;
+    for supply in fs::read_dir(root).ok()?.flatten() {
+        let path = supply.path();
+        if read(&path, "scope").as_deref() == Some("Device") { continue; }
+        match read(&path, "type").as_deref() {
+            Some("Battery") if read(&path, "present").as_deref() != Some("0") => batteries.push(path),
+            Some(kind) if kind == "Mains" || kind.starts_with("USB") || matches!(kind, "Wireless" | "UPS") => {
+                if let Some(value @ ("0" | "1")) = read(&path, "online").as_deref() {
+                    plugged = Some(plugged.unwrap_or(false) || value == "1");
                 }
             }
+            _ => {}
         }
-        return Some(label);
     }
-    None
+    if batteries.is_empty() {
+        return plugged.map(|online| format!("{} · No system battery", if online { "Plugged in" } else { "Unplugged" }));
+    }
+    batteries.sort();
+    let multiple = batteries.len() > 1;
+    let mut parts = Vec::new();
+    parts.push(match plugged {
+        Some(true) => "Plugged in".into(), Some(false) => "Unplugged".into(), None => "AC state unavailable".into(),
+    });
+    for path in batteries {
+        let number = |key: &str| read(&path, key).and_then(|s| s.parse::<i64>().ok()).map(|n| n as f64);
+        let state = read(&path, "status").unwrap_or_else(|| "State unavailable".into());
+        let capacity = number("capacity").filter(|n| (0.0..=100.0).contains(n));
+        let mut label = if multiple { format!("{} ", path.file_name()?.to_string_lossy()) } else { String::new() };
+        if let Some(percent) = capacity { label.push_str(&format!("{percent:.0}% ")); }
+        label.push_str(&state);
+        parts.push(label);
+        let watts = number("power_now").map(|uw| uw.abs() / 1e6).or_else(|| {
+            Some(number("current_now")?.abs() * number("voltage_now").filter(|v| *v > 0.0)? / 1e12)
+        });
+        match watts {
+            Some(w) => {
+                let direction = match state.as_str() {
+                    "Charging" => "charging", "Discharging" => "discharging", _ => "battery",
+                };
+                parts.push(format!("{w:.1} W {direction}"));
+                if w > 0.0 && state == "Discharging" {
+                    let wh = number("energy_now").map(|e| e / 1e6).or_else(|| {
+                        Some(number("charge_now")? * number("voltage_now")? / 1e12)
+                    });
+                    if let Some(wh) = wh.filter(|e| *e > 0.0) {
+                        let minutes = (wh / w * 60.0) as u64;
+                        parts.push(format!("~{}h {:02}m left", minutes / 60, minutes % 60));
+                    }
+                }
+            }
+            None => parts.push("Battery watts unavailable".into()),
+        }
+    }
+    Some(parts.join(" · "))
 }
 
 pub(crate) fn format_kib(kib: u64) -> String {
@@ -1702,179 +1727,6 @@ pub(crate) fn format_gb(kib: u64) -> String {
     if gb >= 10.0 { format!("{gb:.0} GB") } else { format!("{gb:.1} GB") }
 }
 
-/// GPU memory in use by this user's processes, from DRM fdinfo
-/// (drm-resident-*/drm-total-* keys, deduplicated by drm-client-id), in KiB.
-fn read_drm_client_memory_kib(driver: &str) -> Option<u64> {
-    let mut seen = HashSet::new();
-    let mut total = 0u64;
-    let mut any = false;
-    let procs = fs::read_dir("/proc").ok()?;
-    for proc_entry in procs.flatten() {
-        let name = proc_entry.file_name();
-        if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(fds) = fs::read_dir(proc_entry.path().join("fd")) else { continue };
-        for fd in fds.flatten() {
-            let Ok(target) = fs::read_link(fd.path()) else { continue };
-            if !target.to_string_lossy().starts_with("/dev/dri/") {
-                continue;
-            }
-            let info_path = proc_entry.path().join("fdinfo").join(fd.file_name());
-            let Ok(info) = fs::read_to_string(info_path) else { continue };
-            let mut driver_ok = false;
-            let mut client = None;
-            let mut resident = 0u64;
-            let mut total_mem = 0u64;
-            for line in info.lines() {
-                let Some((key, value)) = line.split_once(':') else { continue };
-                let value = value.trim();
-                let parse = |v: &str| {
-                    let mut it = v.split_whitespace();
-                    let n = it.next()?.parse::<u64>().ok()?;
-                    Some(match it.next() {
-                        Some("MiB") => n * 1024,
-                        Some("GiB") => n * 1024 * 1024,
-                        Some("KiB") => n,
-                        _ => n / 1024,
-                    })
-                };
-                match key {
-                    "drm-driver" => driver_ok = value == driver,
-                    "drm-client-id" => client = value.parse::<u64>().ok(),
-                    k if k.starts_with("drm-resident-") => resident += parse(value).unwrap_or(0),
-                    k if k.starts_with("drm-total-") => total_mem += parse(value).unwrap_or(0),
-                    _ => {}
-                }
-            }
-            if !driver_ok {
-                continue;
-            }
-            if let Some(id) = client {
-                if !seen.insert(id) {
-                    continue;
-                }
-            }
-            any = true;
-            total += if resident > 0 { resident } else { total_mem };
-        }
-    }
-    any.then_some(total)
-}
-
-/// Parses a devfreq `trans_stat` table into (frequency Hz, residency ms) rows.
-fn read_devfreq_residency(devfreq: &Path) -> Option<Vec<(u64, u64)>> {
-    let text = fs::read_to_string(devfreq.join("trans_stat")).ok()?;
-    let rows: Vec<(u64, u64)> = text
-        .lines()
-        .filter_map(|line| {
-            let (head, rest) = line.split_once(':')?;
-            let hz = head.trim().trim_start_matches('*').trim().parse::<u64>().ok()?;
-            let ms = rest.split_whitespace().last()?.parse::<u64>().ok()?;
-            Some((hz, ms))
-        })
-        .collect();
-    (!rows.is_empty()).then_some(rows)
-}
-
-/// Load estimate from devfreq residency since the previous sample: where the
-/// time-weighted clock sat between the lowest and highest p-state. The
-/// ondemand governor tracks GPU busy time, so this follows real load without
-/// needing driver-specific busy counters (PowerVR exposes none).
-fn devfreq_load(prev: Option<&Vec<(u64, u64)>>, now: &[(u64, u64)]) -> Option<f32> {
-    let min = now.iter().map(|r| r.0).min()?;
-    let max = now.iter().map(|r| r.0).max()?;
-    if max <= min {
-        return None;
-    }
-    let prev = prev?;
-    let mut weighted = 0f64;
-    let mut total = 0f64;
-    for &(hz, ms) in now {
-        let before = prev.iter().find(|r| r.0 == hz).map_or(0, |r| r.1);
-        let dt = ms.saturating_sub(before) as f64;
-        weighted += dt * hz as f64;
-        total += dt;
-    }
-    if total <= 0.0 {
-        return Some(0.0);
-    }
-    let avg = weighted / total;
-    Some((((avg - min as f64) / (max - min) as f64) * 100.0).clamp(0.0, 100.0) as f32)
-}
-
-pub(crate) fn read_gpu_info(
-    prev_residency: &mut HashMap<String, Vec<(u64, u64)>>,
-) -> Vec<(String, Option<f32>)> {
-    let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir("/sys/class/drm") else { return out };
-    let mut cards: Vec<_> = entries
-        .flatten()
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().to_string();
-            n.starts_with("card") && !n.contains('-')
-        })
-        .map(|e| e.path())
-        .collect();
-    cards.sort();
-    for card in cards {
-        let dev = card.join("device");
-        let driver = fs::read_link(dev.join("driver"))
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-            .unwrap_or_default();
-        // Display-only controllers are not GPUs.
-        if driver.is_empty() || driver.contains("adp") || driver.contains("display") || driver.contains("adbe") {
-            continue;
-        }
-        let mut parts = vec![match driver.as_str() {
-            "powervr" => "PowerVR".to_string(),
-            "amdgpu" => "AMD".to_string(),
-            "i915" | "xe" => "Intel".to_string(),
-            "nvidia" | "nouveau" => "NVIDIA".to_string(),
-            "asahi" => "Apple AGX".to_string(),
-            other => other.to_string(),
-        }];
-        let devfreq_dir = fs::read_dir(dev.join("devfreq"))
-            .ok()
-            .and_then(|mut d| d.next())
-            .and_then(|e| e.ok())
-            .map(|e| e.path());
-        let mut load = None;
-        if let Some(dir) = devfreq_dir.as_deref() {
-            if let Some(hz) = fs::read_to_string(dir.join("cur_freq"))
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-            {
-                parts.push(format!("{} MHz", hz / 1_000_000));
-            }
-            if let Some(now) = read_devfreq_residency(dir) {
-                let key = card.to_string_lossy().to_string();
-                load = devfreq_load(prev_residency.get(&key), &now);
-                prev_residency.insert(key, now);
-            }
-        }
-        let busy = fs::read_to_string(dev.join("gpu_busy_percent"))
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok());
-        if busy.is_some() {
-            load = busy;
-        }
-        let vram = |name: &str| {
-            fs::read_to_string(dev.join(name)).ok().and_then(|v| v.trim().parse::<u64>().ok())
-        };
-        if let (Some(used), Some(total)) = (vram("mem_info_vram_used"), vram("mem_info_vram_total")) {
-            parts.push(format!("VRAM {} / {}", format_gb(used / 1024), format_gb(total / 1024)));
-        } else if let Some(kib) = read_drm_client_memory_kib(&driver).filter(|&k| k >= 1024) {
-            parts.push(format!("{:.0} MB shared", kib as f64 / 1024.0));
-        } else {
-            parts.push("shared RAM".to_string());
-        }
-        out.push((parts.join("  ·  "), load));
-    }
-    out
-}
-
 pub(crate) fn format_cpu_clock(mhz: u32) -> String {
     if mhz >= 1000 {
         format!("{:.2} GHz", f64::from(mhz) / 1000.0)
@@ -1914,5 +1766,38 @@ mod audio_calibration_tests {
         assert_eq!((mono.current, mono.muted), (127, true));
         let mixed = alsa_level("Limits: Playback 0 - 127\nFront Left: Playback 100 [on]\nFront Right: Playback 50 [off]").unwrap();
         assert_eq!((mixed.current, mixed.muted), (75, false));
+    }
+}
+
+#[cfg(test)]
+mod battery_tests {
+    use super::*;
+
+    #[test]
+    fn battery_state_direction_and_microunits_are_independent_of_adapter_power() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-battery-{}-{stamp}", process::id()));
+        fs::create_dir(&root).unwrap();
+        let ac = root.join("AC");
+        let bat = root.join("BAT0");
+        fs::create_dir_all(&ac).unwrap();
+        for (k, v) in [("type", "Mains"), ("online", "1"), ("power_now", "65000000")] { fs::write(ac.join(k), v).unwrap(); }
+        assert_eq!(battery_summary(&root).as_deref(), Some("Plugged in · No system battery"));
+        fs::create_dir_all(&bat).unwrap();
+        for (k, v) in [("type", "Battery"), ("capacity", "52"), ("status", "Charging"), ("current_now", "-2000000"), ("voltage_now", "12000000")] {
+            fs::write(bat.join(k), v).unwrap();
+        }
+        assert_eq!(battery_summary(&root).as_deref(), Some("Plugged in · 52% Charging · 24.0 W charging"));
+        fs::write(ac.join("online"), "0").unwrap();
+        fs::write(bat.join("status"), "Discharging").unwrap();
+        fs::write(bat.join("power_now"), "-7200000").unwrap();
+        assert_eq!(battery_summary(&root).as_deref(), Some("Unplugged · 52% Discharging · 7.2 W discharging"));
+        fs::write(bat.join("power_now"), "0").unwrap();
+        fs::write(bat.join("status"), "Full").unwrap();
+        assert!(battery_summary(&root).unwrap().contains("Full · 0.0 W battery"));
+        fs::remove_file(bat.join("power_now")).unwrap();
+        fs::remove_file(bat.join("current_now")).unwrap();
+        assert!(battery_summary(&root).unwrap().contains("Battery watts unavailable"));
+        fs::remove_dir_all(root).unwrap();
     }
 }

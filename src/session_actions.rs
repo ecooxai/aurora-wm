@@ -74,6 +74,7 @@ pub(crate) const NET_RESTART_HELPER: &str = "/usr/local/libexec/aurora-net-resta
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionAction {
     Logout,
+    RestartWm,
     SoftReboot,
     Reboot,
     Suspend,
@@ -81,8 +82,9 @@ pub(crate) enum SessionAction {
     NetworkRestart,
 }
 
-pub(crate) const SESSION_MENU: [SessionAction; 5] = [
+pub(crate) const SESSION_MENU: [SessionAction; 6] = [
     SessionAction::Logout,
+    SessionAction::RestartWm,
     SessionAction::SoftReboot,
     SessionAction::Reboot,
     SessionAction::Suspend,
@@ -93,6 +95,7 @@ impl SessionAction {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Logout => "Log out",
+            Self::RestartWm => "Restart WM",
             Self::SoftReboot => "Soft reboot",
             Self::Reboot => "Reboot",
             Self::Suspend => "Suspend",
@@ -104,6 +107,7 @@ impl SessionAction {
     pub(crate) fn hint(self) -> &'static str {
         match self {
             Self::Logout => "End this session",
+            Self::RestartWm => "Reload Aurora and keep open windows",
             Self::SoftReboot => "Restart userspace, keep kernel",
             Self::Reboot => "Restart the iPad",
             Self::Suspend => "Sleep until a button press",
@@ -115,6 +119,7 @@ impl SessionAction {
     fn title(self) -> &'static str {
         match self {
             Self::Logout => "Log out?",
+            Self::RestartWm => "Restart Aurora WM?",
             Self::SoftReboot => "Soft reboot?",
             Self::Reboot => "Reboot the iPad?",
             Self::Suspend => "Suspend now?",
@@ -126,6 +131,7 @@ impl SessionAction {
     fn detail(self) -> &'static str {
         match self {
             Self::Logout => "All apps close; the desktop then starts again, fresh.",
+            Self::RestartWm => "Aurora reloads on this display. Open windows and their applications stay running.",
             Self::SoftReboot => "Every service and app restarts; the kernel keeps running.",
             Self::Reboot => "All apps close and the iPad restarts.",
             Self::Suspend => "Press Power, Home or a Volume key to wake.",
@@ -138,6 +144,7 @@ impl SessionAction {
     fn button(self) -> &'static str {
         match self {
             Self::Logout => "Log out",
+            Self::RestartWm => "Restart WM",
             Self::SoftReboot => "Soft reboot",
             Self::Reboot => "Reboot",
             Self::Suspend => "Suspend",
@@ -146,13 +153,15 @@ impl SessionAction {
         }
     }
 
-    /// The exact shell command that runs.
+    /// The shell command, or equivalent CLI invocation for an in-process restart.
     pub(crate) fn command(self) -> String {
         match self {
             // Ending X ends this desktop; aurora-x11-session then starts a
             // fresh one. (loginctl terminate-session would end that loop too
             // and leave greetd on its "session failed" screen.)
             Self::Logout => "pkill -TERM -x -u \"$(id -u)\" Xorg".to_string(),
+            // Presented as the equivalent command. The confirmed action re-execs directly.
+            Self::RestartWm => "aurora-wm --restart-wm".to_owned(),
             Self::SoftReboot => "systemctl soft-reboot".to_string(),
             Self::Reboot => "systemctl reboot".to_string(),
             Self::Suspend => "systemctl suspend".to_string(),
@@ -176,7 +185,7 @@ impl SessionAction {
     }
 
     fn danger(self) -> bool {
-        !matches!(self, Self::Suspend | Self::NetworkRestart)
+        !matches!(self, Self::RestartWm | Self::Suspend | Self::NetworkRestart)
     }
 }
 
@@ -350,6 +359,10 @@ impl Aurora {
     }
 
     fn run_session_action(&mut self, action: SessionAction) -> AnyResult<()> {
+        if action == SessionAction::RestartWm {
+            self.restart_in_place();
+            return Ok(());
+        }
         let command = action.command();
         eprintln!("aurora-wm: session action {:?}: {command}", action);
         if action == SessionAction::NetworkRestart {
@@ -421,9 +434,10 @@ impl Aurora {
 
     /// Dropdown under the pill: (x, y, w, row height).
     pub(crate) fn app_menu_power_dropdown(&self) -> (i32, i32, i32, i32) {
-        let (_, _, w, _) = self.app_menu_geometry();
-        let dw = 224;
-        (i32::from(w) - 18 - dw, 50, dw, 40)
+        let (_, _, w, h) = self.app_menu_geometry();
+        let dw = (i32::from(w) - 24).clamp(1, 224);
+        let rh = ((i32::from(h) - 64) / SESSION_MENU.len() as i32).clamp(1, 40);
+        (i32::from(w) - 18 - dw, 50, dw, rh)
     }
 
     pub(crate) fn draw_app_menu_power(&self, c: &mut Canvas) {
@@ -454,8 +468,12 @@ impl Aurora {
             }
             let color = if action.danger() { Color::rgb(196, 62, 74) } else { MINT_DARK };
             draw_session_power_glyph(c, dx + 22, ry + rh / 2, color);
-            c.draw_text(&self.bold, action.label(), dx + 40, ry + 5, 13.0, INK);
-            c.draw_text(&self.regular, action.hint(), dx + 40, ry + 22, 10.0, MUTED);
+            if rh >= 34 {
+                c.draw_text(&self.bold, action.label(), dx + 40, ry + 5, 13.0, INK);
+                c.draw_text(&self.regular, action.hint(), dx + 40, ry + 21, 10.0, MUTED);
+            } else {
+                c.draw_text(&self.bold, action.label(), dx + 40, ry + rh / 2 - 7, 13.0, INK);
+            }
         }
     }
 

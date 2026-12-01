@@ -5,6 +5,85 @@ use x11rb::protocol::xproto::Window;
 
 pub const CONTROL_H: i32 = 44;
 pub const CONTROL_W: i32 = CONTROL_H * 4;
+pub const COMPACT_DETAILS_WIDTH: u16 = 320;
+
+/// One viewer UI unit is always two native X pixels, independent of desktop
+/// settings. Native image and video samples use device pixels directly.
+pub fn ui_len(pixels: u16) -> u16 { pixels.div_ceil(2) }
+pub fn ui_coord(pixels: i32) -> i32 { pixels.div_euclid(2) }
+pub fn physical_len(units: i32) -> u16 { (units * 2).clamp(1, i32::from(u16::MAX)) as u16 }
+pub fn desktop_size(width: u16, height: u16) -> (u16, u16) {
+    let physical = |v: u16| super::scale::px_len(u32::from(v)).min(u32::from(u16::MAX)) as u16;
+    (physical(width), physical(height))
+}
+
+/// Display units use decimal bytes for file sizes and decimal bits for stream rates.
+pub fn file_size(bytes: Option<u64>) -> String {
+    match bytes {
+        None => "Size unavailable".into(),
+        Some(n) if n >= 1_000_000_000 => format!("{:.2} GB", n as f64 / 1e9),
+        Some(n) if n >= 1_000_000 => format!("{:.1} MB", n as f64 / 1e6),
+        Some(n) if n >= 1_000 => format!("{:.1} kB", n as f64 / 1e3),
+        Some(n) => format!("{n} B"),
+    }
+}
+
+/// Unclipped device pixels and their scale relative to the image being drawn.
+pub struct DisplayGeometry {
+    reference: (u32, u32),
+    pub size: (u64, u64),
+    magnification: f64,
+}
+
+impl DisplayGeometry {
+    pub fn at_scale(reference: (u32, u32), magnification: f64) -> Self {
+        let pixels = |n| (f64::from(n) * magnification).round().max(1.) as u64;
+        Self { reference, size: (pixels(reference.0), pixels(reference.1)), magnification }
+    }
+
+    pub fn label(&self, encoded: (u32, u32), manual: Option<f32>, width: u16) -> String {
+        let compact = width < COMPACT_DETAILS_WIDTH;
+        let percent = |factor: f64| (factor * 1000.).round() / 10.;
+        let reference = if encoded != self.reference {
+            format!(" of {}×{}", self.reference.0, self.reference.1)
+        } else {
+            String::new()
+        };
+        let mode = match manual {
+            None => format!("Fit {}%{reference}", percent(self.magnification)),
+            Some(z) => format!("Zoom {}%{reference}", percent(f64::from(z))),
+        };
+        if compact {
+            format!("{}×{} -> {}×{} px · {mode}", encoded.0, encoded.1, self.size.0, self.size.1)
+        } else {
+            format!("Source {}×{}   ·   Display {}×{} px   ·   {mode}",
+                    encoded.0, encoded.1, self.size.0, self.size.1)
+        }
+    }
+}
+
+/// Bound a row by actual font advance, including the ellipsis on a truncated line.
+pub fn draw_detail(c: &mut super::Canvas, font: &rusttype::Font<'static>, text: &str,
+                   x: i32, y: i32, color: super::Color) {
+    use rusttype::{point, Scale};
+    let size = 12.;
+    let available = i32::from(c.width) - x - 10;
+    if super::measure_text(font, text, size) <= available {
+        c.draw_text(font, text, x, y, size, color);
+        return;
+    }
+    let budget = available - super::measure_text(font, "…", size);
+    if budget < 0 { return; }
+    let scale = Scale::uniform(size);
+    let mut end = 0;
+    for ((offset, ch), glyph) in text.char_indices().zip(font.layout(text, scale, point(0., 0.))) {
+        if glyph.position().x + glyph.unpositioned().h_metrics().advance_width > budget as f32 {
+            break;
+        }
+        end = offset + ch.len_utf8();
+    }
+    c.draw_text(font, &format!("{}…", &text[..end]), x, y, size, color);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Chrome {
@@ -117,8 +196,8 @@ pub fn touch_sample(event: &x11rb::protocol::Event) -> Option<(Window, u8, u64, 
         ev.event,
         phase,
         id,
-        super::scale::lg(ev.event_x >> 16),
-        super::scale::lg(ev.event_y >> 16),
+        ui_coord(ev.event_x >> 16),
+        ui_coord(ev.event_y >> 16),
         ev.time,
     ))
 }
@@ -313,6 +392,40 @@ impl Gesture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decimal_file_units_and_fractional_fit() {
+        for (bytes, expected) in [(0, "0 B"), (1234, "1.2 kB"), (1_234_567, "1.2 MB"),
+                                   (1_234_567_890, "1.23 GB")] {
+            assert_eq!(file_size(Some(bytes)), expected);
+        }
+        assert_eq!(file_size(None), "Size unavailable");
+        let image = (1000, 900);
+        let normal = DisplayGeometry::at_scale(image, 0.45678);
+        assert_eq!(normal.label(image, None, 480),
+                   "Source 1000×900   ·   Display 457×411 px   ·   Fit 45.7%");
+        let hidpi = DisplayGeometry::at_scale(image, 0.45678 * 2.);
+        assert_eq!(hidpi.label(image, None, 480),
+                   "Source 1000×900   ·   Display 914×822 px   ·   Fit 91.4%");
+        let manual = DisplayGeometry::at_scale(image, 0.5);
+        assert_eq!(manual.label(image, Some(0.5), 480),
+                   "Source 1000×900   ·   Display 500×450 px   ·   Zoom 50%");
+    }
+
+    #[test]
+    fn narrow_hidpi_geometry_fits_the_bundled_font() {
+        let font = rusttype::Font::try_from_bytes(crate::FONT_REGULAR).unwrap();
+        let encoded = (360, 240);
+        let reference = (240, 480);
+        let fit = DisplayGeometry::at_scale(reference, 306. / 480.).label(encoded, None, 240);
+        assert_eq!(fit, "360×240 -> 153×306 px · Fit 63.8% of 240×480");
+        let manual = DisplayGeometry::at_scale(reference, 0.5).label(encoded, Some(0.5), 240);
+        assert_eq!(manual, "360×240 -> 120×240 px · Zoom 50% of 240×480");
+        for row in [fit, manual] {
+            assert!(row.chars().all(|ch| font.glyph(ch).id().0 != 0), "{row}");
+            assert!(crate::measure_text(&font, &row, 12.) <= 218, "{row}");
+        }
+    }
+
     #[test]
     fn wheel_steps_and_fractional_fit() {
         assert_eq!(stepped(0.431, 1), 0.5);

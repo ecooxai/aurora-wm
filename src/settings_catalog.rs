@@ -18,18 +18,18 @@ impl Aurora {
         let on = |value: bool| if value { "On" } else { "Off" };
         match s.tab {
             SettingsTab::Display => {
-                for output in &self.outputs { control(&mut rows, "Outputs", &output.name, if output.primary { "Primary display" } else { "Connected display" }, 66); }
-                if self.outputs.len() > 1 { control(&mut rows, "Display settings", "Display layout", "Extend · Mirror", 66); }
-                control(&mut rows, "Display settings", "Resolution", self.display_modes.get(s.selected_mode).map(|m| m.label()).unwrap_or_default(), 111);
-                control(&mut rows, "Display settings", "Scale", format!("Desktop and app scale · Auto / 1× / 2× / 3× · current {}×", crate::scale::gdk_scale()), 153);
-                control(&mut rows, "Display settings", "Rotation", "Auto · Off · 90° · 180° · 270°", 209);
-                control(&mut rows, "Display settings", "Refresh rate", self.display_modes.get(s.selected_mode).map(|m| m.label()).unwrap_or_default(), 286);
-                control(&mut rows, "Display settings", "Compositor", on(s.compositor_enabled), 286);
-                control(&mut rows, "Display settings", "Brightness", format!("{}%", s.brightness_percent), 357);
-                control(&mut rows, "Display settings", "Sleep after", format!("{} seconds", s.sleep_after_secs), 419);
+                for output in &self.outputs { control(&mut rows, "Outputs", &output.name, if output.primary { "Primary display" } else { "Connected display" }, 133); }
+                if self.outputs.len() > 1 { control(&mut rows, "Display settings", "Display layout", "Extend · Mirror", 133); }
+                control(&mut rows, "Display settings", "Resolution", self.display_modes.get(s.selected_mode).map(|m| m.label()).unwrap_or_default(), 175);
+                control(&mut rows, "Display settings", "Scale", format!("Desktop and app scale · 1× / 2× / 3× · current {}×", crate::scale::gdk_scale()), 223);
+                control(&mut rows, "Display settings", "Rotation", "Auto · Off · 90° · 180° · 270°", 285);
+                control(&mut rows, "Display settings", "Refresh rate", self.display_modes.get(s.selected_mode).map(|m| m.label()).unwrap_or_default(), 354);
+                control(&mut rows, "Display settings", "Compositor", on(s.compositor_enabled), 354);
+                control(&mut rows, "Display settings", "Brightness", format!("{}%", s.brightness_percent), 89);
+                control(&mut rows, "Display settings", "Sleep after", format!("{} seconds", s.sleep_after_secs), 412);
                 for mode in &self.display_modes {
                     let id = format!("{}/{}", mode.output.as_deref().unwrap_or_default(), mode.randr_id);
-                    rows.push(Entry::new("Resolution modes", id, mode.label(), "Resolution · refresh rate", String::new(), vec![], RowAction::Reveal(111)));
+                    rows.push(Entry::new("Resolution modes", id, mode.label(), "Resolution · refresh rate", String::new(), vec![], RowAction::Reveal(175)));
                 }
                 if let Some(status) = &s.display_status { info(&mut rows, "Status", "Display status", status); }
             }
@@ -107,7 +107,17 @@ impl Aurora {
                     control(&mut rows, "Topbar icons", name, on(active), MULTITASK_ROW_Y + (i / 2) as i32 * MULTITASK_ROW_H + 14);
                 }
             }
-            SettingsTab::About => self.add_hardware_entries(&mut rows),
+            SettingsTab::About => {
+                let about = self.settings_cache.about.as_ref();
+                info(&mut rows, "Session", "Window manager version", concat!("Aurora WM ", env!("CARGO_PKG_VERSION")));
+                info(&mut rows, "Session", "Window manager executable", about.map_or("Reading…", |a| a.wm_path.as_str()));
+                info(&mut rows, "Session", "X server version", about.map_or("Reading…", |a| a.server_version.as_str()));
+                info(&mut rows, "Session", "X server executable", about.map_or("Reading…", |a| a.server_path.as_str()));
+                info(&mut rows, "Session", "Display", &self.display);
+                info(&mut rows, "Session", "System uptime", crate::about::uptime());
+                info(&mut rows, "Session", "Date", crate::about::date());
+                self.add_hardware_entries(&mut rows);
+            }
             SettingsTab::Startup => {}
         }
         rows
@@ -116,16 +126,25 @@ impl Aurora {
     fn add_hardware_entries(&self, rows: &mut Entries) {
         let m = &self.metrics;
         info(rows, "Computer", "CPU", format!("{} · {} · {:.0}% · {}", m.cpu_model, m.cpu_status, m.cpu_usage, format_cpu_clock(m.cpu_mhz)));
-        info(rows, "Computer", "RAM", format!("{} / {}", format_kib(m.ram_used_kb), format_kib(m.ram_total_kb)));
-        info(rows, "Computer", "Swap", format!("{} / {}", format_kib(m.swap_used_kb), format_kib(m.swap_total_kb)));
-        info(rows, "Computer", "GPU", m.gpus.join(", "));
         if self.settings.tab == SettingsTab::Power {
-            for (name, load) in &m.gpu_info { info(rows, "Computer", name, load.map(|v| format!("GPU · {v:.0}%")).unwrap_or_else(|| "GPU".into())); }
+            info(rows, "Computer", "RAM", format!("{} / {}", format_kib(m.ram_used_kb), format_kib(m.ram_total_kb)));
+            info(rows, "Computer", "Swap", format!("{} / {}", format_kib(m.swap_used_kb), format_kib(m.swap_total_kb)));
+        }
+        for gpu in &m.gpu_usage {
+            let source = match gpu.load {
+                GpuLoad::Percent(_) => "Device utilization reported by the graphics driver.",
+                GpuLoad::VisibleEngines(_) => GPU_CLIENT_HINT,
+                GpuLoad::Sleeping => "The adapter is runtime-suspended.",
+                GpuLoad::Unavailable => "The driver did not provide a usable activity reading.",
+            };
+            rows.push(Entry::new("Computer", &gpu.name, &gpu.name, format!("GPU · {}", gpu.load.label()),
+                String::new(), vec![source.to_owned()], RowAction::Details));
+        }
+        if self.settings.tab == SettingsTab::Power {
             for swap in &m.swaps { info(rows, "Computer", &swap.path, format!("{} · {} / {}", if swap.zram { "Zram" } else { "Swap" }, format_kib(swap.used_kb), format_kib(swap.size_kb))); }
             info(rows, "Computer", "Battery", m.battery.as_deref().unwrap_or("Unavailable"));
         } else {
             info(rows, "Computer", "NIC", m.nics.join(", "));
-            info(rows, "Computer", "Display", &self.display);
         }
     }
 }
