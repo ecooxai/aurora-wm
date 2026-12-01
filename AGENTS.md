@@ -41,3 +41,5 @@ Use a dedicated release branch; run locked tests and architecture-specific relea
 ## Keyboard and pointer controls
 
 The Keyboard tab's pointer and scroll controls are session settings: starting Aurora resets pointer acceleration to `+0.25` and scroll factor to `0.60`. Verify both the values displayed and the actual supported XInput properties. Do not change touchscreen calibration or absolute tablet mappings when tuning relative pointers. Physical X server replacement requires a staged, separately tested server, a retained Xorg rollback path and verification of GPU rendering on the resulting session.
+
+The `startxaurora` display argument must precede server flags so startx, xinit and Xauthority select the same display. Validate the installed default log path when testing an isolated XLibre build; an explicit test logfile can conceal a missing runtime directory. Native release archives include the launcher scripts used by `install.sh`. Keep proprietary host drivers and private session/network state out of release bundles.
