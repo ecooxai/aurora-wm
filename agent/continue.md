@@ -1,16 +1,23 @@
-# Continuation — iPad ARM64 XLibre installation
+# Continuation — XLibre default on iPad ARM64
 
-Installed latest Aurora WM/Files v0.6.3 on iPad 192.168.1.7; actual
-WM PID 483 re-executed into verified new binary, existing X clients retained.
-Cross-built latest stable XLibre 25.1.11 for AArch64 with matching
-libinput 25.0.1 and rebuilt existing iPad DRI3 extension. Native server
-installed at /opt/aurora-xlibre/25.1.11-arm64, current symlink selected.
-Actual isolated XLibre Xvfb :11 and latest WM test passed on tablet.
-Physical :0 still runs distribution Xorg, since replacing it would close
-existing applications. Original boot-session launcher is unchanged.
-Use startxaurora-ipad --check, or --xorg --check for recovery. Physical
-GPU/DRI3/touch tests remain necessary before changing default login server.
-Backups /root/aurora-ipad-upgrade-20261201/backup on device.
-See reports/gpt-6.2-main-agent-wtruby-ipad-xlibre-arm64.md.
-Prior native desktop/release notes archived at
-archive/continue-2026-12-01-ipad-xlibre-arm64.md.
+Physical display :0 is now running XLibre 25.1.11 ARM64, with Aurora WM
+v0.6.3 as tablet. Default greetd launcher /usr/libexec/aurora-x11-session
+calls /usr/local/bin/startxaurora-ipad. The original distribution Xorg
+21.1.26 remains installed. No reboot was required.
+Initial physical startup exposed a cross-sysroot DRI path and missing
+xf86NumDrivers export; the first transaction also had a faulty timeout
+wrapper. It rolled back to Xorg successfully. Isolated source worktree
+commit 1c00095 fixes the two graphics issues. Patched source and build:
+.git/ipad-xlibre-default-20261201/xserver and build-server.
+Patch saved at agent/patches/xlibre-25.1.11-ipad-arm64-compat.patch.
+Second transaction passed real display, touchscreen enumeration, GLX,
+custom DRI3 render node, five-second stability and screenshot checks.
+Native panel 1536x2048 @ 60Hz. GLX remains llvmpipe, as before; hardware
+OpenGL acceleration is not established. Touch input device enabled and
+calibration unchanged; physical touch gesture not independently exercised.
+Original launcher backup:
+/root/aurora-ipad-upgrade-20261201/xlibre-default-retry/session.xorg
+Original unpatched XLibre runtime:
+/root/aurora-ipad-upgrade-20261201/xlibre-unpatched
+Restore Xorg if needed using original launcher and restart greetd.
+See reports/gpt-6.2-main-agent-wtruby-ipad-xlibre-default.md.

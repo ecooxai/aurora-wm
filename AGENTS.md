@@ -57,3 +57,9 @@ versioned XLibre module directory separate. Compile matching libinput
 and iPad-specific DRI3 against the selected server SDK; verify ELF,
 runtime libraries and isolated X server before switching the real seat.
 Do not terminate existing X clients merely to install an update.
+
+For physical iPad XLibre handoff, verify the target DRI driver path
+(/usr/lib/dri) and all custom DRI3 module symbols before changing
+greetd. Use a reversible seat restart transaction requiring working
+panel, enabled touchscreen, WM, GLX and DRI3 registration. Preserve
+the original session launcher and distribution Xorg for recovery.
