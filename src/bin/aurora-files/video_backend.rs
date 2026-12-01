@@ -35,6 +35,8 @@ struct Request {
 struct State {
     request: Request,
     stopped: bool,
+    external_hold: bool,
+    decoding: bool,
     ended: bool,
     position: i64,
     duration: Option<i64>,
@@ -80,6 +82,8 @@ impl VideoBackend {
                     paused: false,
                 },
                 stopped: false,
+                external_hold: false,
+                decoding: false,
                 ended: false,
                 position: 0,
                 duration: None,
@@ -169,6 +173,26 @@ impl VideoBackend {
         s.request.position = s.position;
         s.request.paused |= s.ended;
         s.frame = None;
+        self.shared.changed.notify_one();
+    }
+
+    /// Stop this generation while keeping its position, pause state and displayed frame.
+    /// The UI continues dispatching X events while the worker reaps its child.
+    pub fn hold_for_external(&mut self) {
+        let mut s = self.shared.lock();
+        s.external_hold = true;
+        s.request.generation = s.request.generation.wrapping_add(1);
+        s.request.position = s.position;
+        s.request.paused |= s.ended;
+        self.shared.changed.notify_one();
+    }
+
+    pub fn external_ready(&self) -> bool {
+        !self.shared.lock().decoding
+    }
+
+    pub fn cancel_external(&mut self) {
+        self.shared.lock().external_hold = false;
         self.shared.changed.notify_one();
     }
 
@@ -464,33 +488,35 @@ fn playback(path: &Path, ffmpeg: &Path, ffprobe: &Path, shared: &Shared) -> Resu
     }
     let mut previous_spawn = None;
     loop {
-        let mut request = {
-            let s = shared.lock();
-            if s.stopped {
-                return Ok(());
-            }
-            s.request
-        };
-        // Bound decoder launches during continuous scrubbing. Re-read the
-        // requested position after the delay so the final release always wins.
+        // Coalesce scrub requests and use only the position current at launch.
         if let Some(t) = previous_spawn {
             let elapsed = Instant::now().saturating_duration_since(t);
             if elapsed < Duration::from_millis(75) {
                 thread::sleep(Duration::from_millis(75) - elapsed);
             }
-            let s = shared.lock();
+        }
+        let request = {
+            let mut s = shared.lock();
+            while s.external_hold && !s.stopped {
+                s = shared.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
             if s.stopped {
                 return Ok(());
             }
-            request = s.request;
-        }
+            // Serialize decoder launch with the external player's hold request.
+            s.decoding = true;
+            s.request
+        };
         let sink = if request.paused {
             None
         } else {
             sinks.get(sink_index).copied()
         };
         previous_spawn = Some(Instant::now());
-        match decode(path, ffmpeg, &info, sink, request, shared)? {
+        let decoded = decode(path, ffmpeg, &info, sink, request, shared);
+        // decode's OwnedChild has now finished or has been killed and reaped.
+        shared.lock().decoding = false;
+        match decoded? {
             ResultKind::Superseded => continue,
             ResultKind::DecodeError(_) if sink.is_some() => {
                 let mut s = shared.lock();

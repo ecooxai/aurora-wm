@@ -15,6 +15,7 @@ const MENU_W: i32 = 196;
 const MENU_ROW: i32 = 44;
 const BAR_LEFT: i32 = 53;
 const BAR_RIGHT: i32 = 14;
+const EXTERNAL_NOTICE: &str = "Install mpv or ffplay for external playback.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Command {
@@ -41,6 +42,8 @@ pub(super) struct VideoWindow {
     backend: Option<VideoBackend>,
     error: Option<String>,
     audio_warning: Option<String>,
+    external_notice_until: Option<Instant>,
+    external_geometry: Option<(i32, i32, u16, u16)>,
     controls: bool,
     menu: bool,
     gesture: Gesture,
@@ -198,6 +201,8 @@ impl VideoWindow {
                 backend: None,
                 error: None,
                 audio_warning: None,
+                external_notice_until: None,
+                external_geometry: None,
                 controls: true,
                 menu: false,
                 gesture: Gesture::default(),
@@ -378,7 +383,10 @@ impl VideoWindow {
                         0 => self.step_zoom(1),
                         1 => self.step_zoom(-1),
                         2 => self.set_zoom(None),
-                        3 => return Command::External,
+                        3 => {
+                            self.layout_dirty = true;
+                            return Command::External;
+                        }
                         _ => {}
                     }
                 }
@@ -500,6 +508,11 @@ impl VideoWindow {
             Event::KeyPress(ev) if ev.event == self.window => {
                 let keys = app.conn.get_keyboard_mapping(ev.detail, 1)?.reply()?;
                 match keys.keysyms.first().copied().unwrap_or(0) {
+                    0xff1b if self.external_geometry.take().is_some() => {
+                        if let Some(backend) = &mut self.backend {
+                            backend.cancel_external();
+                        }
+                    }
                     0xff1b => return Ok(Command::Close),
                     0x20 => {
                         if let Some(b) = &mut self.backend {
@@ -547,7 +560,19 @@ impl VideoWindow {
         }
         Ok(Command::Done)
     }
+    fn external_unavailable(&mut self) {
+        self.external_notice_until = Some(Instant::now() + Duration::from_secs(5));
+        self.strip_dirty = true;
+    }
+
     fn poll(&mut self, app: &App) -> AnyResult<()> {
+        if self
+            .external_notice_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.external_notice_until = None;
+            self.strip_dirty = true;
+        }
         self.flush_seek(false);
         if self.layout_dirty {
             self.layout(&app.conn)?;
@@ -690,7 +715,9 @@ impl VideoWindow {
                         self.duration.map(time).unwrap_or_else(|| "--".into())
                     )
                 });
-            let label = if let Some(warning) = &self.audio_warning {
+            let label = if self.external_notice_until.is_some() {
+                EXTERNAL_NOTICE.into()
+            } else if let Some(warning) = &self.audio_warning {
                 format!("{label}   ·   {warning}")
             } else {
                 label
@@ -802,18 +829,20 @@ impl App {
                 Ok(true)
             }
             Command::External => {
-                let path = self.video_win.as_ref().unwrap().path.clone();
                 let geometry = self.media_window_geometry()?;
-                self.close_video_window();
-                if self.viewer_only {
-                    self.conn.unmap_window(self.window)?;
+                let view = self.video_win.as_mut().unwrap();
+                if view.external_geometry.is_some() {
+                    return Ok(true);
                 }
-                self.media_player = Some(MediaView::open_player_window(
-                    &path,
-                    FileKind::Video,
-                    geometry,
-                    &self.display,
-                ));
+                if command_exists("mpv") || command_exists("ffplay") {
+                    if let Some(backend) = &mut view.backend {
+                        backend.hold_for_external();
+                    }
+                    view.external_geometry = Some(geometry);
+                } else {
+                    // The FFmpeg-only installation can continue without interrupting its decoder.
+                    view.external_unavailable();
+                }
                 Ok(true)
             }
         }
@@ -822,6 +851,28 @@ impl App {
         let Some(mut view) = self.video_win.take() else {
             return Ok(());
         };
+        if let Some(geometry) = view.external_geometry.filter(|_| {
+            view.backend
+                .as_ref()
+                .is_none_or(VideoBackend::external_ready)
+        }) {
+            view.external_geometry = None;
+            let player =
+                MediaView::open_player_window(&view.path, FileKind::Video, geometry, &self.display);
+            if player.player.is_some() {
+                self.video_win = Some(view);
+                self.close_video_window();
+                if self.viewer_only {
+                    self.conn.unmap_window(self.window)?;
+                }
+                self.media_player = Some(player);
+                return Ok(());
+            }
+            if let Some(backend) = &mut view.backend {
+                backend.cancel_external();
+            }
+            view.external_unavailable();
+        }
         let result = view.poll(self);
         self.video_win = Some(view);
         result
