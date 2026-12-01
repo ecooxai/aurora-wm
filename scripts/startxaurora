@@ -1,0 +1,75 @@
+#!/bin/sh
+# Start an Aurora desktop through the distribution's startx/xinit lifecycle.
+set -eu
+usage() {
+    cat <<'HELP'
+Usage: startxaurora [--check | --dry-run] [--xorg | --server PATH] [-- :DISPLAY vtN ...]
+
+Starts Aurora with the installed XLibre server on :0 by default. Run from a
+local text console after leaving the previous X session. Existing X clients
+cannot survive replacing their display server.
+
+  --check       Check the selected server and session launcher without starting X.
+  --dry-run     Print the command arguments without starting X.
+  --xorg        Explicitly use the distribution Xorg server for recovery.
+  --server PATH Select another X server explicitly.
+  -- :1 vt3     Pass display/VT and other server arguments to startx.
+
+AURORA_XSERVER and AURORA_XINITRC can override the default paths. No automatic
+fallback changes the selected X server or GPU renderer.
+HELP
+}
+mode=start
+server=${AURORA_XSERVER:-/opt/aurora-xlibre/current/bin/Xorg}
+client=${AURORA_XINITRC:-/usr/local/libexec/aurora-xinitrc}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --check) mode=check; shift ;;
+        --dry-run) mode=dry; shift ;;
+        --xorg)
+            server=$(command -v Xorg || true)
+            shift ;;
+        --server)
+            [ "$#" -ge 2 ] || { echo 'startxaurora: --server needs a path.' >&2; exit 2; }
+            server=$2; shift 2 ;;
+        --) shift; break ;;
+        *) echo "startxaurora: unknown option: $1 (put X server arguments after --)." >&2; exit 2 ;;
+    esac
+done
+[ -n "$server" ] && [ -x "$server" ] || {
+    echo "startxaurora: X server unavailable: $server" >&2
+    echo 'Install the isolated XLibre build, or use startxaurora --xorg explicitly.' >&2
+    exit 1
+}
+[ -x "$client" ] || { echo "startxaurora: session launcher unavailable: $client" >&2; exit 1; }
+startx_bin=$(command -v startx || true)
+[ -n "$startx_bin" ] || { echo 'startxaurora: install startx and xinit first.' >&2; exit 1; }
+# startx treats an absolute pathname as its explicit server/client selector.
+case "$server" in /*) ;; *) server=$(realpath "$server");; esac
+case "$client" in /*) ;; *) client=$(realpath "$client");; esac
+[ "$#" -gt 0 ] || set -- :0
+display=:0
+for arg do
+    case "$arg" in :[0-9]*) display=$arg;; esac
+done
+number=${display#:}
+case "$number" in ''|*[!0-9]*) echo 'startxaurora: display must be :NUMBER.' >&2; exit 2;; esac
+if [ "$mode" = check ]; then
+    printf 'Session: %s\nServer: %s\nDisplay: %s\n' "$client" "$server" "$display"
+    "$server" -version 2>&1 | sed -n '1,4p'
+    if [ -S "/tmp/.X11-unix/X$number" ]; then
+        printf 'Display %s is active. Exit that session before launching a replacement.\n' "$display"
+    fi
+    exit 0
+fi
+if [ "$mode" = dry ]; then
+    printf 'Command arguments (one per line):\n'
+    printf '%s\n' "$startx_bin" "$client" -- "$server" -nolisten tcp "$@"
+    exit 0
+fi
+if [ -S "/tmp/.X11-unix/X$number" ]; then
+    echo "startxaurora: display $display is already active; exit it or choose another display." >&2
+    exit 1
+fi
+exec "$startx_bin" "$client" -- "$server" -nolisten tcp "$@"

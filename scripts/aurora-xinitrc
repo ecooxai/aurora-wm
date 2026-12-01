@@ -1,0 +1,36 @@
+#!/bin/sh
+# Session client for startxaurora; exiting Aurora ends this X session.
+set -eu
+export XDG_CURRENT_DESKTOP=Aurora
+export XDG_SESSION_TYPE=x11
+for resource in /etc/X11/xinit/.Xresources "$HOME/.Xresources"; do
+    if [ -r "$resource" ] && command -v xrdb >/dev/null 2>&1; then
+        xrdb -merge "$resource"
+    fi
+done
+for keymap in /etc/X11/xinit/.Xmodmap "$HOME/.Xmodmap"; do
+    if [ -r "$keymap" ] && command -v xmodmap >/dev/null 2>&1; then
+        xmodmap "$keymap"
+    fi
+done
+for hook in /etc/X11/xinit/xinitrc.d/?*.sh; do
+    if [ -x "$hook" ]; then
+        # Distribution hooks assume the permissive shell used by stock xinitrc.
+        set +eu
+        . "$hook"
+        set -eu
+    fi
+done
+unset hook resource keymap
+session=${AURORA_SESSION:-aurora-wm-session}
+command -v "$session" >/dev/null 2>&1 || {
+    echo "aurora-xinitrc: session executable unavailable: $session" >&2
+    exit 1
+}
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session -- "$session"
+fi
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment --systemd DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE 2>/dev/null || true
+fi
+exec "$session"

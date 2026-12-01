@@ -19,6 +19,20 @@ as_root() {
     fi
 }
 
+# Replace executable files without truncating mappings used by running clients.
+atomic_install_executable() {
+    source_file="$1"
+    destination="$2"
+    as_root install -d -m755 "$(dirname "$destination")"
+    replacement=$(as_root mktemp "${destination}.new.XXXXXX")
+    if as_root install -m755 "$source_file" "$replacement" &&
+       as_root mv -f "$replacement" "$destination"; then
+        return 0
+    fi
+    as_root rm -f "$replacement"
+    return 1
+}
+
 need_cmd() {
     if ! command -v "$1" >/dev/null 2>&1; then
         echo "install.sh: missing required command: $1" >&2
@@ -44,7 +58,6 @@ for proc_dir in /proc/[0-9]*; do
     proc_pid="${proc_dir##*/}"
     case "$action" in
         list) printf '%s\n' "$proc_pid" ;;
-        stop) kill -TERM "$proc_pid" 2>/dev/null || true ;;
         *) exit 1 ;;
     esac
 done
@@ -74,10 +87,10 @@ tmp_desktop="$(mktemp)"
 trap 'rm -f "$tmp_wrapper" "$tmp_desktop"' EXIT
 
 echo "Installing $BIN_PATH..."
-as_root install -Dm755 "$wm_source" "$BIN_PATH"
+atomic_install_executable "$wm_source" "$BIN_PATH"
 
 echo "Installing aurora-files..."
-as_root install -Dm755 "$files_source" "$PREFIX/bin/aurora-files"
+atomic_install_executable "$files_source" "$PREFIX/bin/aurora-files"
 as_root install -Dm644 assets/aurora-files.desktop /usr/share/applications/aurora-files.desktop
 as_root install -Dm644 assets/aurora-files-terminal.desktop /usr/share/applications/aurora-files-terminal.desktop
 if command -v update-desktop-database >/dev/null 2>&1; then
@@ -86,7 +99,7 @@ fi
 # Priority helper for the app long-press menu (High needs CAP_SYS_NICE).
 if [ -x "$renice_source" ]; then
     echo "Installing $PREFIX/libexec/aurora-renice..."
-    as_root install -Dm755 "$renice_source" "$PREFIX/libexec/aurora-renice"
+    atomic_install_executable "$renice_source" "$PREFIX/libexec/aurora-renice"
     if command -v setcap >/dev/null 2>&1; then
         as_root setcap cap_sys_nice+ep "$PREFIX/libexec/aurora-renice" ||
             echo "setcap failed; High priority will not apply." >&2
@@ -124,7 +137,7 @@ exec "$BIN_PATH" "\$@"
 EOF
 
 echo "Installing $SESSION_WRAPPER..."
-as_root install -Dm755 "$tmp_wrapper" "$SESSION_WRAPPER"
+atomic_install_executable "$tmp_wrapper" "$SESSION_WRAPPER"
 
 cat >"$tmp_desktop" <<EOF
 [Desktop Entry]
@@ -135,6 +148,16 @@ TryExec=$SESSION_WRAPPER
 Icon=window-manager
 Type=Application
 EOF
+
+# The launcher uses startx and leaves the distribution Xorg untouched.
+# Release archives predating the launcher remain installable.
+if [ -f scripts/startxaurora ] && [ -f scripts/aurora-xinitrc ]; then
+    echo "Installing startxaurora..."
+    atomic_install_executable scripts/aurora-xinitrc "$PREFIX/libexec/aurora-xinitrc"
+    sed "s|/usr/local/libexec/aurora-xinitrc|$PREFIX/libexec/aurora-xinitrc|g" \
+        scripts/startxaurora > "$tmp_wrapper"
+    atomic_install_executable "$tmp_wrapper" "$PREFIX/bin/startxaurora"
+fi
 
 echo "Installing $XSESSION_FILE..."
 as_root install -Dm644 "$tmp_desktop" "$XSESSION_FILE"
@@ -162,20 +185,18 @@ if ! DISPLAY="$RESTART_DISPLAY" xdotool getdisplaygeometry >/dev/null 2>&1; then
     exit 0
 fi
 
-echo "Restarting Aurora WM on $RESTART_DISPLAY..."
-wm_processes_for_display stop
-restart_wait=0
-while [ -n "$(wm_processes_for_display list)" ]; do
-    if [ "$restart_wait" -ge 5 ]; then
-        echo "Aurora WM on $RESTART_DISPLAY did not stop; skipped launching a second WM." >&2
+if [ -n "$(wm_processes_for_display list)" ]; then
+    echo "Reloading Aurora WM in place on $RESTART_DISPLAY..."
+    # The WM re-execs in the same PID, preserving xinit's session client and
+    # every other X client. Never kill a live session client to update it.
+    if ! DISPLAY="$RESTART_DISPLAY" "$BIN_PATH" --restart-wm; then
+        echo "Installed files, but the live WM did not accept the reload request; session left running." >&2
         exit 1
     fi
-    sleep 1
-    restart_wait=$((restart_wait + 1))
-done
-setsid -f env DISPLAY="$RESTART_DISPLAY" "$SESSION_WRAPPER" >"/tmp/aurora-wm-${RESTART_DISPLAY#:}.log" 2>&1
+else
+    echo "Starting Aurora WM on $RESTART_DISPLAY..."
+    setsid -f env DISPLAY="$RESTART_DISPLAY" "$SESSION_WRAPPER" >"/tmp/aurora-wm-${RESTART_DISPLAY#:}.log" 2>&1
+fi
 sleep 2
 DISPLAY="$RESTART_DISPLAY" xdotool getdisplaygeometry
 DISPLAY="$RESTART_DISPLAY" xdotool keyup super keyup ctrl keyup alt keyup shift mouseup 1 mouseup 2 || true
-
-echo "Installed LightDM session: $XSESSION_FILE"
