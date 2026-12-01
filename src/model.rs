@@ -543,6 +543,7 @@ pub(crate) struct UiWindows {
     pub(crate) title_menu: Window,
     pub(crate) confirm_dialog: Window,
     pub(crate) welcome: Window,
+    pub(crate) startup_badge: Window,
     pub(crate) tooltip: Window,
 }
 
@@ -584,7 +585,9 @@ pub(crate) struct ClientInfo {
     pub(crate) width: u16,
     pub(crate) height: u16,
     pub(crate) titlebar: bool,
-    pub(crate) saved: Option<(i16, i16, u16, u16)>,
+    // Previous position and length, saved independently for each maximized axis.
+    pub(crate) restore_horizontal: Option<(i16, u16)>,
+    pub(crate) restore_vertical: Option<(i16, u16)>,
     /// Visible on every workspace.
     pub(crate) sticky: bool,
     /// _NET_WM_STATE_FULLSCREEN is active.
@@ -1174,6 +1177,7 @@ pub(crate) struct Aurora {
     pub(crate) queued_output: Option<(String, DisplayMode, Option<crate::outputs::Layout>)>,
     pub(crate) fullscreen_gesture: crate::welcome::FullscreenGesture,
     pub(crate) welcome_visible: bool,
+    pub(crate) startup_badge_until: Option<Instant>,
     /// Black full-screen cover shown while asleep (eats the wake tap).
     pub(crate) sleep_cover: Option<Window>,
     pub(crate) shape_supported: bool,

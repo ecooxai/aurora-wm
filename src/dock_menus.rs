@@ -84,8 +84,7 @@ impl Aurora {
         if relative < 0 { return Ok(false); }
         let slot = (relative / TOPBAR_TASK_STRIDE) as usize;
         if slot >= self.dock_button_count() || relative % TOPBAR_TASK_STRIDE >= TOPBAR_TASK_SIZE { return Ok(false); }
-        if slot == 0 { self.launch_files_from_dock()?; }
-        else { self.handle_dock_task_slot(slot - 1)?; }
+        self.handle_dock_task_slot(slot)?;
         Ok(true)
     }
 

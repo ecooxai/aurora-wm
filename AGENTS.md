@@ -34,6 +34,8 @@ Physical iPad tests share the existing `/run/lock/meakmcp-ipad-gpu-test.lock` on
 - On a private X server, exercise each Settings tab's Search control. Test duplicate unit names across user and system scopes, changed service state and listening ports, disappeared records, and no-change browsing. Supply multiple Wi-Fi adapters and a padded SSID in the fixture, then check the selected interface retains its exact name, address and SSID. Live service inspection uses read-only discovery.
 - Before a live WM update, enumerate the actual X sockets and owner of each WM. Snapshot window IDs, process start ticks, Files descendant groups and TTYs. Copy the existing binaries to independent rollback files with their metadata, then atomically rename the verified replacements into their canonical locations. A live WM uses `--restart-wm` under its session owner's display environment. Existing Files processes and shell jobs continue using their original executable mappings. Open a separate disposable Files window to verify the new binary.
 
+For Files media changes, verify the visible controls and seeking by pointer and touch. Check startup version dismissal at normal and narrow display sizes using the isolated session.
+
 ## Release workflow
 
 Use a dedicated release branch; run locked tests and architecture-specific release builds, package verified binaries with the installer, and publish a new immutable release tag with SHA-256 assets.

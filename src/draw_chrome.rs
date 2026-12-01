@@ -617,18 +617,13 @@ impl Aurora {
         let limit = self.dock_task_limit();
         for slot in 0..self.dock_button_count() {
             let x = self.topbar_tasks_x() + slot as i32 * TOPBAR_TASK_STRIDE;
-            let client = slot.checked_sub(1).filter(|i| *i < limit).and_then(|i| windows.get(i)).copied();
+            let client = windows.get(slot).copied().filter(|_| slot < limit);
             let active = client.is_some() && self.active_client == client;
             if active {
                 c.draw_round_rect(x, 4, TOPBAR_TASK_SIZE, TOPBAR_TASK_SIZE, 9,
                     Color::rgba(14, 23, 30, 245));
             }
-            if slot == 0 {
-                if self.files_client_is_active() {
-                    c.draw_round_rect(x, 4, TOPBAR_TASK_SIZE, TOPBAR_TASK_SIZE, 9, Color::rgb(0, 0, 0));
-                }
-                draw_folder_icon(c, x + 16, 20, MINT_LIGHT);
-            } else if slot == limit + 1 && windows.len() > limit {
+            if slot == limit && windows.len() > limit {
                 for offset in [9,16,23] { c.draw_circle(x + offset, 20, 2, MINT_LIGHT); }
             } else if let Some(window) = client {
                 if !self.paint_window_icon(c, window, x + 4, 8, 24) {

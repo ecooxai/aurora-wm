@@ -1,6 +1,11 @@
 use crate::{model::Aurora, canvas::{Canvas, Color, measure_text}, wm_extras::format_shortcut, AnyResult, INK, MUTED, MINT_DARK};
 use std::time::{Duration, Instant};
-use x11rb::protocol::xproto::*;
+use x11rb::connection::Connection;
+use x11rb::protocol::{shape, xproto::*};
+
+const STARTUP_VERSION: &str = concat!("Aurora WM v", env!("CARGO_PKG_VERSION"));
+const BADGE_HEIGHT: u16 = 44;
+const BADGE_TEXT_SIZE: f32 = 18.0;
 use x11rb::wrapper::ConnectionExt as _;
 
 #[derive(Default)]
@@ -63,6 +68,57 @@ impl Aurora {
         Ok(false)
     }
 
+    fn badge_size(&self) -> (u16, u16) {
+        let width = (measure_text(&self.bold, STARTUP_VERSION, BADGE_TEXT_SIZE) + 32) as u16;
+        (width.min(self.screen_width.max(1)), BADGE_HEIGHT.min(self.screen_height.max(1)))
+    }
+
+    pub(crate) fn position_startup_badge(&self) -> AnyResult<()> {
+        let (w, h) = self.badge_size();
+        self.conn.configure_window(self.ui.startup_badge, &ConfigureWindowAux::new()
+            .x(i32::from(self.screen_width.saturating_sub(w)) / 2)
+            .y(i32::from(self.screen_height.saturating_sub(h)) / 2)
+            .width(u32::from(w)).height(u32::from(h)).stack_mode(StackMode::ABOVE))?;
+        let outline = crate::draw_helpers::rounded_rect_shape_rects(0, 0, w, h, 12);
+        self.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING,
+            ClipOrdering::YX_BANDED, self.ui.startup_badge, 0, 0, &outline)?;
+        Ok(())
+    }
+
+    fn draw_badge(&self, canvas: &mut Canvas, x: i32, y: i32) {
+        let (w, h) = self.badge_size();
+        canvas.draw_round_rect(x, y, i32::from(w), i32::from(h), 12, Color::rgb(24, 39, 51));
+        canvas.draw_text_center(&self.bold, STARTUP_VERSION, x + i32::from(w) / 2,
+            y + (i32::from(h) - BADGE_TEXT_SIZE as i32) / 2, BADGE_TEXT_SIZE, Color::rgb(255, 255, 255));
+    }
+
+    pub(crate) fn redraw_startup_badge(&self) -> AnyResult<()> {
+        let (w, h) = self.badge_size();
+        let mut c = Canvas::new(w, h, Color::rgb(24, 39, 51));
+        self.draw_badge(&mut c, 0, 0);
+        self.upload_canvas(self.ui.startup_badge, &c)
+    }
+
+    pub(crate) fn show_startup_badge(&mut self) -> AnyResult<()> {
+        self.startup_badge_until = Some(Instant::now() + Duration::from_secs(3));
+        if self.shape_supported {
+            let win = self.ui.startup_badge;
+            self.position_startup_badge()?;
+            self.conn.shape_rectangles(shape::SO::SET, shape::SK::INPUT,
+                ClipOrdering::YX_BANDED, win, 0, 0, &[])?;
+            self.conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME,
+                AtomEnum::STRING, STARTUP_VERSION.as_bytes())?;
+            self.conn.map_window(win)?;
+            self.redraw_startup_badge()?;
+            if self.screen_asleep { self.raise_sleep_cover(); }
+        } else {
+            // Without input shapes, paint inside the existing welcome card.
+            self.redraw_welcome()?;
+        }
+        self.conn.flush()?;
+        Ok(())
+    }
+
     fn welcome_geometry(&self) -> (i32, i32, u16, u16) {
         let width = self.screen_width.saturating_sub(16).clamp(1, 442);
         let height = if width < 360 { 345 } else { 305 };
@@ -123,6 +179,10 @@ impl Aurora {
         let bottom = i32::from(h) - 42;
         c.draw_round_rect(i32::from(w) - 100, bottom, 80, 30, 8, Color::rgb(181, 237, 224));
         c.draw_text_center(&self.bold, "Got it", i32::from(w) - 60, bottom + 6, 13.0, INK);
+        if !self.shape_supported && self.startup_badge_until.is_some() {
+            let (bw, bh) = self.badge_size();
+            self.draw_badge(&mut c, (i32::from(w) - i32::from(bw)) / 2, (i32::from(h) - i32::from(bh)) / 2);
+        }
         self.upload_canvas(self.ui.welcome, &c)
     }
 

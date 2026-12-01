@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::canvas::{Canvas, Color, MINT_DARK};
 
-/// Height of the toolbar at the top of the image window.
-pub const IMG_TOP_BAR: i32 = 40;
+pub const IMG_TOP_BAR: i32 = crate::media_controls::CONTROL_H;
 /// Dark navy backdrop behind the image.
 pub const IMG_BACKDROP: Color = Color::rgb(21, 39, 66);
 
@@ -22,6 +21,9 @@ pub struct ImgState {
     /// True once the user zoomed manually (disables auto-refit on resize).
     pub user_zoomed: bool,
     pub menu_open: bool,
+    pub controls: bool,
+    pub press: Option<(i32, i32)>,
+    pub gesture: crate::media_controls::Gesture,
     /// Right-click context menu, anchored at (x, y).
     pub ctx_menu: Option<(i32, i32)>,
     pub crop_mode: bool,
@@ -46,6 +48,9 @@ impl ImgState {
             origin: (0.0, 0.0),
             user_zoomed: false,
             menu_open: false,
+            controls: true,
+            press: None,
+            gesture: Default::default(),
             ctx_menu: None,
             crop_mode: false,
             crop_drag: None,
@@ -54,21 +59,25 @@ impl ImgState {
         }
     }
 
-    /// Fit and center the image in the view area below the toolbar.
+    /// Fit and center the entire image in the unobstructed viewport.
     pub fn fit(&mut self, win_w: i32, win_h: i32) {
         let (iw, ih) = (self.img.width() as f32, self.img.height() as f32);
         let vw = win_w.max(1) as f32;
-        let vh = (win_h - IMG_TOP_BAR).max(1) as f32;
+        let vh = win_h.max(1) as f32;
         self.zoom = (vw / iw).min(vh / ih).min(1.0).max(0.001);
         let sw = iw * self.zoom;
         let sh = ih * self.zoom;
-        self.origin = ((vw - sw) / 2.0, IMG_TOP_BAR as f32 + (vh - sh) / 2.0);
+        self.origin = ((vw - sw) / 2.0, (vh - sh) / 2.0);
         self.user_zoomed = false;
     }
 
-    /// Zoom by `factor`, keeping the image point under (mx, my) fixed.
-    pub fn zoom_at(&mut self, mx: i32, my: i32, factor: f32) {
-        let new_zoom = (self.zoom * factor).clamp(0.02, 40.0);
+    pub fn step_at(&mut self, mx: i32, my: i32, direction: i32) {
+        let next=crate::media_controls::stepped(self.zoom,direction);
+        if next != self.zoom { self.zoom_at(mx,my,next); }
+    }
+
+    /// Keep the source point beneath the gesture center fixed.
+    pub fn zoom_at(&mut self, mx: i32, my: i32, new_zoom: f32) {
         let ratio = new_zoom / self.zoom;
         self.origin.0 = mx as f32 - (mx as f32 - self.origin.0) * ratio;
         self.origin.1 = my as f32 - (my as f32 - self.origin.1) * ratio;
@@ -85,7 +94,7 @@ impl ImgState {
     pub fn overflows(&self, win_w: i32, win_h: i32) -> bool {
         let sw = self.img.width() as f32 * self.zoom;
         let sh = self.img.height() as f32 * self.zoom;
-        sw > win_w as f32 || sh > (win_h - IMG_TOP_BAR) as f32
+        sw > win_w as f32 || sh > win_h as f32
     }
 
     pub fn rotate90(&mut self, win_w: i32, win_h: i32) {
@@ -133,7 +142,7 @@ impl ImgState {
     pub fn render(&self, c: &mut Canvas) {
         let w = i32::from(c.width);
         let h = i32::from(c.height);
-        c.draw_rect(0, IMG_TOP_BAR, w, h - IMG_TOP_BAR, IMG_BACKDROP);
+        c.draw_rect(0, 0, w, h, IMG_BACKDROP);
         if self.error.is_some() {
             return;
         }
@@ -143,7 +152,7 @@ impl ImgState {
         let col_map: Vec<i32> = (0..w)
             .map(|x| ((x as f32 - self.origin.0) / zoom).floor() as i32)
             .collect();
-        for y in IMG_TOP_BAR..h {
+        for y in 0..h {
             let sy = ((y as f32 - self.origin.1) / zoom).floor() as i32;
             if sy < 0 || sy >= ih {
                 continue;

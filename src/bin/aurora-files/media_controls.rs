@@ -1,0 +1,347 @@
+//! Input shared by image and video windows. Coordinates are logical pixels.
+use x11rb::connection::Connection;
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::Window;
+
+pub const CONTROL_H: i32 = 44;
+pub const CONTROL_W: i32 = CONTROL_H * 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Chrome {
+    Hide,
+    Menu,
+    Maximize,
+    Close,
+    Reveal,
+}
+pub fn chrome_hit(x: i32, y: i32, width: i32, visible: bool) -> Option<Chrome> {
+    if !(0..CONTROL_H).contains(&y) || !(0..width).contains(&x) {
+        return None;
+    }
+    let from_right = (width - 1 - x) / CONTROL_H;
+    if !visible {
+        return (from_right == 0).then_some(Chrome::Reveal);
+    }
+    [Chrome::Close, Chrome::Maximize, Chrome::Menu, Chrome::Hide]
+        .get(from_right as usize)
+        .copied()
+}
+pub fn draw_chrome(c: &mut super::Canvas, right: i32, visible: bool) {
+    use super::canvas::Color;
+    let count = if visible { 4 } else { 1 };
+    let fg = Color::rgb(243, 248, 251);
+    for i in 0..count {
+        let x = right - CONTROL_H * (i + 1);
+        let cx = x + CONTROL_H / 2;
+        c.draw_round_rect(
+            x + 3,
+            3,
+            CONTROL_H - 6,
+            CONTROL_H - 6,
+            12,
+            if visible && i == 0 {
+                Color::rgb(129, 53, 65)
+            } else {
+                Color::rgb(40, 61, 78)
+            },
+        );
+        if !visible {
+            for dx in [-6, 0, 6] {
+                c.draw_circle(cx + dx, 22, 2, fg);
+            }
+        } else {
+            match i {
+                0 => {
+                    c.draw_line(cx - 6, 16, cx + 6, 28, 2, fg);
+                    c.draw_line(cx + 6, 16, cx - 6, 28, 2, fg);
+                }
+                1 => {
+                    c.draw_rect(cx - 7, 15, 14, 2, fg);
+                    c.draw_rect(cx - 7, 27, 14, 2, fg);
+                    c.draw_rect(cx - 7, 15, 2, 14, fg);
+                    c.draw_rect(cx + 5, 15, 2, 14, fg);
+                }
+                2 => {
+                    for dy in [-5, 0, 5] {
+                        c.draw_rect(cx - 7, 21 + dy, 14, 2, fg);
+                    }
+                }
+                _ => {
+                    c.draw_line(cx - 6, 24, cx, 18, 2, fg);
+                    c.draw_line(cx, 18, cx + 6, 24, 2, fg);
+                }
+            }
+        }
+    }
+}
+
+pub fn viewer_hint<C: Connection>(conn: &C, window: Window) -> super::AnyResult<()> {
+    use x11rb::protocol::xproto::{ConnectionExt as _, PropMode};
+    use x11rb::wrapper::ConnectionExt as _;
+    let motif = conn.intern_atom(false, b"_MOTIF_WM_HINTS")?.reply()?.atom;
+    conn.change_property32(PropMode::REPLACE, window, motif, motif, &[2, 0, 0, 0, 0])?;
+    Ok(())
+}
+pub fn maximize<C: Connection>(conn: &C, root: Window, window: Window) -> super::AnyResult<()> {
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask};
+    let state = conn.intern_atom(false, b"_NET_WM_STATE")?.reply()?.atom;
+    let horiz = conn
+        .intern_atom(false, b"_NET_WM_STATE_MAXIMIZED_HORZ")?
+        .reply()?
+        .atom;
+    let vert = conn
+        .intern_atom(false, b"_NET_WM_STATE_MAXIMIZED_VERT")?
+        .reply()?
+        .atom;
+    let msg = ClientMessageEvent::new(32, window, state, [2, horiz, vert, 1, 0]);
+    conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+        msg,
+    )?;
+    conn.flush()?;
+    Ok(())
+}
+
+pub fn touch_sample(event: &x11rb::protocol::Event) -> Option<(Window, u8, u64, i32, i32, u32)> {
+    use x11rb::protocol::Event;
+    let (phase, ev) = match event {
+        Event::XinputTouchBegin(ev) => (0, ev),
+        Event::XinputTouchUpdate(ev) => (1, ev),
+        Event::XinputTouchEnd(ev) => (2, ev),
+        _ => return None,
+    };
+    let id = (u64::from(ev.sourceid) << 32) | u64::from(ev.detail);
+    Some((
+        ev.event,
+        phase,
+        id,
+        super::scale::lg(ev.event_x >> 16),
+        super::scale::lg(ev.event_y >> 16),
+        ev.time,
+    ))
+}
+
+pub fn select_touch<C: Connection>(conn: &C, window: Window) -> bool {
+    let enable = || -> super::AnyResult<()> {
+        let version = conn.xinput_xi_query_version(2, 2)?.reply()?;
+        if (version.major_version, version.minor_version) < (2, 2) {
+            return Err("XI2.2 unavailable".into());
+        }
+        conn.xinput_xi_select_events(
+            window,
+            &[xinput::EventMask {
+                deviceid: 1, // XIAllMasterDevices
+                mask: vec![
+                    xinput::XIEventMask::TOUCH_BEGIN
+                        | xinput::XIEventMask::TOUCH_UPDATE
+                        | xinput::XIEventMask::TOUCH_END,
+                ],
+            }],
+        )?
+        .check()?;
+        Ok(())
+    };
+    enable().is_ok()
+}
+
+pub fn stepped(scale: f32, direction: i32) -> f32 {
+    let units = scale * 10.0;
+    let step = if direction > 0 {
+        (units + 0.0001).floor() + 1.0
+    } else {
+        (units - 0.0001).ceil() - 1.0
+    };
+    let next = step.clamp(1.0, 400.0) / 10.0;
+    if (direction > 0 && next < scale) || (direction < 0 && next > scale) {
+        scale
+    } else {
+        next
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GestureAction {
+    None,
+    Tap(i32, i32),
+    Pan(i32, i32),
+    Zoom(i32, i32, f32),
+    Seek(i32, bool),
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Single { start: (i32, i32), moved: bool },
+    Seek,
+    Pinch { span: f32, scale: f32, applied: f32 },
+    Consumed,
+}
+#[derive(Default)]
+pub struct Gesture {
+    points: Vec<(u64, i32, i32)>,
+    mode: Option<Mode>,
+    last_touch: Option<(u32, i32, i32)>,
+}
+impl Gesture {
+    pub fn clear(&mut self) {
+        self.points.clear();
+        self.mode = None;
+    }
+
+    // Some X servers also send core mouse events for the primary contact.
+    pub fn duplicate(&self, time: u32, x: i32, y: i32) -> bool {
+        self.last_touch.is_some_and(|(t, tx, ty)| {
+            time.wrapping_sub(t) <= 35 && (x - tx).abs() <= 3 && (y - ty).abs() <= 3
+        })
+    }
+
+    fn pair(&self) -> (i32, i32, f32) {
+        let (_, ax, ay) = self.points[0];
+        let (_, bx, by) = self.points[1];
+        (
+            (ax + bx) / 2,
+            (ay + by) / 2,
+            ((ax - bx) as f32).hypot((ay - by) as f32),
+        )
+    }
+    pub fn begin(
+        &mut self,
+        id: u64,
+        x: i32,
+        y: i32,
+        time: u32,
+        scale: f32,
+        seek: bool,
+    ) -> GestureAction {
+        self.last_touch = Some((time, x, y));
+        if self.points.iter().any(|p| p.0 == id) {
+            return GestureAction::None;
+        }
+        self.points.push((id, x, y));
+        if self.points.len() == 1 {
+            self.mode = Some(if seek {
+                Mode::Seek
+            } else {
+                Mode::Single {
+                    start: (x, y),
+                    moved: false,
+                }
+            });
+            if seek {
+                return GestureAction::Seek(x, false);
+            }
+        } else if self.points.len() == 2 && matches!(self.mode, Some(Mode::Single { .. })) {
+            let span = self.pair().2;
+            self.mode = Some(Mode::Pinch {
+                span: span.max(1.0),
+                scale,
+                applied: scale,
+            });
+        } else if !matches!(self.mode, Some(Mode::Seek)) {
+            self.mode = Some(Mode::Consumed);
+        }
+        GestureAction::None
+    }
+    pub fn update(&mut self, id: u64, x: i32, y: i32, time: u32) -> GestureAction {
+        self.last_touch = Some((time, x, y));
+        let Some(i) = self.points.iter().position(|p| p.0 == id) else {
+            return GestureAction::None;
+        };
+        let (_, last_x, last_y) = self.points[i];
+        self.points[i] = (id, x, y);
+        match self.mode {
+            Some(Mode::Seek) if i == 0 => GestureAction::Seek(x, false),
+            Some(Mode::Single { start, moved }) => {
+                if moved || (x - start.0).abs().max((y - start.1).abs()) > 5 {
+                    self.mode = Some(Mode::Single { start, moved: true });
+                    GestureAction::Pan(x - last_x, y - last_y)
+                } else {
+                    GestureAction::None
+                }
+            }
+            Some(Mode::Pinch {
+                span,
+                scale,
+                applied,
+            }) if self.points.len() == 2 => {
+                let (cx, cy, dist) = self.pair();
+                let target = scale * dist / span;
+                let next = (target * 10.0).round().clamp(1.0, 400.0) / 10.0;
+                if (dist - span).abs() >= 3.0
+                    && (target - applied).abs() >= 0.06
+                    && (target - applied).signum() == (next - applied).signum()
+                    && next != applied
+                {
+                    self.mode = Some(Mode::Pinch {
+                        span,
+                        scale,
+                        applied: next,
+                    });
+                    GestureAction::Zoom(cx, cy, next)
+                } else {
+                    GestureAction::None
+                }
+            }
+            _ => GestureAction::None,
+        }
+    }
+    pub fn end(&mut self, id: u64, x: i32, y: i32, time: u32) -> GestureAction {
+        self.last_touch = Some((time, x, y));
+        let Some(i) = self.points.iter().position(|p| p.0 == id) else {
+            return GestureAction::None;
+        };
+        let action = match self.mode {
+            Some(Mode::Seek) if i == 0 => GestureAction::Seek(x, true),
+            Some(Mode::Single {
+                start,
+                moved: false,
+            }) if (x - start.0).abs().max((y - start.1).abs()) <= 5 => GestureAction::Tap(x, y),
+            _ => GestureAction::None,
+        };
+        let keep_seek = matches!(self.mode, Some(Mode::Seek)) && i != 0;
+        self.points.remove(i);
+        if self.points.is_empty() {
+            self.mode = None;
+        } else if !keep_seek {
+            self.mode = Some(Mode::Consumed);
+        }
+        action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wheel_steps_and_fractional_fit() {
+        assert_eq!(stepped(0.431, 1), 0.5);
+        assert_eq!(stepped(0.431, -1), 0.4);
+        assert_eq!(stepped(0.7, -1), 0.6);
+        assert_eq!(stepped(0.03, 1), 0.1);
+        assert_eq!(stepped(0.03, -1), 0.03);
+        assert_eq!(stepped(43.0, 1), 43.0);
+    }
+    #[test]
+    fn pinch_is_stepped_and_never_becomes_a_tap() {
+        let mut g = Gesture::default();
+        g.begin(1, 0, 0, 1, 1.0, false);
+        g.begin(2, 100, 0, 2, 1.0, false);
+        assert_eq!(g.update(2, 107, 0, 3), GestureAction::Zoom(53, 0, 1.1));
+        assert_eq!(g.update(2, 105, 0, 4), GestureAction::None);
+        assert_eq!(g.end(2, 105, 0, 5), GestureAction::None);
+        assert_eq!(g.end(1, 0, 0, 6), GestureAction::None);
+    }
+    #[test]
+    fn secondary_contact_does_not_take_over_a_seek() {
+        let mut g = Gesture::default();
+        assert_eq!(
+            g.begin(8, 20, 0, 1, 1.0, true),
+            GestureAction::Seek(20, false)
+        );
+        g.begin(9, 33, 0, 2, 1.0, false);
+        assert_eq!(g.update(9, 50, 0, 3), GestureAction::None);
+        assert_eq!(g.end(8, 73, 0, 4), GestureAction::Seek(73, true));
+        assert_eq!(g.end(9, 50, 0, 5), GestureAction::None);
+    }
+}

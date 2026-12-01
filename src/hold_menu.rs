@@ -133,14 +133,12 @@ impl Aurora {
             return None;
         }
         let slot = (relative / TOPBAR_TASK_STRIDE) as usize;
-        // Slot 0 is the Files launcher; slot n maps to task n-1.
-        if slot == 0
-            || slot - 1 >= self.dock_task_limit()
+        if slot >= self.dock_task_limit()
             || relative % TOPBAR_TASK_STRIDE >= TOPBAR_TASK_SIZE
         {
             return None;
         }
-        self.task_client_windows().get(slot - 1).copied()
+        self.task_client_windows().get(slot).copied()
     }
 
     fn dock_task_at(&self, x: i32, y: i32) -> Option<Window> {

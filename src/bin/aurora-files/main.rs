@@ -13,6 +13,10 @@ mod scale;
 mod canvas;
 mod fsmodel;
 mod imgwin;
+mod media_controls;
+mod video_backend;
+mod video_surface;
+mod video_ui;
 mod term;
 mod places;
 mod terminal_clipboard;
@@ -86,6 +90,28 @@ const IMG_MENU_ITEMS: [&str; 8] = [
     "Crop",
     "Copy image",
 ];
+/// Keep all eight actions reachable even on the compact single-click preview.
+struct ImageMenuLayout { x:i32, y:i32, width:i32, cell_w:i32, row_h:i32, columns:i32, rows:i32 }
+impl ImageMenuLayout {
+    fn new(w:i32,h:i32)->Self {
+        let y=IMG_TOP_BAR;
+        let available=(h-y-4).max(1);
+        let columns=if available<8*44 && w>=260 {2} else {1};
+        let rows=8 / columns;
+        let cell_w=((w-8)/columns).clamp(1,190);
+        let row_h=(available/rows).clamp(1,44);
+        let width=cell_w*columns;
+        Self { x:(w-width-4).max(0),y,width,cell_w,row_h,columns,rows }
+    }
+    fn item(&self,x:i32,y:i32)->Option<usize> {
+        if !(self.x..self.x+self.width).contains(&x) || !(self.y..self.y+self.row_h*self.rows).contains(&y) {return None;}
+        Some((((y-self.y)/self.row_h)*self.columns+(x-self.x)/self.cell_w) as usize)
+    }
+    fn origin(&self,item:usize)->(i32,i32) {
+        (self.x+(item as i32%self.columns)*self.cell_w,self.y+(item as i32/self.columns)*self.row_h)
+    }
+}
+
 /// Options in the image window's right-click context menu.
 const IMG_CTX_ITEMS: [&str; 3] = ["Copy image", "Copy path", "Reset zoom"];
 
@@ -260,6 +286,7 @@ struct App {
     window: Window,
     media_embed: Window,
     media_player: Option<MediaView>,
+    video_win: Option<video_ui::VideoWindow>,
     gc: Gcontext,
     depth: u8,
     width: u16,
@@ -300,6 +327,7 @@ struct App {
     last_workspace_check: Instant,
     viewer_only: bool,
     close_at: Option<Instant>,
+    startup_until: Option<Instant>,
 
     terminal_mode: TerminalMode,
     divider_drag: Option<i32>,
@@ -564,6 +592,7 @@ fn run(args: &[String]) -> AnyResult<()> {
     let picker_service = args.iter().any(|a| a == "--picker-service");
     let picker_mode = picker_options.is_some() || picker_service;
     let viewer_only = args.iter().any(|arg| arg == "--image-viewer");
+    let direct_kind = args.iter().find(|a| !a.starts_with("--")).map(|a| file_kind_for(Path::new(a)));
     let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
     let (conn, screen_num) = RustConnection::connect(None)?;
     // HiDPI, GTK convention: GDK_SCALE (1, 2 or 3; GTK's default is 1) is the
@@ -584,9 +613,8 @@ fn run(args: &[String]) -> AnyResult<()> {
         .clamp(540, 750)
         .min(screen.width_in_pixels.saturating_sub(24));
     let width = if picker_mode { 760.min(screen.width_in_pixels.saturating_sub(24)) } else { compact_size };
-    let height = (screen.height_in_pixels * 4 / 5)
-        .max(360)
-        .min(screen.height_in_pixels.saturating_sub(40));
+    let height = if picker_mode { (screen.height_in_pixels * 4 / 5).max(360) } else { 500 }
+        .min(screen.height_in_pixels.saturating_sub(40)).max(1);
     conn.create_window(
         screen.root_depth,
         window,
@@ -606,6 +634,7 @@ fn run(args: &[String]) -> AnyResult<()> {
                     | EventMask::BUTTON_RELEASE
                     | EventMask::POINTER_MOTION
                     | EventMask::KEY_PRESS
+                    | EventMask::FOCUS_CHANGE
                     | EventMask::STRUCTURE_NOTIFY,
             ),
     )?;
@@ -628,6 +657,9 @@ fn run(args: &[String]) -> AnyResult<()> {
         AtomEnum::STRING,
         if picker_mode { b"aurora-picker\0Aurora Picker\0" as &[u8] } else { b"aurora-files\0Aurora Files\0" },
     )?;
+    if viewer_only && matches!(direct_kind,Some(FileKind::Image | FileKind::Video)) {
+        media_controls::viewer_hint(&*conn,window)?;
+    }
     let wm_protocols = conn.intern_atom(false, b"WM_PROTOCOLS")?.reply()?.atom;
     let wm_delete = conn.intern_atom(false, b"WM_DELETE_WINDOW")?.reply()?.atom;
     let current_desktop_atom = conn
@@ -721,6 +753,7 @@ fn run(args: &[String]) -> AnyResult<()> {
         window,
         media_embed,
         media_player: None,
+        video_win: None,
         gc,
         depth: screen.root_depth,
         width,
@@ -763,7 +796,9 @@ fn run(args: &[String]) -> AnyResult<()> {
         current_workspace,
         last_workspace_check: Instant::now(),
         viewer_only,
-        close_at: viewer_only.then(|| Instant::now() + Duration::from_secs(60)),
+        // The WM's transient screenshot action explicitly requests a one-minute viewer.
+        close_at: (viewer_only && direct_kind == Some(FileKind::Image)).then(|| Instant::now() + Duration::from_secs(60)),
+        startup_until: None,
         terminal_mode: if !viewer_only && !picker_mode && args.iter().any(|s| s == "--terminal") {
             TerminalMode::Expanded
         } else { TerminalMode::Hidden },
@@ -1321,9 +1356,25 @@ impl App {
     fn open_file_by_path(&mut self, path: &Path) {
         let (_, _, cw, ch) = self.content_rect();
         let kind = file_kind_for(path);
+        if kind == FileKind::Video {
+            self.viewer_close();
+            if let Err(error) = self.open_video_window(path) {
+                self.status = format!("Video: {error}");
+            }
+            return;
+        }
+        if self.viewer_only && kind == FileKind::Image {
+            let mut state = ImgState::open(path);
+            state.fit(i32::from(self.width),i32::from(self.height));
+            media_controls::select_touch(&*self.conn,self.window);
+            self.img_win = Some(ImgWin { window: self.window, gc: self.gc, width: self.width,
+                height: self.height, maximized: false, compact: false, state, dirty: true });
+            return;
+        }
         if !self.viewer_only {
             match kind {
-                FileKind::Audio | FileKind::Video => {
+                FileKind::Audio => {
+                    self.close_video_window();
                     // Keep browsing while a separate, square player runs beside Files.
                     self.viewer_close();
                     self.media_player.take();
@@ -1545,6 +1596,7 @@ impl App {
             return;
         }
         if let Some(old) = self.txt_win.take() {
+            media_controls::select_touch(&*self.conn,old.window);
             let _ = self.conn.change_property8(
                 PropMode::REPLACE,
                 old.window,
@@ -1613,6 +1665,7 @@ impl App {
                         | EventMask::BUTTON_RELEASE
                         | EventMask::POINTER_MOTION
                         | EventMask::KEY_PRESS
+                        | EventMask::FOCUS_CHANGE
                         | EventMask::STRUCTURE_NOTIFY,
                 ),
         )?;
@@ -1640,6 +1693,8 @@ impl App {
         let gc = self.conn.generate_id()?;
         self.conn
             .create_gc(gc, window, &CreateGCAux::new().graphics_exposures(0))?;
+        media_controls::viewer_hint(&*self.conn,window)?;
+        media_controls::select_touch(&*self.conn,window);
         self.conn.map_window(window)?;
         self.conn.flush()?;
         state.fit(i32::from(w), i32::from(h));
@@ -1657,6 +1712,8 @@ impl App {
 
     fn close_image_window(&mut self) {
         if let Some(win) = self.img_win.take() {
+            if self.file_drag.as_ref().is_some_and(|d| d.src_win == win.window) { self.file_drag=None; }
+            if self.viewer_only && win.window == self.window { self.picker_done = true; return; }
             let _ = self.conn.destroy_window(win.window);
             let _ = self.conn.free_gc(win.gc);
             let _ = self.conn.flush();
@@ -1664,40 +1721,9 @@ impl App {
     }
 
     fn toggle_img_maximize(&mut self) -> AnyResult<()> {
-        if self.img_win.is_none() {
-            return Ok(());
+        if let Some(win) = &self.img_win {
+            media_controls::maximize(&*self.conn,self.root,win.window)?;
         }
-        let restore = if self.img_win.as_ref().is_some_and(|win| win.compact) {
-            self.side_window_geometry()?
-        } else {
-            self.side_window_normal_geometry()?
-        };
-        let target = self.side_window_max_geometry();
-        let Some(win) = self.img_win.as_mut() else {
-            return Ok(());
-        };
-        let aux = if win.maximized {
-            // Restore: back to the default spot beside the file list.
-            win.maximized = false;
-            ConfigureWindowAux::new()
-                .x(i32::from(restore.0))
-                .y(i32::from(restore.1))
-                .width(u32::from(restore.2))
-                .height(u32::from(restore.3))
-        } else {
-            // Maximize: grow to 80% of the screen, centered below the top bar.
-            win.maximized = true;
-            ConfigureWindowAux::new()
-                .x(target.0)
-                .y(target.1)
-                .width(target.2)
-                .height(target.3)
-        };
-        self.conn.configure_window(win.window, &aux)?;
-        // Refit once the new size arrives via ConfigureNotify.
-        win.state.user_zoomed = false;
-        win.dirty = true;
-        self.conn.flush()?;
         Ok(())
     }
 
@@ -1727,8 +1753,8 @@ impl App {
             return;
         };
         match row {
-            0 => win.state.zoom_at(w / 2, (IMG_TOP_BAR + h) / 2, 1.25),
-            1 => win.state.zoom_at(w / 2, (IMG_TOP_BAR + h) / 2, 0.8),
+            0 => win.state.step_at(w / 2, h / 2, 1),
+            1 => win.state.step_at(w / 2, h / 2, -1),
             2 => win.state.fit(w, h),
             3 => win.state.rotate90(w, h),
             4 => win.state.flip_horizontal(),
@@ -1792,40 +1818,36 @@ impl App {
             if let Some(win) = self.img_win.as_mut() {
                 win.state.menu_open = false;
             }
-            let gx = w - 196;
-            let gy = IMG_TOP_BAR + 4;
-            let gh = IMG_MENU_ITEMS.len() as i32 * 28 + 10;
-            if button == 1 && x >= gx && x < gx + 188 && y >= gy && y < gy + gh {
-                let row = ((y - gy - 5) / 28).clamp(0, IMG_MENU_ITEMS.len() as i32 - 1);
-                self.img_menu_action(row as usize, w, h);
-            }
-            return;
-        }
-        // Toolbar buttons: [menu] [max] [close] at the top right.
-        if y < IMG_TOP_BAR {
-            if button != 1 {
-                return;
-            }
-            if x >= w - 36 && x < w - 8 {
-                self.close_image_window();
-            } else if x >= w - 70 && x < w - 42 {
-                let _ = self.toggle_img_maximize();
-            } else if x >= w - 104 && x < w - 76 {
-                if let Some(win) = self.img_win.as_mut() {
-                    win.state.menu_open = true;
+            if button == 1 {
+                if let Some(row) = ImageMenuLayout::new(w,h).item(x,y) {
+                    self.img_menu_action(row,w,h);
                 }
             }
             return;
+        }
+        if button == 1 {
+            use media_controls::Chrome::*;
+            let win = self.img_win.as_mut().unwrap();
+            if let Some(control) = media_controls::chrome_hit(x,y,w,win.state.controls) {
+                match control {
+                    Close => self.close_image_window(),
+                    Maximize => { let _ = self.toggle_img_maximize(); }
+                    Menu => win.state.menu_open = true,
+                    Hide | Reveal => win.state.controls = !win.state.controls,
+                }
+                return;
+            }
         }
         // Image area.
         let Some(win) = self.img_win.as_mut() else {
             return;
         };
         match button {
-            4 => win.state.zoom_at(x, y, 1.15),
-            5 => win.state.zoom_at(x, y, 1.0 / 1.15),
+            4 => win.state.step_at(x, y, 1),
+            5 => win.state.step_at(x, y, -1),
             3 => win.state.ctx_menu = Some((x, y)),
             1 => {
+                if !crop_mode { win.state.press = Some((x,y)); }
                 if crop_mode {
                     win.state.crop_drag = Some((x, y, x, y));
                 } else if win.state.overflows(w, h) {
@@ -1851,11 +1873,75 @@ impl App {
         }
     }
 
+    fn handle_image_touch(&mut self, event: &Event) -> bool {
+        use media_controls::GestureAction::*;
+        let Some(win) = &mut self.img_win else { return false; };
+        let canceled = match event {
+            Event::UnmapNotify(ev) => ev.window == win.window,
+            Event::FocusOut(ev) => ev.event == win.window,
+            _ => false,
+        };
+        if canceled {
+            win.state.gesture.clear(); win.state.press = Option::None;
+            win.state.panning = Option::None; win.state.crop_drag = Option::None;
+            if self.file_drag.as_ref().is_some_and(|d| d.src_win == win.window && !d.started) {
+                self.file_drag = Option::None;
+            }
+        }
+        let core = match event {
+            Event::ButtonPress(ev) | Event::ButtonRelease(ev) if ev.detail == 1 => Some((ev.event,ev.event_x,ev.event_y,ev.time)),
+            Event::MotionNotify(ev) => Some((ev.event,ev.event_x,ev.event_y,ev.time)),
+            _ => Option::None,
+        };
+        if core.is_some_and(|(id,x,y,t)| id == win.window && win.state.gesture.duplicate(t,i32::from(x),i32::from(y))) {
+            return true;
+        }
+        let Some((window,phase,id,x,y,time)) = media_controls::touch_sample(event) else { return false; };
+        if win.window != window { return false; }
+        if phase == 0 {
+            win.state.press = Option::None;
+            win.state.panning = Option::None;
+        }
+        let action = match phase {
+            0 => win.state.gesture.begin(id,x,y,time,win.state.zoom,false),
+            1 => win.state.gesture.update(id,x,y,time),
+            _ => win.state.gesture.end(id,x,y,time),
+        };
+        match action {
+            Zoom(cx,cy,scale) => {
+                win.state.press = Option::None;
+                win.state.crop_drag = Option::None;
+                win.state.zoom_at(cx,cy,scale);
+            }
+            Pan(dx,dy) if win.state.crop_mode => {
+                let (sx,sy,_,_) = win.state.crop_drag.unwrap_or((x-dx,y-dy,x,y));
+                win.state.crop_drag = Some((sx,sy,x,y));
+            }
+            Pan(dx,dy) if win.state.overflows(i32::from(win.width),i32::from(win.height)) => win.state.pan(dx,dy),
+            Tap(tx,ty) => {
+                self.on_img_click(tx,ty,1);
+                if self.file_drag.as_ref().is_some_and(|d| d.src_win == window) { self.file_drag = Option::None; }
+                self.on_img_release();
+            }
+            _ => {}
+        }
+        if let Some(win) = &mut self.img_win {
+            if phase == 2 && win.state.crop_drag.is_some() {
+                win.state.apply_crop(i32::from(win.width),i32::from(win.height));
+            }
+            win.dirty |= action != media_controls::GestureAction::None;
+        }
+        true
+    }
+
     /// Pointer motion inside the image window (crop rubber band / panning).
     fn on_img_motion(&mut self, x: i32, y: i32) {
         let Some(win) = self.img_win.as_mut() else {
             return;
         };
+        if win.state.press.is_some_and(|(sx,sy)| (x-sx).abs().max((y-sy).abs()) > 5) {
+            win.state.press = None;
+        }
         if let Some((sx, sy, _, _)) = win.state.crop_drag {
             win.state.crop_drag = Some((sx, sy, x, y));
             win.dirty = true;
@@ -1871,6 +1957,10 @@ impl App {
         let Some(win) = self.img_win.as_mut() else {
             return;
         };
+        if win.state.press.take().is_some() {
+            win.state.controls = !win.state.controls;
+            win.dirty = true;
+        }
         if win.state.crop_drag.is_some() {
             let (w, h) = (i32::from(win.width), i32::from(win.height));
             win.state.apply_crop(w, h);
@@ -1897,8 +1987,8 @@ impl App {
                         close = true;
                     }
                 }
-                0x2b | 0x3d => win.state.zoom_at(w / 2, (IMG_TOP_BAR + h) / 2, 1.25),
-                0x2d => win.state.zoom_at(w / 2, (IMG_TOP_BAR + h) / 2, 0.8),
+                0x2b | 0x3d => win.state.step_at(w / 2, h / 2, 1),
+                0x2d => win.state.step_at(w / 2, h / 2, -1),
                 0x72 => win.state.rotate90(w, h),
                 0x30 => win.state.fit(w, h),
                 _ => {}
@@ -1919,67 +2009,31 @@ impl App {
         let w = i32::from(win.width);
         let h = i32::from(win.height);
         win.state.render(&mut c);
-        // Toolbar
-        c.draw_rect(0, 0, w, IMG_TOP_BAR, Color::rgb(236, 245, 250));
-        c.draw_rect(0, IMG_TOP_BAR - 1, w, 1, Color::rgba(176, 198, 210, 120));
-        let name = win
-            .state
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let label = if let Some(err) = &win.state.error {
-            format!("{name}  -  {err}")
-        } else {
-            format!(
-                "{name}  -  {} x {} px  -  {}%",
-                win.state.img.width(),
-                win.state.img.height(),
-                (win.state.zoom * 100.0).round() as i32
-            )
-        };
-        c.draw_text(
-            &self.bold,
-            &compact(&label, ((w - 130) / 7).max(8) as usize),
-            14,
-            11,
-            13.0,
-            INK,
-        );
-        // Menu button (3 dots)
-        c.draw_round_rect(w - 104, 6, 28, 28, 9, CARD);
-        self.draw_more_icon(&mut c, w - 90, 20);
-        // Maximize button
-        c.draw_round_rect(w - 70, 6, 28, 28, 9, CARD);
-        c.draw_rect(w - 63, 13, 14, 2, MINT_DARK);
-        c.draw_rect(w - 63, 25, 14, 2, MINT_DARK);
-        c.draw_rect(w - 63, 13, 2, 14, MINT_DARK);
-        c.draw_rect(w - 51, 13, 2, 14, MINT_DARK);
-        // Close button
-        c.draw_round_rect(w - 36, 6, 28, 28, 14, Color::rgba(226, 92, 101, 220));
-        c.draw_line(w - 27, 15, w - 17, 25, 2, Color::rgb(255, 255, 255));
-        c.draw_line(w - 17, 15, w - 27, 25, 2, Color::rgb(255, 255, 255));
-        // Status chip at the bottom left.
-        if !win.state.status.is_empty() {
-            let chip_w = measure_text(&self.regular, &win.state.status, 11.0) + 22;
-            c.draw_round_rect(10, h - 34, chip_w, 24, 8, Color::rgba(250, 254, 255, 225));
-            c.draw_text(&self.regular, &win.state.status, 21, h - 30, 11.0, INK);
+        media_controls::draw_chrome(&mut c,w,win.state.controls);
+        if win.state.controls || win.state.error.is_some() {
+            let scale = if win.state.user_zoomed { format!("{}%", (win.state.zoom*100.0).round() as i32) } else { "Fit".into() };
+            let name = win.state.path.file_name().unwrap_or_default().to_string_lossy();
+            let label = if let Some(err) = &win.state.error { err.clone() } else if win.state.status.is_empty() {
+                format!("{scale}   ·   {name}")
+            } else { format!("{scale}   ·   {}",win.state.status) };
+            let label = compact(&label, ((w-42)/7).max(5) as usize);
+            let chip = measure_text(&self.regular,&label,12.0)+20;
+            c.draw_round_rect(8,h-37,chip,29,10,Color::rgb(40,61,78));
+            c.draw_text(&self.regular,&label,18,h-31,12.0,Color::rgb(245,250,255));
         }
         // Dropdown menu
         if win.state.menu_open {
-            let gx = w - 196;
-            let gy = IMG_TOP_BAR + 4;
-            let gh = IMG_MENU_ITEMS.len() as i32 * 28 + 10;
-            c.draw_round_rect(gx, gy, 188, gh, 10, Color::rgb(250, 254, 255));
-            c.draw_round_rect(gx, gy, 188, gh, 10, Color::rgba(176, 198, 210, 90));
-            for (idx, item) in IMG_MENU_ITEMS.iter().enumerate() {
-                let iy = gy + 5 + idx as i32 * 28;
-                if idx == 6 && win.state.crop_mode {
-                    c.draw_round_rect(gx + 5, iy, 178, 26, 7, Color::rgba(116, 213, 198, 92));
+            let menu=ImageMenuLayout::new(w,h);
+            c.draw_round_rect(menu.x,menu.y,menu.width,menu.rows*menu.row_h,10,Color::rgb(244,249,252));
+            for (i,item) in IMG_MENU_ITEMS.iter().enumerate() {
+                let (x,y)=menu.origin(i);
+                if i==6 && win.state.crop_mode {
+                    c.draw_round_rect(x+2,y+2,menu.cell_w-4,menu.row_h-4,7,Color::rgb(190,234,224));
                 }
-                c.draw_text(&self.regular, item, gx + 16, iy + 6, 13.0, INK);
+                c.draw_text(&self.regular,item,x+12,y+(menu.row_h-17)/2,13.0,INK);
             }
         }
+        if self.viewer_only { self.draw_version(&mut c); }
         // Right-click context menu
         if let Some((mx, my)) = win.state.ctx_menu {
             let (gx, gy, gw, gh) = img_ctx_geometry(mx, my, w, h);
@@ -1991,13 +2045,8 @@ impl App {
             }
         }
         let xi = Image::new(
-            c.pw,
-            c.ph,
-            ScanlinePad::Pad32,
-            self.depth,
-            BitsPerPixel::B32,
-            ImageOrder::LsbFirst,
-            Cow::Borrowed(&c.data),
+            c.pw, c.ph, ScanlinePad::Pad32, self.depth, BitsPerPixel::B32,
+            ImageOrder::LsbFirst, Cow::Borrowed(&c.data),
         )?;
         xi.put(&*self.conn, win.window, win.gc, 0, 0)?;
         Ok(())
@@ -2037,6 +2086,8 @@ impl App {
             return;
         }
         if let Some(old) = self.img_win.take() {
+            use x11rb::protocol::xinput::{self, ConnectionExt as _};
+            let _ = self.conn.xinput_xi_select_events(old.window,&[xinput::EventMask { deviceid: 1, mask: Vec::new() }]);
             let _ = self.conn.change_property8(
                 PropMode::REPLACE,
                 old.window,
@@ -2107,6 +2158,7 @@ impl App {
                         | EventMask::BUTTON_RELEASE
                         | EventMask::POINTER_MOTION
                         | EventMask::KEY_PRESS
+                        | EventMask::FOCUS_CHANGE
                         | EventMask::STRUCTURE_NOTIFY,
                 ),
         )?;
@@ -2134,6 +2186,7 @@ impl App {
         let gc = self.conn.generate_id()?;
         self.conn
             .create_gc(gc, window, &CreateGCAux::new().graphics_exposures(0))?;
+        media_controls::viewer_hint(&*self.conn,window)?;
         self.conn.map_window(window)?;
         self.conn.flush()?;
         Ok(TxtWin {
@@ -2448,13 +2501,8 @@ impl App {
             c.draw_text(&self.regular, &text.status, 21, h - 30, 11.0, INK);
         }
         let xi = Image::new(
-            c.pw,
-            c.ph,
-            ScanlinePad::Pad32,
-            self.depth,
-            BitsPerPixel::B32,
-            ImageOrder::LsbFirst,
-            Cow::Borrowed(&c.data),
+            c.pw, c.ph, ScanlinePad::Pad32, self.depth, BitsPerPixel::B32,
+            ImageOrder::LsbFirst, Cow::Borrowed(&c.data),
         )?;
         xi.put(&*self.conn, win.window, win.gc, 0, 0)?;
         Ok(())
@@ -2497,6 +2545,9 @@ impl App {
     // ------------------------------------------------------------ event loop
 
     fn event_loop(&mut self) -> AnyResult<()> {
+        if !self.picker_service && self.picker.is_none() {
+            self.startup_until = Some(Instant::now() + Duration::from_secs(3));
+        }
         let mut last_draw = Instant::now();
         let mut needs_draw = true;
         let mut terminal_dirty = false;
@@ -2505,6 +2556,11 @@ impl App {
         let mut last_label_check = Instant::now();
         loop {
             if self.picker_done { return Ok(()); }
+            if self.startup_until.is_some_and(|deadline| Instant::now() >= deadline) {
+                self.startup_until = None;
+                if self.viewer_only { if let Some(win) = &mut self.img_win { win.dirty = true; } }
+                needs_draw = true;
+            }
             if self.close_at.is_some_and(|close_at| Instant::now() >= close_at) {
                 self.viewer_close();
                 return Ok(());
@@ -2516,6 +2572,7 @@ impl App {
                 event_count += 1;
                 let img_window = self.img_win.as_ref().map(|w| w.window);
                 let txt_window = self.txt_win.as_ref().map(|w| w.window);
+                if self.handle_video_event(&event)? || self.handle_image_touch(&event) { continue; }
                 match event {
                     Event::Expose(ev) if ev.count == 0 => {
                         if Some(ev.window) == img_window {
@@ -2535,6 +2592,7 @@ impl App {
                             if ev.width != win.width || ev.height != win.height {
                                 win.width = ev.width;
                                 win.height = ev.height;
+                                if self.viewer_only { self.width = ev.width; self.height = ev.height; }
                                 if !win.state.user_zoomed {
                                     win.state
                                         .fit(i32::from(ev.width), i32::from(ev.height));
@@ -2604,7 +2662,10 @@ impl App {
                                 PendingOpen::Open(idx) => self.open_entry(idx),
                             }
                         }
-                        self.on_img_release();
+                        if Some(ev.event) == img_window && ev.detail == 1 {
+                            if drag_started { if let Some(win) = &mut self.img_win { win.state.press = None; } }
+                            self.on_img_release();
+                        }
                         self.divider_drag = None;
                         self.terminal_release(i32::from(ev.event_x), i32::from(ev.event_y), ev.detail, u16::from(ev.state));
                         if ev.detail == 1 {
@@ -2711,6 +2772,7 @@ impl App {
                 std::thread::sleep(Duration::from_millis(75));
                 continue;
             }
+            self.poll_video()?;
             let visible = self.terminal_mode != TerminalMode::Hidden;
             if visible {
                 if let Some(tab) = self.tabs.get_mut(self.active_tab) { terminal_dirty |= tab.poll(); }
@@ -2737,6 +2799,7 @@ impl App {
                 needs_draw = true;
             }
             if self.media_player.as_mut().is_some_and(|view| view.finished()) {
+                if self.viewer_only { return Ok(()); }
                 needs_draw = true;
                 if let Some(view) = self.media_player.take() {
                     if let Some(error) = view.error.as_ref() {
@@ -3249,11 +3312,24 @@ impl App {
 
     // ------------------------------------------------------------ drawing
 
+    fn draw_version(&self, c: &mut Canvas) {
+        if self.startup_until.is_some_and(|until| Instant::now() < until) {
+            let version = concat!("v", env!("CARGO_PKG_VERSION"));
+            let x = i32::from(c.width) / 2;
+            let y = i32::from(c.height) / 2;
+            let width = measure_text(&self.bold, version, 18.0) + 40;
+            c.draw_round_rect(x - width / 2, y - 22, width, 44, 16, Color::rgb(32, 53, 69));
+            c.draw_text_center(&self.bold, version, x, y - 11, 18.0, Color::rgb(255,255,255));
+        }
+    }
+
     fn draw(&mut self) -> AnyResult<()> {
+        if self.viewer_only && (self.img_win.is_some() || self.video_win.is_some()) { return Ok(()); }
         let mut c = Canvas::new(self.width, self.height, PAPER);
         if self.viewer_only {
             self.draw_viewer(&mut c);
             self.draw_image_menu(&mut c);
+            self.draw_version(&mut c);
             self.upload(&c)?;
             return Ok(());
         }
@@ -3270,6 +3346,7 @@ impl App {
         self.draw_image_menu(&mut c);
         self.draw_picker_footer(&mut c);
         self.draw_edit_prompt(&mut c);
+        self.draw_version(&mut c);
         self.upload(&c)?;
         Ok(())
     }
@@ -4114,16 +4191,16 @@ impl App {
                     };
                 }
             }
-            1 => self.zoom_image(1.25),
-            2 => self.zoom_image(0.8),
+            1 => self.zoom_image(1),
+            2 => self.zoom_image(-1),
             _ => self.zoom_image_to(1.0),
         }
         true
     }
 
-    fn zoom_image(&mut self, factor: f32) {
+    fn zoom_image(&mut self, direction: i32) {
         if let Some(Viewer::Image(img)) = &self.viewer {
-            let z = (img.zoom * factor).clamp(0.1, 12.0);
+            let z = media_controls::stepped(img.zoom, direction).min(12.0);
             self.zoom_image_to(z);
         }
     }

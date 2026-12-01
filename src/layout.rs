@@ -170,6 +170,9 @@ impl Aurora {
                     .height(u32::from(media.3)),
             )?;
         }
+        if self.startup_badge_until.is_some() && self.shape_supported {
+            self.position_startup_badge()?;
+        }
         self.redraw_everything()?;
         Ok(())
     }
@@ -255,6 +258,9 @@ impl Aurora {
     }
 
     pub(crate) fn raise_chrome(&self) -> AnyResult<()> {
+        if self.startup_badge_until.is_some() && self.shape_supported && !self.screen_asleep {
+            self.conn.configure_window(self.ui.startup_badge, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+        }
         let fullscreen = self.front_fullscreen();
         for (window, above) in [(self.ui.dock, fullscreen.is_none()), (self.ui.topbar, self.topbar_revealed())] {
             let stack = if let Some((_, frame)) = fullscreen.filter(|_| !above) {
@@ -592,13 +598,12 @@ impl Aurora {
     }
 
     pub(crate) fn dock_is_merged(&self) -> bool {
-        // Keep the saved preference; fall back when the folder and overflow
-        // cannot fit beside the workspaces and clock.
+        // Keep space for a task and the overflow menu beside the workspaces and clock.
         self.settings.dock_in_topbar && self.topbar_task_capacity() >= 2
     }
 
     pub(crate) fn dock_pinned_count(&self) -> usize {
-        if self.dock_is_merged() { 1 } else { 3 }
+        if self.dock_is_merged() { 0 } else { 3 }
     }
 
     pub(crate) fn topbar_tasks_x(&self) -> i32 {
@@ -655,11 +660,14 @@ impl Aurora {
     }
 
     pub(crate) fn task_client_windows(&self) -> Vec<Window> {
+        // Only the separate dock has a pinned Files launcher.
+        let merged = self.dock_is_merged();
         let mut windows = self
             .clients
             .iter()
             .filter_map(|(window, info)| {
-                (self.client_on_active_workspace(info) && !self.is_files_client(*window)).then_some(*window)
+                (self.client_on_active_workspace(info) && (merged || !self.is_files_client(*window)))
+                    .then_some(*window)
             })
             .collect::<Vec<_>>();
         windows.sort_unstable();
@@ -743,6 +751,7 @@ impl Aurora {
             || window == self.ui.dock_more_menu
             || window == self.ui.title_menu
             || window == self.ui.hold_menu
+            || window == self.ui.startup_badge
             || window == self.ui.welcome
             || window == self.ui.confirm_dialog
             || window == self.ui.tooltip

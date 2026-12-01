@@ -93,6 +93,14 @@ def main():
     info = dict(version=version, source_commit=revision,
                 source_url=f'https://github.com/ecooxai/aurora-wm/tree/{revision}',
                 target=target, minimum_glibc=minimum, binaries=audited,
+                optional_runtime={
+                    'embedded_video': {
+                        'application': 'aurora-files',
+                        'programs': ['ffmpeg', 'ffprobe'],
+                        'video': 'rawvideo output, fps and scale filters',
+                        'audio': 'PulseAudio-compatible server or ALSA output when available',
+                    },
+                },
                 rustc=command('rustc', '-V'), cargo=command('cargo', '-V'),
                 verification=receipts)
     (stage / 'BUILD_INFO.json').write_text(json.dumps(info, indent=2) + '\n')
@@ -110,6 +118,15 @@ def main():
 - Dynamic loader: `{audited[0]['interpreter']}`.
 - Shared libraries used by these executables: {libraries}.
 - An existing compatible X11 desktop/server is required. `startxaurora` also uses the system `startx` and `xinit` tools.
+
+Aurora Files uses the system `ffmpeg` and `ffprobe` programs for embedded
+video. Install FFmpeg for this architecture with the desired media codecs,
+the fps and scale filters, and rawvideo output. FFmpeg 8.1.2 was tested
+directly. An available PulseAudio-compatible server or ALSA device enables
+audio when FFmpeg includes that output. If neither sink works, Files displays
+an audio status and continues showing video. File browsing and image viewing
+can run independently of FFmpeg. The viewer's menu includes **Open in external
+player**.
 
 {runtime}
 

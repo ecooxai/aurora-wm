@@ -62,6 +62,16 @@ use crate::textutil::*;
 use crate::procutil::*;
 use crate::files::*;
 
+/// Apply one work-area axis and retain its original geometry until restored.
+fn maximize_axis(on: bool, saved: &mut Option<(i16, u16)>, pos: &mut i16, len: &mut u16, work_area: (i16, u16)) {
+    if on {
+        saved.get_or_insert((*pos, *len));
+        (*pos, *len) = work_area;
+    } else if let Some(original) = saved.take() {
+        (*pos, *len) = original;
+    }
+}
+
 impl Aurora {
     pub(crate) fn configure_managed_client(
         &self,
@@ -495,6 +505,27 @@ impl Aurora {
             (x, y, width, height)
         };
         let frame = self.conn.generate_id()?;
+        let mut info = ClientInfo {
+            window,
+            frame,
+            workspace,
+            mapped: true,
+            x,
+            y,
+            width,
+            height,
+            titlebar,
+            restore_horizontal: None,
+            restore_vertical: None,
+            sticky,
+            fullscreen: false,
+            fs_saved: None,
+        };
+        let (horizontal, vertical) = self.initial_maximize_axes(window)?;
+        if horizontal || vertical {
+            self.apply_maximize_geometry(&mut info, horizontal, vertical);
+        }
+        let (x, y, width, height) = (info.x, info.y, info.width, info.height);
         let frame_aux = CreateWindowAux::new()
             .event_mask(
                 EventMask::EXPOSURE
@@ -567,25 +598,10 @@ impl Aurora {
             }
         }
 
-        let info = ClientInfo {
-            window,
-            frame,
-            workspace,
-            mapped: true,
-            x,
-            y,
-            width,
-            height,
-            titlebar,
-            saved: None,
-            sticky,
-            fullscreen: false,
-            fs_saved: None,
-        };
         self.apply_frame_shape(&info)?;
         self.clients.insert(window, info);
         self.send_synthetic_configure(&info)?;
-        if is_ffplay && !is_files_media {
+        if is_ffplay && !is_files_media && !horizontal && !vertical {
             self.schedule_window_nudge(window, width, height);
         }
         self.redraw_frame_titlebar(window)?;
@@ -631,47 +647,58 @@ impl Aurora {
     }
 
     pub(crate) fn toggle_maximize_client(&mut self, client: Window) -> AnyResult<()> {
-        let Some(mut info) = self.clients.get(&client).copied() else {
+        let Some(info) = self.clients.get(&client) else { return Ok(()); };
+        let on = info.restore_horizontal.is_none() || info.restore_vertical.is_none();
+        self.set_maximized(client, on, on)?;
+        self.focus_window(client)
+    }
+
+    pub(crate) fn set_maximized(&mut self, client: Window, horizontal: bool, vertical: bool) -> AnyResult<()> {
+        let Some(mut info) = self.clients.get(&client).copied() else { return Ok(()); };
+        if info.restore_horizontal.is_some() == horizontal && info.restore_vertical.is_some() == vertical {
             return Ok(());
-        };
-        if let Some((x, y, w, h)) = info.saved.take() {
-            info.x = x;
-            info.y = y;
-            info.width = w;
-            info.height = h;
-        } else {
-            info.saved = Some((info.x, info.y, info.width, info.height));
-            info.x = 8;
-            info.y = TOPBAR_HEIGHT as i16 + 6;
-            info.width = self.screen_width.saturating_sub(16);
-            info.height = self
-                .screen_height
-                .saturating_sub(TOPBAR_HEIGHT + DOCK_HEIGHT + self.titlebar_height(&info) + 18);
         }
-        let title_h = self.titlebar_height(&info);
-        self.conn.configure_window(
-            info.frame,
-            &ConfigureWindowAux::new()
-                .x(i32::from(info.x))
-                .y(i32::from(info.y))
-                .width(u32::from(info.width))
-                .height(u32::from(info.height + title_h))
-                .stack_mode(StackMode::ABOVE),
-        )?;
-        self.conn.configure_window(
-            info.window,
-            &ConfigureWindowAux::new()
-                .x(0)
-                .y(i32::from(title_h))
-                .width(u32::from(info.width))
-                .height(u32::from(info.height)),
-        )?;
-        self.apply_frame_shape(&info)?;
+        self.apply_maximize_geometry(&mut info, horizontal, vertical);
+        // Protocol state changes preserve focus, stacking and visibility.
+        if !info.fullscreen {
+            self.configure_managed_client(&info, None)?;
+        }
         self.clients.insert(client, info);
-        self.send_synthetic_configure(&info)?;
-        self.redraw_frame_titlebar(client)?;
-        self.focus_window(client)?;
+        self.publish_net_wm_state(&info)?;
+        if !info.fullscreen {
+            self.redraw_frame_titlebar(client)?;
+        }
         Ok(())
+    }
+
+    fn apply_maximize_geometry(&self, info: &mut ClientInfo, horizontal: bool, vertical: bool) {
+        // A maximize request received in fullscreen affects the underlying work-area geometry.
+        let (mut x, mut y, mut w, mut h, titlebar) = info.fs_saved
+            .unwrap_or((info.x, info.y, info.width, info.height, info.titlebar));
+        let title_h = if titlebar { TITLEBAR_HEIGHT } else { 0 };
+        let max_w = self.screen_width.saturating_sub(16).max(1);
+        let max_h = self.screen_height.saturating_sub(TOPBAR_HEIGHT + DOCK_HEIGHT + title_h + 18).max(1);
+        maximize_axis(horizontal, &mut info.restore_horizontal, &mut x, &mut w, (8, max_w));
+        maximize_axis(vertical, &mut info.restore_vertical, &mut y, &mut h, (TOPBAR_HEIGHT as i16 + 6, max_h));
+        if info.fullscreen {
+            info.fs_saved = Some((x, y, w, h, titlebar));
+        } else {
+            (info.x, info.y, info.width, info.height) = (x, y, w, h);
+        }
+    }
+
+    fn initial_maximize_axes(&self, window: Window) -> AnyResult<(bool, bool)> {
+        let prop = self.atom(b"_NET_WM_STATE")?;
+        let reply = self.conn.get_property(false, window, prop, AtomEnum::ATOM, 0, 128)?.reply()?;
+        let Some(states) = reply.value32() else { return Ok((false, false)); };
+        let horizontal = self.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ")?;
+        let vertical = self.atom(b"_NET_WM_STATE_MAXIMIZED_VERT")?;
+        let mut found = (false, false);
+        for state in states {
+            found.0 |= state == horizontal;
+            found.1 |= state == vertical;
+        }
+        Ok(found)
     }
 
     pub(crate) fn focus_window(&mut self, window: Window) -> AnyResult<()> {

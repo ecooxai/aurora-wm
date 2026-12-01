@@ -139,6 +139,7 @@ impl Aurora {
             title_menu: conn.generate_id()?,
             confirm_dialog: conn.generate_id()?,
             welcome: conn.generate_id()?,
+            startup_badge: conn.generate_id()?,
             tooltip: conn.generate_id()?,
         };
         let mut sampler = SystemSampler::new();
@@ -195,6 +196,7 @@ impl Aurora {
             audio_queue: Default::default(),
             panel_seat: None,
             welcome_visible: false,
+            startup_badge_until: None,
             fullscreen_gesture: Default::default(),
             sampler,
             metrics,
@@ -391,6 +393,15 @@ impl Aurora {
                 if self.settings_visible && self.settings.tab == SettingsTab::Display {
                     self.redraw_settings()?;
                 }
+            }
+            if self.startup_badge_until.is_some_and(|until| Instant::now() >= until) {
+                self.startup_badge_until = None;
+                if self.shape_supported {
+                    self.conn.unmap_window(self.ui.startup_badge)?;
+                } else if self.welcome_visible {
+                    self.redraw_welcome()?;
+                }
+                handled_event = true;
             }
             if self.poll_screen_recording()? { handled_event = true; }
             if self.poll_recording_button()? { handled_event = true; }
@@ -760,6 +771,9 @@ impl Aurora {
         if let Some(recording) = self.recording.as_ref() { timeout = timeout.min(recording.next_poll_delay()); }
         if let Some((_, until)) = self.recording_error_notice.as_ref() {
             timeout = timeout.min(until.saturating_duration_since(Instant::now()));
+        }
+        if let Some(at) = self.startup_badge_until {
+            timeout = timeout.min(at.saturating_duration_since(now));
         }
         if let Some(at) = self.fullscreen_gesture.visible_until {
             timeout = timeout.min(at.saturating_duration_since(now));

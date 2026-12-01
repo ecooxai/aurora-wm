@@ -271,7 +271,9 @@ impl Aurora {
             self.conn.flush()?;
             return Ok(());
         }
-        if ev.window == self.ui.welcome && self.welcome_visible {
+        if ev.window == self.ui.startup_badge && self.startup_badge_until.is_some() {
+            self.redraw_startup_badge()?;
+        } else if ev.window == self.ui.welcome && self.welcome_visible {
             self.redraw_welcome()?;
         } else if ev.window == self.ui.topbar {
             self.redraw_topbar()?;

@@ -376,6 +376,7 @@ fn run() -> AnyResult<()> {
     app.scan_existing_windows()?;
     app.redraw_everything()?;
     app.show_welcome()?;
+    app.show_startup_badge()?;
     app.run_loop()
 }
 

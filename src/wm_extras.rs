@@ -254,12 +254,14 @@ impl Aurora {
             PropMode::REPLACE, check, self.atom(b"_NET_WM_NAME")?,
             self.atom(b"UTF8_STRING")?, b"Aurora",
         )?;
-        let names: [&[u8]; 11] = [
+        let names: [&[u8]; 13] = [
             b"_NET_SUPPORTING_WM_CHECK",
             b"_NET_WM_NAME",
             b"_NET_SUPPORTED",
             b"_NET_WM_STATE",
             b"_NET_WM_STATE_FULLSCREEN",
+            b"_NET_WM_STATE_MAXIMIZED_HORZ",
+            b"_NET_WM_STATE_MAXIMIZED_VERT",
             b"_NET_WM_STATE_STICKY",
             b"_NET_ACTIVE_WINDOW",
             b"_NET_CURRENT_DESKTOP",
@@ -329,6 +331,12 @@ impl Aurora {
         if info.fullscreen {
             states.push(self.atom(b"_NET_WM_STATE_FULLSCREEN")?);
         }
+        if info.restore_horizontal.is_some() {
+            states.push(self.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ")?);
+        }
+        if info.restore_vertical.is_some() {
+            states.push(self.atom(b"_NET_WM_STATE_MAXIMIZED_VERT")?);
+        }
         if info.sticky {
             states.push(self.atom(b"_NET_WM_STATE_STICKY")?);
         }
@@ -355,7 +363,23 @@ impl Aurora {
             return Ok(true);
         };
         let data = ev.data.as_data32();
-        let action = data[0]; // 0 remove, 1 add, 2 toggle
+        let requested = |current: bool| match data[0] {
+            0 => false,
+            1 => true,
+            2 => !current,
+            _ => current,
+        };
+        let properties = &data[1..=2];
+        let max_horz = self.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ")?;
+        let max_vert = self.atom(b"_NET_WM_STATE_MAXIMIZED_VERT")?;
+        if properties.contains(&max_horz) || properties.contains(&max_vert) {
+            if let Some(info) = self.clients.get(&client) {
+                let h = info.restore_horizontal.is_some();
+                let v = info.restore_vertical.is_some();
+                self.set_maximized(client, if properties.contains(&max_horz) { requested(h) } else { h },
+                    if properties.contains(&max_vert) { requested(v) } else { v })?;
+            }
+        }
         let fullscreen_atom = self.atom(b"_NET_WM_STATE_FULLSCREEN")?;
         let sticky_atom = self.atom(b"_NET_WM_STATE_STICKY")?;
         for property in [data[1], data[2]] {
@@ -364,19 +388,11 @@ impl Aurora {
                     .clients
                     .get(&client)
                     .is_some_and(|info| info.fullscreen);
-                let target = match action {
-                    0 => false,
-                    1 => true,
-                    _ => !current,
-                };
+                let target = requested(current);
                 self.set_fullscreen(client, target)?;
             } else if property == sticky_atom {
                 let current = self.clients.get(&client).is_some_and(|info| info.sticky);
-                let target = match action {
-                    0 => false,
-                    1 => true,
-                    _ => !current,
-                };
+                let target = requested(current);
                 self.set_sticky(client, target)?;
             }
         }
@@ -1126,6 +1142,7 @@ impl Aurora {
             ),
             (self.ui.confirm_dialog, CONFIRM_W, CONFIRM_H),
             (self.ui.welcome, 1, 1),
+            (self.ui.startup_badge, 1, 1),
         ] {
             self.conn.create_window(
                 self.depth,
