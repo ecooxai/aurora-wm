@@ -6,7 +6,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -335,6 +335,7 @@ pub struct VideoDetails {
     /// Source dimensions after sample-aspect and display rotation correction.
     pub presentation: (u32, u32),
     pub file_size: Option<u64>,
+    pub format: String,
     pub video: StreamDetails,
     pub audio: Option<StreamDetails>,
 }
@@ -372,11 +373,70 @@ fn rational(value: &str, sep: char) -> Option<f64> {
     (r.is_finite() && r > 0.0).then_some(r)
 }
 
-fn parse_info(text: &str) -> Result<MediaInfo, String> {
+/// ffprobe reports several demuxer aliases for ISO base media and for
+/// Matroska/WebM. Use a known major brand when available, never a filename.
+fn container_format(name: Option<&str>, brand: Option<&str>) -> String {
+    match name.unwrap_or("") {
+        "" | "N/A" => "Unknown format".into(),
+        "matroska,webm" => "Matroska/WebM".into(),
+        name if name.split(',').any(|s| s == "mp4") => {
+            let brand = brand.unwrap_or("").trim().to_ascii_lowercase();
+            match brand.as_str() {
+                "qt" => "MOV",
+                "mjp2" | "mj2s" => "MJ2",
+                "m4a" => "M4A",
+                "m4v" => "M4V",
+                s if s.starts_with("3g2") => "3G2",
+                s if s.starts_with("3g") => "3GP",
+                s if s.starts_with("iso") || s.starts_with("mp4") || matches!(s, "avc1" | "dash" | "msnv") => "MP4",
+                _ => "MOV/MP4",
+            }.into()
+        }
+        other => other.replace(',', "/").to_ascii_uppercase(),
+    }
+}
+
+/// Read EBML header elements only. The two containers share FFmpeg's
+/// demuxer; the standardized DocType identifies even a renamed file.
+fn ebml_doctype(mut bytes: &[u8]) -> Option<&'static str> {
+    fn vint(bytes: &mut &[u8], id: bool) -> Option<u64> {
+        let n = bytes.first()?.leading_zeros() as usize + 1;
+        if n > if id { 4 } else { 8 } { return None; }
+        let (prefix, rest) = bytes.split_at_checked(n)?;
+        let mut value = u64::from(if id { prefix[0] } else { prefix[0] ^ (1 << (8 - n)) });
+        for &b in &prefix[1..] { value = (value << 8) | u64::from(b); }
+        *bytes = rest;
+        Some(value)
+    }
+    if vint(&mut bytes, true)? != 0x1a45dfa3 { return None; }
+    let header_size = usize::try_from(vint(&mut bytes, false)?).ok()?;
+    bytes = bytes.get(..header_size)?;
+    while !bytes.is_empty() {
+        let id = vint(&mut bytes, true)?;
+        let len = usize::try_from(vint(&mut bytes, false)?).ok()?;
+        let (value, rest) = bytes.split_at_checked(len)?;
+        if id == 0x4282 {
+            return match value { b"webm" => Some("WebM"), b"matroska" => Some("Matroska"), _ => None };
+        }
+        bytes = rest;
+    }
+    None
+}
+
+fn local_ebml_doctype(path: &Path) -> Option<&'static str> {
+    let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
+    if !file.metadata().ok()?.is_file() { return None; }
+    let mut header = Vec::new();
+    file.take(4096).read_to_end(&mut header).ok()?;
+    ebml_doctype(&header)
+}
+
+fn parse_info(text: &str, path: Option<&Path>) -> Result<MediaInfo, String> {
     let mut video = None;
     let mut video_duration = None;
     let mut audio = None;
     let mut file_size = None;
+    let mut format = container_format(None, None);
     let mut duration = None;
     let seconds = |s: &str| {
         s.parse::<f64>()
@@ -394,6 +454,10 @@ fn parse_info(text: &str) -> Result<MediaInfo, String> {
         if line.starts_with("format|") {
             duration = field("duration").and_then(seconds).or(duration);
             file_size = field("size").and_then(|s| s.parse().ok());
+            format = container_format(field("format_name"), field("tag:major_brand"));
+            if format == "Matroska/WebM" {
+                if let Some(name) = path.and_then(local_ebml_doctype) { format = name.into(); }
+            }
             continue;
         }
         let stream_details = || StreamDetails::from_probe(
@@ -453,7 +517,7 @@ fn parse_info(text: &str) -> Result<MediaInfo, String> {
     Ok(MediaInfo {
         stream,
         video_duration,
-        details: Arc::new(VideoDetails { encoded, presentation, file_size, video, audio }),
+        details: Arc::new(VideoDetails { encoded, presentation, file_size, format, video, audio }),
         frame,
         fps_milli,
         duration,
@@ -482,7 +546,7 @@ fn fit_frame(source: (u32, u32), long: f64, short: f64) -> (u16, u16) {
 
 fn inspect(tool: &Path, path: &Path, shared: &Shared) -> Result<Option<MediaInfo>, String> {
     let mut child=OwnedChild(media_command(tool).args(["-v","error","-show_entries",
-        "stream=index,codec_type,codec_name,bit_rate,width,height,sample_aspect_ratio,avg_frame_rate,duration:stream_side_data=rotation:stream_tags=BPS,BPS-eng,rotate:stream_disposition=attached_pic:format=duration,size",
+        "stream=index,codec_type,codec_name,bit_rate,width,height,sample_aspect_ratio,avg_frame_rate,duration:stream_side_data=rotation:stream_tags=BPS,BPS-eng,rotate:stream_disposition=attached_pic:format=format_name,duration,size:format_tags=major_brand",
         "-of","compact=p=1:nk=0","-i"]).arg(path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
         .spawn().map_err(|e|format!("Cannot start ffprobe: {e}"))?);
     let mut out = child.0.stdout.take().expect("piped ffprobe output");
@@ -501,7 +565,7 @@ fn inspect(tool: &Path, path: &Path, shared: &Shared) -> Result<Option<MediaInfo
                 );
             }
             drain(&mut out, &mut data, 65536);
-            return parse_info(&String::from_utf8_lossy(&data)).map(Some);
+            return parse_info(&String::from_utf8_lossy(&data), Some(path)).map(Some);
         }
         if start.elapsed() > Duration::from_secs(6) {
             return Err("Timed out reading video metadata.".into());
@@ -884,7 +948,7 @@ mod tests {
     #[test]
     fn portrait_sar_and_attached_cover() {
         let s = "stream|index=0|codec_type=video|width=32|height=32|disposition:attached_pic=1\nstream|index=1|codec_type=video|width=720|height=576|sample_aspect_ratio=16:15|avg_frame_rate=25/1|disposition:attached_pic=0|side_data|rotation=-90\nstream|codec_type=audio\nformat|duration=12.345";
-        let m = parse_info(s).unwrap();
+        let m = parse_info(s, None).unwrap();
         assert_eq!(
             (m.stream, m.details.presentation, m.duration, m.details.audio.is_some()),
             (1, (576, 768), Some(12345), true)
@@ -897,21 +961,33 @@ mod tests {
             "stream|index=1|codec_type=audio|codec_name=aac|bit_rate=128000\n",
             "stream|index=2|codec_type=video|codec_name=h264|width=720|height=576|sample_aspect_ratio=16:15|bit_rate=N/A|side_datum/display_matrix:rotation=-90\n",
             "stream|index=3|codec_type=audio|codec_name=opus|bit_rate=64000\n",
-            "format|size=1234567|bit_rate=3000000\n",
+            "format|format_name=mov,mp4,m4a,3gp,3g2,mj2|size=1234567|bit_rate=3000000|tag:major_brand=isom\n",
         );
-        let info = parse_info(s).unwrap();
+        let info = parse_info(s, None).unwrap();
         let d = &info.details;
         assert_eq!((info.stream, d.encoded, d.presentation), (2, (720, 576), (576, 768)));
         assert_eq!(d.file_size, Some(1_234_567));
+        assert_eq!(d.format, "MP4");
+        assert_eq!(container_format(Some("matroska,webm"), None), "Matroska/WebM");
+        assert_eq!(container_format(Some("mov,mp4"), Some("qt  ")), "MOV");
         assert_eq!(d.video.label(false), "h264 · bitrate unknown");
         assert_eq!(d.video.label(true), "h264 · rate n/a");
         assert_eq!(d.audio.as_ref().unwrap().label(false), "aac · 128 kb/s");
     }
 
     #[test]
+    fn ebml_header_identifies_matroska_and_webm_without_a_suffix() {
+        let webm = b"\x1a\x45\xdf\xa3\x8b\x42\x86\x81\x01\x42\x82\x84webm";
+        assert_eq!(ebml_doctype(webm), Some("WebM"));
+        assert_eq!(ebml_doctype(b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska"), Some("Matroska"));
+        assert_eq!(ebml_doctype(&webm[..webm.len()-1]), None);
+        assert_eq!(ebml_doctype(b"unrelated webm"), None);
+    }
+
+    #[test]
     fn reports_video_rate_and_handles_absent_audio_or_invalid_fields() {
         let s = "stream|index=1|codec_type=video|width=1920|height=1080|bit_rate=2750000\nformat|size=N/A";
-        let info = parse_info(s).unwrap();
+        let info = parse_info(s, None).unwrap();
         assert!(info.details.audio.is_none());
         assert_eq!(info.details.file_size, None);
         assert_eq!(info.details.video.label(false), "unknown codec · 2.75 Mb/s");
@@ -924,6 +1000,7 @@ mod tests {
     fn caps_large_frames_and_frame_rate() {
         let m = parse_info(
             "stream|index=0|codec_type=video|width=3840|height=2160|avg_frame_rate=60000/1001",
+            None,
         )
         .unwrap();
         assert_eq!((m.frame, m.fps_milli), ((1280, 720), 30000));

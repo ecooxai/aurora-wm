@@ -73,11 +73,45 @@ fn device_name(dev: &Path, driver: &str, vendor: &str) -> String {
     if model.is_empty() { format!("{brand} · {slot}") } else { format!("{brand} {model} · {slot}") }
 }
 
-fn memory_clock(dev: &Path, name: &mut String) {
-    if let Some(hz) = fs::read_dir(dev.join("devfreq")).into_iter().flatten().flatten()
-        .find_map(|d| field(&d.path(), "cur_freq").and_then(|v| v.parse::<u64>().ok())) {
-        name.push_str(&format!(" · {} MHz", hz / 1_000_000));
+fn clock_mhz(file: &Path, units_per_mhz: u64) -> Option<u32> {
+    let raw = fs::read_to_string(file).ok()?.trim().parse::<u64>().ok()?;
+    u32::try_from(raw / units_per_mhz).ok()
+}
+
+fn driver_clock_mhz(dev: &Path, vendor: &str) -> Option<u32> {
+    if vendor == "0x8086" {
+        // Xe exposes the primary graphics GT on tile0. i915 puts its GT on the DRM card.
+        if let Some(mhz) = clock_mhz(&dev.join("tile0/gt0/freq0/act_freq"), 1) { return Some(mhz); }
+        for node in fs::read_dir(dev.join("drm")).into_iter().flatten().flatten() {
+            let name = node.file_name();
+            let Some(index) = name.as_encoded_bytes().strip_prefix(b"card") else { continue; };
+            if index.is_empty() || !index.iter().all(u8::is_ascii_digit) { continue; }
+            for key in ["gt/gt0/rps_act_freq_mhz", "gt_act_freq_mhz"] {
+                if let Some(mhz) = clock_mhz(&node.path().join(key), 1) { return Some(mhz); }
+            }
+        }
     }
+    if vendor == "0x1002" {
+        // The amdgpu hwmon ABI defines freq1_input as the graphics clock in Hz.
+        for node in fs::read_dir(dev.join("hwmon")).into_iter().flatten().flatten() {
+            if let Some(mhz) = clock_mhz(&node.path().join("freq1_input"), 1_000_000) { return Some(mhz); }
+        }
+        if let Some(levels) = field(dev, "pp_dpm_sclk") {
+            for line in levels.lines().filter(|line| line.trim_end().ends_with('*')) {
+                let Some((_, level)) = line.split_once(':') else { continue; };
+                let current = level.trim_end_matches(|c: char| c == '*' || c.is_whitespace()).trim().to_ascii_lowercase();
+                if let Some(mhz) = current.strip_suffix("mhz").and_then(|v| v.trim().parse().ok()) {
+                    return Some(mhz);
+                }
+            }
+        }
+    }
+    // The generic devfreq cur_freq ABI may return the governor's target on an
+    // unrecognized driver, even when there is no hardware frequency reading.
+    None
+}
+
+fn append_vram(dev: &Path, name: &mut String) {
     let bytes = |key| field(dev, key).and_then(|s| s.parse::<u64>().ok());
     if let (Some(used), Some(total)) = (bytes("mem_info_vram_used"), bytes("mem_info_vram_total")) {
         name.push_str(&format!(" · VRAM {} / {}", crate::system::format_gb(used / 1024), crate::system::format_gb(total / 1024)));
@@ -181,6 +215,11 @@ fn visible_load(slots: HashSet<String>) -> HashMap<String, f32> {
     loads
 }
 
+fn nvidia_fields(csv: &str) -> (Option<f32>, Option<u32>) {
+    let Some((usage, graphics_clock)) = csv.trim().split_once(',') else { return (None, None); };
+    (percent(usage), graphics_clock.trim().parse().ok())
+}
+
 pub(crate) fn read_gpu_usage() -> Vec<GpuUsage> {
     let devices = nodes(Path::new("/sys/class/drm"), Path::new("/sys/bus/pci/devices"));
     let nvidia_awake = devices.keys().filter(|dev| field(dev, "vendor").as_deref() == Some("0x10de"))
@@ -193,25 +232,37 @@ pub(crate) fn read_gpu_usage() -> Vec<GpuUsage> {
         let vendor = field(&dev, "vendor").unwrap_or_default();
         let mut name = device_name(&dev, &driver, &vendor);
         let state = field(&dev, "power/runtime_status");
+        let awake = matches!(state.as_deref(), Some("active" | "unsupported"));
+        let mut clock_mhz = None;
         let load = if matches!(state.as_deref(), Some("suspended" | "suspending" | "resuming")) {
             if state.as_deref() == Some("suspended") { GpuLoad::Sleeping } else { GpuLoad::Unavailable }
-        } else if let Some(p) = field(&dev, "gpu_busy_percent").and_then(|s| percent(&s)) {
-            GpuLoad::Percent(p)
         } else {
+            if awake {
+                clock_mhz = driver_clock_mhz(&dev, &vendor);
+                append_vram(&dev, &mut name);
+            }
+            let mut busy = field(&dev, "gpu_busy_percent").and_then(|s| percent(&s));
             let left = deadline.saturating_duration_since(Instant::now());
-            let nvidia = if vendor == "0x10de" && nvidia_awake && left > Duration::from_millis(50) {
-                crate::procutil::bounded_output(std::process::Command::new("nvidia-smi")
-                    .args(["-i", &slot, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"]), "NVIDIA utilization", left)
-                    .ok().filter(|o| o.status.success()).and_then(|o| percent(&String::from_utf8_lossy(&o.stdout)))
-            } else { None };
-            if let Some(p) = nvidia { GpuLoad::Percent(p) }
+            if vendor == "0x10de" && awake && nvidia_awake && (busy.is_none() || clock_mhz.is_none())
+                && left > Duration::from_millis(50) {
+                // One bounded invocation for both fields. A supported reading survives N/A in its peer.
+                if let Ok(output) = crate::procutil::bounded_output(std::process::Command::new("nvidia-smi")
+                    .args(["-i", &slot, "--query-gpu=utilization.gpu,clocks.current.graphics", "--format=csv,noheader,nounits"]),
+                    "NVIDIA telemetry", left) {
+                    if output.status.success() {
+                        let (usage, graphics_clock) = nvidia_fields(&String::from_utf8_lossy(&output.stdout));
+                        busy = busy.or(usage);
+                        clock_mhz = clock_mhz.or(graphics_clock);
+                    }
+                }
+            }
+            if let Some(p) = busy { GpuLoad::Percent(p) }
             else {
                 if !vendor.is_empty() { missing.insert(slot, rows.len()); }
                 GpuLoad::Unavailable
             }
         };
-        if matches!(state.as_deref(), Some("active" | "unsupported")) { memory_clock(&dev, &mut name); }
-        rows.push(GpuUsage { name, load });
+        rows.push(GpuUsage { name, clock_mhz, load });
     }
     if !missing.is_empty() {
         for (slot, busy) in visible_load(missing.keys().cloned().collect()) {
@@ -246,6 +297,44 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert!(result.contains_key(&pci.join("0000:01:00.0")));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn graphics_clocks_use_current_device_sources_and_their_own_units() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-clocks-{}-{stamp}", std::process::id()));
+        let write = |key: &str, value: &str| {
+            let path = root.join(key);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, value).unwrap();
+        };
+        write("drm/card1/gt/gt0/rps_cur_freq_mhz", "1300");
+        assert_eq!(driver_clock_mhz(&root, "0x8086"), None);
+        write("drm/card1/gt_act_freq_mhz", "300");
+        assert_eq!(driver_clock_mhz(&root, "0x8086"), Some(300));
+        write("drm/card1/gt/gt0/rps_act_freq_mhz", "0");
+        assert_eq!(driver_clock_mhz(&root, "0x8086"), Some(0));
+        write("tile0/gt0/freq0/act_freq", "755");
+        assert_eq!(driver_clock_mhz(&root, "0x8086"), Some(755));
+        write("pp_dpm_sclk", "0: 400Mhz *\n1: 1600Mhz");
+        assert_eq!(driver_clock_mhz(&root, "0x1002"), Some(400));
+        write("hwmon/hwmon7/freq1_input", "1200000000");
+        assert_eq!(driver_clock_mhz(&root, "0x1002"), Some(1200));
+        write("devfreq/gpu/cur_freq", "600000000");
+        assert_eq!(driver_clock_mhz(&root, ""), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn idle_and_independently_missing_fields_keep_their_meaning() {
+        assert_eq!(nvidia_fields("0, 135\n"), (Some(0.0), Some(135)));
+        assert_eq!(nvidia_fields("N/A, 2100"), (None, Some(2100)));
+        assert_eq!(nvidia_fields("37, [Not Supported]"), (Some(37.0), None));
+        let idle = GpuUsage { name: "Intel".into(), clock_mhz: Some(300), load: GpuLoad::VisibleEngines(0.0) };
+        assert_eq!(idle.kind_label(), "GPU ≈");
+        assert_eq!(idle.status(), "300 MHz  0%");
+        assert_eq!(GpuUsage { clock_mhz: None, load: GpuLoad::Sleeping, ..idle.clone() }.status(), "Sleeping");
+        assert_eq!(GpuUsage { clock_mhz: Some(2100), load: GpuLoad::Unavailable, ..idle }.status(), "2.10 GHz  Unavailable");
     }
 
     #[test]

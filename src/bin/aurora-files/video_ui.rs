@@ -2,11 +2,12 @@
 //! are sibling windows, so neither can be covered by a new decoder surface.
 use super::media_controls::{self as controls, Chrome, Gesture, GestureAction};
 use super::video_backend::{VideoBackend, VideoDetails};
+use super::video_surface::VideoOverlay;
 use std::sync::Arc;
 use super::*;
 
 const TIMELINE_H: i32 = 58;
-const DETAILS_H: i32 = 39;
+const DETAILS_H: i32 = 55;
 const MENU_ITEMS: [&str; 4] = [
     "Zoom in   +",
     "Zoom out   -",
@@ -32,8 +33,8 @@ pub(super) struct VideoWindow {
     window: Window,
     surface: Window,
     renderer: super::video_surface::VideoSurface,
-    panel: Window,
-    strip: Window,
+    panel: VideoOverlay,
+    strip: VideoOverlay,
     input: Window,
     badge: Option<Window>,
     badge_dirty: bool,
@@ -42,6 +43,7 @@ pub(super) struct VideoWindow {
     height: u16,
     pixels: (u16, u16),
     path: PathBuf,
+    file_size: Option<u64>,
     backend: Option<VideoBackend>,
     details: Option<Arc<VideoDetails>>,
     error: Option<String>,
@@ -63,6 +65,16 @@ pub(super) struct VideoWindow {
     panel_dirty: bool,
     strip_dirty: bool,
     layout_dirty: bool,
+}
+
+/// Keep the More button clear of the footer on short displays. Use the
+/// available rows for the file summary first, then dimensions and streams.
+fn footer_positions(height: u16) -> (i32, i32) {
+    let height = i32::from(height);
+    let top = (height - TIMELINE_H - DETAILS_H).max(controls::CONTROL_H.min(height));
+    let available = height - top;
+    let details = (available - TIMELINE_H).clamp(18, DETAILS_H).min(available);
+    (top, top + details)
 }
 
 impl VideoWindow {
@@ -192,8 +204,8 @@ impl VideoWindow {
                 window,
                 surface,
                 renderer: super::video_surface::VideoSurface::new(&**conn, surface, gc, app.depth),
-                panel,
-                strip,
+                panel: VideoOverlay::new(panel),
+                strip: VideoOverlay::new(strip),
                 input,
                 badge,
                 badge_dirty: true,
@@ -202,6 +214,7 @@ impl VideoWindow {
                 height: controls::ui_len(pixels.1),
                 pixels,
                 path: path.into(),
+                file_size: std::fs::metadata(path).ok().map(|m| m.len()),
                 backend: None,
                 details: None,
                 error: None,
@@ -240,18 +253,23 @@ impl VideoWindow {
         }
         result
     }
+    /// Top of the footer for hit testing. Painting and Fit use the entire window.
     fn media_height(&self) -> i32 {
-        (i32::from(self.height) - TIMELINE_H - DETAILS_H).max(1)
+        if self.controls { footer_positions(self.height).0 }
+        else { i32::from(self.height) }
     }
-    fn timeline_top(&self) -> i32 {
-        (i32::from(self.height) - TIMELINE_H).max(self.media_height())
-    }
-    fn picture_pixels(&self) -> (u16, u16) {
-        (self.pixels.0, controls::physical_len(self.media_height()).min(self.pixels.1))
+
+    fn timeline_top(&self) -> i32 { footer_positions(self.height).1 }
+
+    fn picture_pixels(&self) -> (u16, u16) { self.pixels }
+
+    fn seek_hit(&self, x: i32, y: i32) -> bool {
+        self.controls && !self.menu && y >= self.timeline_top() && x >= BAR_LEFT - 5
+            && controls::chrome_hit(x, y, i32::from(self.width), true).is_none()
     }
 
     fn menu_row(&self) -> i32 {
-        ((self.media_height() - controls::CONTROL_H) / MENU_ITEMS.len() as i32).clamp(1, MENU_ROW)
+        ((i32::from(self.height) - controls::CONTROL_H) / MENU_ITEMS.len() as i32).clamp(1, MENU_ROW)
     }
     fn panel_size(&self) -> (i32, i32) {
         let w = if self.menu {
@@ -269,24 +287,30 @@ impl VideoWindow {
                 } else {
                     0
                 })
-            .min(self.media_height()),
+            .min(i32::from(self.height)),
         )
     }
     fn layout(&mut self, conn: &scale::ScaledConn) -> AnyResult<()> {
         let (w, h) = (i32::from(self.pixels.0), i32::from(self.pixels.1));
-        let video_h = i32::from(self.picture_pixels().1);
         let (pw, ph) = self.panel_size();
-        let pw = (pw * 2).min(w);
-        let ph = (ph * 2).min(video_h);
+        let panel_x = (i32::from(self.width) - pw) * 2;
+        let strip_y = (self.media_height() * 2).min(h);
         for (id, x, y, width, height) in [
-            (self.surface, 0, 0, w, video_h),
-            (self.strip, 0, video_h, w, h - video_h),
-            (self.panel, w - pw, 0, pw, ph),
+            (self.surface, 0, 0, w, h),
+            (self.panel.window, panel_x, 0, w - panel_x, (ph * 2).min(h)),
             (self.input, 0, 0, w, h),
         ] {
             conn.0.configure_window(id, &ConfigureWindowAux::new()
                 .x(x).y(y).width(width.max(1) as u32).height(height.max(1) as u32))?;
         }
+        if self.controls {
+            conn.0.configure_window(self.strip.window, &ConfigureWindowAux::new().x(0).y(strip_y)
+                .width(w as u32).height((h-strip_y).max(1) as u32))?;
+            conn.0.map_window(self.strip.window)?;
+        } else {
+            conn.0.unmap_window(self.strip.window)?;
+        }
+        self.renderer.invalidate();
         if let Some(badge) = self.badge {
             conn.0.configure_window(badge, &ConfigureWindowAux::new()
                 .x((w - 216) / 2).y((h - 88) / 2).width(216).height(88))?;
@@ -350,18 +374,6 @@ impl VideoWindow {
     }
     fn tap(&mut self, x: i32, y: i32) -> Command {
         let width = i32::from(self.width);
-        if y >= self.media_height() {
-            if y < self.timeline_top() { return Command::Done; }
-            if x < BAR_LEFT - 5 {
-                if let Some(b) = &mut self.backend {
-                    b.toggle_pause();
-                }
-                self.strip_dirty = true;
-            } else {
-                self.seek(x, true);
-            }
-            return Command::Done;
-        }
         let cmd = match controls::chrome_hit(x, y, width, self.controls) {
             Some(Chrome::Close) => return Command::Close,
             Some(Chrome::Maximize) => return Command::Maximize,
@@ -391,10 +403,22 @@ impl VideoWindow {
                 }
                 Command::Done
             }
-            None => {
-                self.controls = !self.controls;
+            None if self.controls && y >= self.media_height() => {
+                if y >= self.timeline_top() {
+                    if x < BAR_LEFT - 5 {
+                        if let Some(b) = &mut self.backend { b.toggle_pause(); }
+                        self.strip_dirty = true;
+                    } else {
+                        self.seek(x, true);
+                    }
+                }
+                return Command::Done;
+            }
+            None if self.controls => {
+                self.controls = false;
                 Command::Done
             }
+            None => return Command::Done,
         };
         self.layout_dirty = true;
         cmd
@@ -429,7 +453,7 @@ impl VideoWindow {
                     y,
                     time,
                     self.actual_zoom(),
-                    y >= self.timeline_top() && x >= BAR_LEFT - 5,
+                    self.seek_hit(x, y),
                 ),
                 1 => self.gesture.update(id, x, y, time),
                 _ => self.gesture.end(id, x, y, time),
@@ -458,16 +482,16 @@ impl VideoWindow {
                     self.window,
                     self.surface,
                     self.input,
-                    self.strip,
-                    self.panel,
+                    self.strip.window,
+                    self.panel.window,
                 ]
                 .contains(&ev.window) =>
             {
                 if ev.window == self.surface {
                     self.renderer.invalidate();
                 }
-                self.panel_dirty |= ev.window == self.panel;
-                self.strip_dirty |= ev.window == self.strip;
+                self.panel_dirty |= ev.window == self.panel.window;
+                self.strip_dirty |= ev.window == self.strip.window;
             }
             Event::ConfigureNotify(ev) if ev.window == self.window => {
                 if (ev.width, ev.height) != self.pixels {
@@ -483,7 +507,7 @@ impl VideoWindow {
                     return Ok(Command::Done);
                 }
                 match ev.detail {
-                    1 if y >= self.timeline_top() && x >= BAR_LEFT - 5 => {
+                    1 if self.seek_hit(x, y) => {
                         self.dragging = true;
                         self.seek(x, false);
                     }
@@ -682,11 +706,15 @@ impl VideoWindow {
             }
         }
         self.badge_dirty = false;
-        if self.panel_dirty {
-            let (w, h) = self.panel_size();
-            let mut c = Canvas::viewer(controls::physical_len(w), controls::physical_len(h), Color::rgb(21, 35, 48));
+        let (panel_w, panel_h) = self.panel_size();
+        let panel_x = (i32::from(self.width) - panel_w) * 2;
+        let panel_update = if self.panel_dirty {
+            let (w, h) = (panel_w, panel_h);
+            let mut c = Canvas::viewer_overlay((i32::from(self.pixels.0) - panel_x) as u16,
+                                               controls::physical_len(h).min(self.pixels.1));
             controls::draw_chrome(&mut c, w, self.controls);
             if self.menu {
+                c.draw_rect(0, controls::CONTROL_H, w, h - controls::CONTROL_H, controls::OVERLAY);
                 for (i, text) in MENU_ITEMS.iter().enumerate() {
                     c.draw_text(
                         &app.regular,
@@ -698,13 +726,18 @@ impl VideoWindow {
                     );
                 }
             }
-            self.put(app, &c, self.panel)?;
-            self.panel_dirty = false;
+            Some(c)
+        } else { None };
+        if painted || panel_update.is_some() {
+            self.renderer.paint_overlay(&app.conn, &mut self.panel, (panel_x, 0), panel_update)?;
         }
-        if self.strip_dirty {
+        self.panel_dirty = false;
+        let strip_y = (self.media_height() * 2).min(i32::from(self.pixels.1));
+        let strip_update = if self.strip_dirty && self.controls {
             let w = i32::from(self.width);
-            let h = self.pixels.1.saturating_sub(self.picture_pixels().1).max(1);
-            let mut c = Canvas::viewer(self.pixels.0, h, Color::rgb(27, 43, 58));
+            let h = self.pixels.1.saturating_sub(strip_y as u16).max(1);
+            let mut c = Canvas::viewer_overlay(self.pixels.0, h);
+            c.draw_rect(0, 0, w, i32::from(c.height), controls::OVERLAY);
             let fg = Color::rgb(241, 247, 251);
             let accent = Color::rgb(124, 225, 206);
             let pos = self.displayed_seek.map(|(p, _)| p).unwrap_or(self.time);
@@ -712,24 +745,34 @@ impl VideoWindow {
             let timeline = self.timeline_top() - self.media_height();
             if let Some(info) = &self.details {
                 let geometry = super::video_surface::display_geometry(view, info.presentation, self.zoom);
-                let label = geometry.label(info.encoded, self.zoom, self.width);
-                controls::draw_detail(&mut c, &app.regular, &label, 12, 3, fg);
-                let compact = self.width < controls::COMPACT_DETAILS_WIDTH;
-                let audio = info.audio.as_ref().map(|s| s.label(compact)).unwrap_or_else(|| "none".into());
-                let gap = if compact { "   " } else { "       " };
-                let streams = format!("Video {}{gap}Audio {audio}", info.video.label(compact));
-                controls::draw_detail(&mut c, &app.regular, &streams, 12, 20, Color::rgb(190, 210, 224));
-            } else if self.error.is_none() {
-                controls::draw_detail(&mut c, &app.regular, "Reading video details…", 12, 9, fg);
+                let summary = controls::file_summary(&geometry.zoom_label(self.zoom.is_some()), &info.format, info.file_size.or(self.file_size), &self.path);
+                controls::draw_detail(&mut c, &app.regular, &summary, 10, 2, fg);
+                let detail = Color::rgb(239, 242, 244);
+                if timeline >= 32 {
+                    controls::draw_detail(&mut c, &app.regular, &geometry.dimensions(info.encoded, self.width), 10, 19, detail);
+                }
+                if timeline >= 50 {
+                    let compact = self.width < controls::COMPACT_DETAILS_WIDTH;
+                    let audio = info.audio.as_ref().map(|s| s.label(compact)).unwrap_or_else(|| "none".into());
+                    let streams = format!("Video {}   Audio {audio}", info.video.label(compact));
+                    controls::draw_detail(&mut c, &app.regular, &streams, 10, 36, detail);
+                }
+            } else {
+                let format = if self.error.is_some() { "Unknown format" } else { "Reading format…" };
+                let summary = controls::file_summary("Fit", format, self.file_size, &self.path);
+                controls::draw_detail(&mut c, &app.regular, &summary, 10, 2, fg);
             }
+            let transport_h = i32::from(c.height) - timeline;
+            let center_y = timeline + (transport_h / 2).min(28);
+            let track_y = timeline + (transport_h - 8).clamp(0, 38);
             c.draw_rect(0, timeline, w, 1, Color::rgb(57, 76, 91));
             if self.paused {
-                c.draw_line(18, timeline + 19, 30, timeline + 28, 3, fg);
-                c.draw_line(30, timeline + 28, 18, timeline + 37, 3, fg);
-                c.draw_line(18, timeline + 19, 18, timeline + 37, 3, fg);
+                c.draw_line(18, center_y - 9, 30, center_y, 3, fg);
+                c.draw_line(30, center_y, 18, center_y + 9, 3, fg);
+                c.draw_line(18, center_y - 9, 18, center_y + 9, 3, fg);
             } else {
-                c.draw_rect(17, timeline + 20, 4, 17, fg);
-                c.draw_rect(26, timeline + 20, 4, 17, fg);
+                c.draw_rect(17, center_y - 8, 4, 17, fg);
+                c.draw_rect(26, center_y - 8, 4, 17, fg);
             }
             let label = self
                 .error
@@ -737,10 +780,9 @@ impl VideoWindow {
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
                     format!(
-                        "{}  /  {}    ·    {}",
+                        "{}  /  {}",
                         time(pos),
-                        self.duration.map(time).unwrap_or_else(|| "--".into()),
-                        controls::file_size(self.details.as_ref().and_then(|d| d.file_size))
+                        self.duration.map(time).unwrap_or_else(|| "--".into())
                     )
                 });
             let label = if self.external_notice_until.is_some() {
@@ -750,7 +792,7 @@ impl VideoWindow {
             } else {
                 label
             };
-            controls::draw_detail(&mut c, &app.regular, &label, BAR_LEFT, timeline + 5, fg);
+            controls::draw_detail(&mut c, &app.regular, &label, BAR_LEFT, timeline + if transport_h >= 44 { 5 } else { 0 }, fg);
             let length = (w - BAR_LEFT - BAR_RIGHT).max(1);
             let percent = self
                 .duration
@@ -758,19 +800,22 @@ impl VideoWindow {
                 .map(|d| (pos as f64 / d as f64).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
             let progress = (percent * f64::from(length)).round() as i32;
-            c.draw_round_rect(BAR_LEFT, timeline + 35, length, 6, 3, Color::rgb(98, 121, 135));
+            c.draw_round_rect(BAR_LEFT, track_y - 3, length, 6, 3, Color::rgb(98, 121, 135));
             if progress > 0 {
-                c.draw_round_rect(BAR_LEFT, timeline + 35, progress, 6, 3, accent);
+                c.draw_round_rect(BAR_LEFT, track_y - 3, progress, 6, 3, accent);
             }
             c.draw_circle(
                 BAR_LEFT + progress,
-                timeline + 38,
+                track_y,
                 if self.dragging { 8 } else { 6 },
                 accent,
             );
-            self.put(app, &c, self.strip)?;
-            self.strip_dirty = false;
+            Some(c)
+        } else { None };
+        if self.controls && (painted || strip_update.is_some()) {
+            self.renderer.paint_overlay(&app.conn, &mut self.strip, (0, strip_y), strip_update)?;
         }
+        self.strip_dirty = false;
         if changed {
             app.conn.flush()?;
         }
@@ -807,6 +852,8 @@ impl App {
     pub(super) fn close_video_window(&mut self) {
         if let Some(mut view) = self.video_win.take() {
             drop(view.backend.take());
+            view.panel.release(&self.conn);
+            view.strip.release(&self.conn);
             view.renderer.release(&*self.conn);
             if view.window != self.window {
                 let _ = self.conn.destroy_window(view.window);
@@ -814,8 +861,8 @@ impl App {
                 for id in [
                     Some(view.input),
                     view.badge,
-                    Some(view.panel),
-                    Some(view.strip),
+                    Some(view.panel.window),
+                    Some(view.strip.window),
                     Some(view.surface),
                 ]
                 .into_iter()
@@ -902,5 +949,18 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.close_video_window();
+    }
+}
+
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    #[test]
+    fn footer_preserves_more_and_seek_targets_on_short_windows() {
+        assert_eq!(footer_positions(250), (137, 192));
+        assert_eq!(footer_positions(125), (44, 67));
+        assert_eq!(footer_positions(90), (44, 62));
+        assert_eq!(footer_positions(35), (35, 35));
     }
 }

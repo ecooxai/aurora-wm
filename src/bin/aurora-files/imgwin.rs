@@ -78,35 +78,38 @@ impl ImgState {
         }
     }
 
+    /// Bottom of the interactive picture; the footer intercepts pointer input
+    /// but never occupies any of the picture's fitted pixel area.
     pub fn media_height(&self, height: i32) -> i32 {
-        (height - if self.controls || self.error.is_some() { FOOTER_H } else { 0 }).max(1)
+        (height - if self.controls { FOOTER_H } else { 0 }).max(0)
     }
 
-    pub fn toggle_controls(&mut self, width: i32, height: i32) {
-        self.controls = !self.controls;
-        if !self.user_zoomed { self.fit(width, height); }
+    pub fn hide_on_picture(&mut self) -> bool {
+        std::mem::replace(&mut self.controls, false)
     }
 
     pub fn draw_details(&self, canvas: &mut Canvas, font: &rusttype::Font<'static>) {
-        use crate::media_controls::{DisplayGeometry, draw_detail, file_size};
-        if !self.controls && self.error.is_none() { return; }
+        use crate::media_controls::{DisplayGeometry, OVERLAY, draw_detail, file_summary};
+        if !self.controls { return; }
         let top = self.media_height(i32::from(canvas.height));
-        canvas.draw_rect(0, top, i32::from(canvas.width), FOOTER_H, Color::rgb(27, 43, 58));
-        let fg = Color::rgb(239, 246, 250);
-        let detail = Color::rgb(190, 210, 224);
+        canvas.draw_rect(0, top, i32::from(canvas.width), FOOTER_H, OVERLAY);
+        let fg = Color::rgb(250, 250, 250);
+        let detail = Color::rgb(239, 242, 244);
         let format = self.format.map(|f| format!("{f:?}").to_ascii_uppercase())
             .unwrap_or_else(|| "Unknown format".into());
-        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
-        let description = if self.status.is_empty() { &*name } else { &self.status };
-        let first = format!("{format}   ·   {}   ·   {description}", file_size(self.file_size));
-        draw_detail(canvas, font, &first, 12, top + 4, fg);
-        if let Some(error) = &self.error {
-            draw_detail(canvas, font, error, 12, top + 22, detail);
+        let geometry = DisplayGeometry::at_scale(self.img.dimensions(), f64::from(self.zoom));
+        let zoom = if self.error.is_some() { "Fit".into() } else { geometry.zoom_label(self.user_zoomed) };
+        let summary = file_summary(&zoom, &format, self.file_size, &self.path);
+        draw_detail(canvas, font, &summary, 10, top + 4, fg);
+        let dimensions = geometry.dimensions(self.source, canvas.width);
+        let second = if let Some(error) = &self.error {
+            error.clone()
+        } else if self.status.is_empty() {
+            dimensions
         } else {
-            let geometry = DisplayGeometry::at_scale(self.img.dimensions(), f64::from(self.zoom));
-            let row = geometry.label(self.source, self.user_zoomed.then_some(self.zoom), canvas.width);
-            draw_detail(canvas, font, &row, 12, top + 22, detail);
-        }
+            format!("{} · {dimensions}", self.status)
+        };
+        draw_detail(canvas, font, &second, 10, top + 22, detail);
     }
 
     pub fn resize(&mut self, pixels: (u16, u16)) -> (u16, u16) {
@@ -116,14 +119,12 @@ impl ImgState {
         units
     }
 
-    /// Fit and center the entire image in the unobstructed viewport.
+    /// Fit and center the image using the entire physical window, behind its overlays.
     pub fn fit(&mut self, win_w: i32, win_h: i32) {
         let (iw, ih) = (self.img.width() as f32, self.img.height() as f32);
         let vw = if self.pixels.0 == 0 { win_w.max(1) as f32 } else { f32::from(self.pixels.0) / 2. };
-        let occupied = win_h - self.media_height(win_h);
-        let vh = if self.pixels.1 == 0 { self.media_height(win_h) as f32 }
-                 else { (f32::from(self.pixels.1) / 2. - occupied as f32).max(0.5) };
-        self.zoom = (2.0 * vw / iw).min(2.0 * vh / ih).clamp(0.001, 1.0);
+        let vh = if self.pixels.1 == 0 { win_h.max(1) as f32 } else { f32::from(self.pixels.1) / 2. };
+        self.zoom = (2.0 * vw / iw).min(2.0 * vh / ih);
         let sw = iw * self.zoom / 2.;
         let sh = ih * self.zoom / 2.;
         self.origin = ((vw - sw) / 2.0, (vh - sh) / 2.0);
@@ -153,7 +154,7 @@ impl ImgState {
     pub fn overflows(&self, win_w: i32, win_h: i32) -> bool {
         let sw = self.img.width() as f32 * self.zoom / 2.;
         let sh = self.img.height() as f32 * self.zoom / 2.;
-        sw > win_w as f32 || sh > self.media_height(win_h) as f32
+        sw > win_w as f32 || sh > win_h as f32
     }
 
     pub fn rotate90(&mut self, win_w: i32, win_h: i32) {
@@ -177,7 +178,7 @@ impl ImgState {
         let Some((x0, y0, x1, y1)) = self.crop_drag.take() else {
             return;
         };
-        let zoom = self.zoom.max(0.001) / 2.;
+        let zoom = self.zoom / 2.;
         let sx0 = ((x0.min(x1) as f32 - self.origin.0) / zoom).floor().max(0.0) as u32;
         let sy0 = ((y0.min(y1) as f32 - self.origin.1) / zoom).floor().max(0.0) as u32;
         let sx1 = (((x0.max(x1)) as f32 - self.origin.0) / zoom)
@@ -200,14 +201,14 @@ impl ImgState {
     /// Render the image area (nearest-neighbour sampling) into the canvas.
     pub fn render(&self, c: &mut Canvas) {
         let w = i32::from(c.width);
-        let h = self.media_height(i32::from(c.height));
+        let h = i32::from(c.height);
         c.draw_rect(0, 0, w, h, IMG_BACKDROP);
         if self.error.is_some() {
             return;
         }
         let iw = self.img.width() as i32;
         let ih = self.img.height() as i32;
-        let zoom = self.zoom.max(0.001);
+        let zoom = self.zoom;
         let (left, top) = (self.origin.0 * 2., self.origin.1 * 2.);
         let col_map: Vec<i32> = (0..i32::from(c.pw))
             .map(|x| ((x as f32 - left) / zoom).floor() as i32)
@@ -256,9 +257,15 @@ mod tests {
         assert_eq!(state.file_size, Some(bytes));
         assert_eq!(state.source, (100, 40));
         state.fit(40, 53);
-        assert_eq!(state.zoom, 0.5);
-        state.toggle_controls(40, 53);
         assert!((state.zoom - 0.8).abs() < 0.001);
+        let fitted = (state.origin, state.zoom);
+        assert!(state.hide_on_picture());
+        assert!(!state.hide_on_picture());
+        assert!(!state.controls);
+        state.controls = true;
+        assert_eq!((state.origin, state.zoom), fitted);
+        state.fit(100, 100);
+        assert_eq!(state.zoom, 2.0);
         state.rotate90(80, 63);
         assert_eq!(state.img.dimensions(), (40, 100));
         assert_eq!(state.source, (100, 40));

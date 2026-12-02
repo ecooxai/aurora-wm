@@ -1,14 +1,14 @@
 //! Display FFmpeg's latest BGR0 frame in the existing native video child.
 //! The source pixmap stays at decode resolution. X Render samples only the
 //! visible viewport, even when the user zooms a large original to 4000%.
-use super::AnyResult;
+use super::{AnyResult, Canvas};
 use super::media_controls::DisplayGeometry;
 use super::video_backend::VideoFrame;
 use std::borrow::Cow;
 use x11rb::connection::Connection;
 use x11rb::image::{BitsPerPixel, Image, ImageOrder, ScanlinePad};
 use x11rb::protocol::render::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{ConnectionExt as _, CreateGCAux, Gcontext, Pixmap, Window};
+use x11rb::protocol::xproto::{ConnectionExt as _, CreateGCAux, Gcontext, Pixmap, Rectangle, Window};
 use x11rb::rust_connection::RustConnection;
 
 /// The ordinary 500px preview remains below the 720p decode tier. Request
@@ -109,13 +109,14 @@ impl Source {
         conn: &RustConnection,
         window: Window,
         format: render::Pictformat,
+        depth: u8,
         w: u16,
         h: u16,
     ) -> AnyResult<Self> {
         let pixmap = conn.generate_id()?;
         let gc = conn.generate_id()?;
         let picture = conn.generate_id()?;
-        conn.create_pixmap(24, pixmap, window, w, h)?.check()?;
+        conn.create_pixmap(depth, pixmap, window, w, h)?.check()?;
         if let Err(err) = conn
             .create_gc(gc, pixmap, &CreateGCAux::new().graphics_exposures(0))?
             .check()
@@ -131,7 +132,6 @@ impl Source {
             let _ = conn.free_pixmap(pixmap);
             return Err(err.into());
         }
-        conn.render_set_picture_filter(picture, b"bilinear", &[])?;
         Ok(Self {
             width: w,
             height: h,
@@ -148,7 +148,9 @@ impl Source {
 }
 struct RenderSurface {
     destination: render::Picture,
+    destination_format: render::Pictformat,
     format: render::Pictformat,
+    argb: render::Pictformat,
     source: Option<Source>,
 }
 impl RenderSurface {
@@ -178,6 +180,11 @@ impl RenderSurface {
             })
             .ok_or("No X Render BGR0 source format")?
             .id;
+        let argb = formats.formats.iter().find(|p| {
+            p.depth == 32 && p.direct.red_shift == 16 && p.direct.green_shift == 8
+                && p.direct.blue_shift == 0 && p.direct.alpha_shift == 24
+                && [p.direct.red_mask, p.direct.green_mask, p.direct.blue_mask, p.direct.alpha_mask] == [255; 4]
+        }).ok_or("No X Render ARGB32 overlay format")?.id;
         let destination = conn.generate_id()?;
         conn.render_create_picture(
             destination,
@@ -188,7 +195,9 @@ impl RenderSurface {
         .check()?;
         Ok(Self {
             destination,
+            destination_format,
             format,
+            argb,
             source: None,
         })
     }
@@ -203,7 +212,8 @@ impl RenderSurface {
             .as_ref()
             .is_some_and(|s| (s.width, s.height) == (frame.width, frame.height))
         {
-            let new = Source::new(conn, window, self.format, frame.width, frame.height)?;
+            let new = Source::new(conn, window, self.format, 24, frame.width, frame.height)?;
+            conn.render_set_picture_filter(new.picture, b"bilinear", &[])?;
             if let Some(old) = self.source.replace(new) {
                 old.release(conn);
             }
@@ -259,6 +269,58 @@ impl RenderSurface {
         Ok(())
     }
 }
+/// Two small buffers per overlay, independent of the video resolution. The
+/// mask changes only with UI state. The target is fully composed before its
+/// pixels reach the window, so the undecorated frame never flashes through.
+struct OverlayBuffers { mask: Source, target: Source }
+
+pub(super) struct VideoOverlay {
+    pub window: Window,
+    buffers: Option<OverlayBuffers>,
+    software: Option<Canvas>,
+}
+
+impl VideoOverlay {
+    pub fn new(window: Window) -> Self {
+        Self { window, buffers: None, software: None }
+    }
+
+    pub fn release(&mut self, conn: &RustConnection) {
+        if let Some(b) = self.buffers.take() {
+            b.mask.release(conn);
+            b.target.release(conn);
+        }
+    }
+
+    fn upload(&mut self, conn: &RustConnection, render: &RenderSurface, depth: u8, c: &Canvas) -> AnyResult<()> {
+        let size = (c.pw, c.ph);
+        if self.buffers.as_ref().map(|b| (b.mask.width, b.mask.height)) != Some(size) {
+            let mask = Source::new(conn, self.window, render.argb, 32, c.pw, c.ph)?;
+            let target = match Source::new(conn, self.window, render.destination_format, depth, c.pw, c.ph) {
+                Ok(target) => target,
+                Err(err) => { mask.release(conn); return Err(err); }
+            };
+            self.release(conn);
+            self.buffers = Some(OverlayBuffers { mask, target });
+        }
+        let mask = &self.buffers.as_ref().unwrap().mask;
+        put(conn, mask.pixmap, mask.gc, 32, c.pw, c.ph, &c.data, 0, 0)
+    }
+}
+
+/// The part of a small overlay which intersects the media, in overlay coordinates.
+fn picture_intersection(v: Viewport, origin: (i32, i32), size: (u16, u16)) -> Option<Rectangle> {
+    let x = i32::from(v.x) - origin.0;
+    let y = i32::from(v.y) - origin.1;
+    let left = x.max(0);
+    let top = y.max(0);
+    let width = (x + i32::from(v.width)).min(i32::from(size.0)) - left;
+    let height = (y + i32::from(v.height)).min(i32::from(size.1)) - top;
+    (width > 0 && height > 0).then_some(Rectangle {
+        x: left as i16, y: top as i16, width: width as u16, height: height as u16,
+    })
+}
+
 enum Storage {
     Server(RenderSurface),
     Software {
@@ -382,6 +444,76 @@ impl VideoSurface {
         self.dirty = false;
         Ok(true)
     }
+    /// Composite the retained, premultiplied UI over the *current* picture,
+    /// never over a previous overlay. On X Render the mask and frame stay on
+    /// the server, and unchanged UI generates no pixel transfers during play.
+    pub fn paint_overlay(
+        &mut self, conn: &RustConnection, overlay: &mut VideoOverlay,
+        origin: (i32, i32), update: Option<Canvas>,
+    ) -> AnyResult<()> {
+        match &mut self.storage {
+            Storage::Server(render) => {
+                if let Some(c) = update { overlay.upload(conn, render, self.depth, &c)?; }
+                let Some(b) = &overlay.buffers else { return Ok(()); };
+                let full = Rectangle { x: 0, y: 0, width: b.mask.width, height: b.mask.height };
+                let intersection = self.previous.and_then(|v| picture_intersection(v, origin, (full.width, full.height)));
+                let covers_target = intersection.is_some_and(|rect| {
+                    rect.x == 0 && rect.y == 0 && rect.width == full.width && rect.height == full.height
+                });
+                if !covers_target {
+                    conn.render_fill_rectangles(render::PictOp::SRC, b.target.picture,
+                        render::Color { red: 0x1515, green: 0x2323, blue: 0x3030, alpha: 65535 }, &[full])?;
+                }
+                if let (Some(src), Some(v), Some(r)) = (&render.source, self.previous, intersection) {
+                    // The source picture already carries the viewport's transform.
+                    let sx = (origin.0 + i32::from(r.x) - i32::from(v.x)) as i16;
+                    let sy = (origin.1 + i32::from(r.y) - i32::from(v.y)) as i16;
+                    conn.render_composite(render::PictOp::SRC, src.picture, 0u32, b.target.picture,
+                        sx, sy, 0, 0, r.x, r.y, r.width, r.height)?;
+                }
+                conn.render_composite(render::PictOp::OVER, b.mask.picture, 0u32, b.target.picture,
+                    0, 0, 0, 0, 0, 0, full.width, full.height)?;
+                conn.copy_area(b.target.pixmap, overlay.window, self.gc, 0, 0, 0, 0, full.width, full.height)?;
+            }
+            Storage::Software { frame, strip } => {
+                if let Some(c) = update { overlay.software = Some(c); }
+                let Some(c) = &overlay.software else { return Ok(()); };
+                let width = usize::from(c.pw);
+                strip.resize(width * 32 * 4, 0);
+                for first in (0..c.ph).step_by(32) {
+                    let rows = (c.ph - first).min(32);
+                    let len = usize::from(rows) * width * 4;
+                    for row in 0..rows {
+                        let y = origin.1 + i32::from(first + row);
+                        for x in 0..width {
+                            let screen_x = origin.0 + x as i32;
+                            let mask_offset = (usize::from(first + row) * width + x) * 4;
+                            let mask = &c.data[mask_offset..mask_offset + 4];
+                            let under = match (&*frame, self.previous) {
+                                (Some(f), Some(v)) if (0..i32::from(v.height)).contains(&(y - i32::from(v.y)))
+                                    && (0..i32::from(v.width)).contains(&(screen_x - i32::from(v.x))) => {
+                                    let sx = (v.source_x + (f64::from(screen_x - i32::from(v.x)) + 0.5) * v.dx) as usize;
+                                    let sy = (v.source_y + (f64::from(y - i32::from(v.y)) + 0.5) * v.dy) as usize;
+                                    let off = (sy.min(usize::from(f.height)-1) * usize::from(f.width)
+                                        + sx.min(usize::from(f.width)-1)) * 4;
+                                    &f.pixels[off..off+3]
+                                }
+                                _ => &[0x30, 0x23, 0x15][..],
+                            };
+                            let out = (usize::from(row) * width + x) * 4;
+                            strip[out + 3] = 255;
+                            for k in 0..3 {
+                                strip[out+k] = mask[k] + (u16::from(under[k]) * u16::from(255-mask[3]) / 255) as u8;
+                            }
+                        }
+                    }
+                    put(conn, overlay.window, self.gc, self.depth, c.pw, rows, &strip[..len], 0, first as i16)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn release(&mut self, conn: &RustConnection) {
         if let Storage::Server(render) = &mut self.storage {
             if let Some(src) = render.source.take() {
@@ -400,11 +532,10 @@ mod tests {
         let encoded = (360, 240);
         let reference = (240, 480);
         let normal = display_geometry((480, 403), reference, None);
-        assert_eq!(normal.label(encoded, None, 480),
-                   "Source 360×240   ·   Display 202×403 px   ·   Fit 84% of 240×480");
+        assert_eq!(normal.dimensions(encoded, 480), "Source 360×240   ·   Display 202×403 px · Ref 240×480");
+        assert_eq!(normal.zoom_label(false), "Fit 84%");
         let hidpi = display_geometry((960, 806), reference, None);
-        assert_eq!(hidpi.label(encoded, None, 480),
-                   "Source 360×240   ·   Display 403×806 px   ·   Fit 167.9% of 240×480");
+        assert_eq!(hidpi.zoom_label(false), "Fit 167.9%");
     }
 
     #[test]

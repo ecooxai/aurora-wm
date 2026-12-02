@@ -126,7 +126,7 @@ impl Aurora {
 
     fn add_hardware_entries(&self, rows: &mut Entries) {
         let m = &self.metrics;
-        info(rows, "Computer", "CPU", format!("{} · {} · {:.0}% · {}", m.cpu_model, m.cpu_status, m.cpu_usage, format_cpu_clock(m.cpu_mhz)));
+        info(rows, "Computer", "CPU", format!("{} · {}", m.cpu_model, clock_and_load(m.cpu_mhz, m.cpu_status.clone())));
         if self.settings.tab == SettingsTab::Power {
             info(rows, "Computer", "RAM", format!("{} / {}", format_kib(m.ram_used_kb), format_kib(m.ram_total_kb)));
             info(rows, "Computer", "Swap", format!("{} / {}", format_kib(m.swap_used_kb), format_kib(m.swap_total_kb)));
@@ -134,11 +134,11 @@ impl Aurora {
         for gpu in &m.gpu_usage {
             let source = match gpu.load {
                 GpuLoad::Percent(_) => "Device utilization reported by the graphics driver.",
-                GpuLoad::VisibleEngines(_) => GPU_CLIENT_HINT,
+                GpuLoad::VisibleEngines(_) => GPU_ESTIMATE_HINT,
                 GpuLoad::Sleeping => "The adapter is runtime-suspended.",
                 GpuLoad::Unavailable => "The driver did not provide a usable activity reading.",
             };
-            rows.push(Entry::new("Computer", &gpu.name, &gpu.name, format!("GPU · {}", gpu.load.label()),
+            rows.push(Entry::new("Computer", &gpu.name, &gpu.name, format!("{} · {}", gpu.kind_label(), gpu.status()),
                 String::new(), vec![source.to_owned()], RowAction::Details));
         }
         if self.settings.tab == SettingsTab::Power {
