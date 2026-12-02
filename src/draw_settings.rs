@@ -435,7 +435,7 @@ impl Aurora {
         let hint = match (gpu_estimate, selected_clock) {
             (true, true) => "GPU* estimates visible engines. Set = driver-selected clock.",
             (true, false) => GPU_ESTIMATE_HINT,
-            (false, true) => "Set = driver-selected clock, retained while the GPU sleeps.",
+            (false, true) => "Set = driver-selected clock.",
             (false, false) => "Battery mode and live resource pressure.",
         };
         let width = i32::from(c.width) - sx - 24;
