@@ -64,7 +64,17 @@ use crate::files::*;
 
 const POWER_TEXT_SIZE: f32 = 12.5;
 const POWER_COLUMN_GAP: i32 = 10;
-pub(crate) const POWER_RIGHT_MARGIN: i32 = 14;
+const POWER_RIGHT_MARGIN: i32 = 14;
+
+fn power_rail_x(width: i32) -> i32 {
+    width - POWER_RIGHT_MARGIN + 5
+}
+
+pub(crate) fn power_rail_target(width: i32, view: crate::settings_list::Viewport, count: usize, x: i32, y: i32) -> Option<usize> {
+    let in_gutter = (power_rail_x(width) - 4..width).contains(&x);
+    let in_track = (view.top..view.top + view.step * view.rows as i32).contains(&y);
+    (count > view.rows && in_gutter && in_track).then(|| view.rail_offset(count, y))
+}
 
 pub(crate) struct PowerRow {
     label: &'static str,
@@ -574,7 +584,7 @@ impl Aurora {
         for (i, row) in rows.iter().skip(offset).take(view.rows).enumerate() {
             columns.draw(c, &self.regular, &self.bold, row, view.top + i as i32 * view.step);
         }
-        view.rail(c, columns.right + 5, offset, rows.len());
+        view.rail(c, power_rail_x(i32::from(c.width)), offset, rows.len());
     }
 
     pub(crate) fn power_view(&self) -> crate::settings_list::Viewport {
@@ -1561,6 +1571,38 @@ mod power_column_tests {
                 let gap_start = longer_clock[0].0 - (POWER_COLUMN_GAP - 2) * i32::from(scale);
                 assert!(ink(&long_name, gap_start, longer_clock[0].0).is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn two_battery_scrollbar_only_handles_the_empty_gutter_when_needed() {
+        let regular = Font::try_from_bytes(FONT_REGULAR).unwrap();
+        let bold = Font::try_from_bytes(FONT_BOLD).unwrap();
+        let width = i32::from(SETTINGS_MIN_WIDTH);
+        let columns = PowerColumns::new(width, &bold);
+        let packs = BatteryStatus { readings: vec![
+            BatteryReading { description: "Plugged in · BAT0 58% Discharging · ~3h 14m left".into(), watts: Some(7.2) },
+            BatteryReading { description: "BAT1 32% Charging".into(), watts: Some(24.0) },
+        ] };
+        let battery = columns.battery_rows(Some(&packs), &regular, &bold);
+        let count = battery.len() + 5; // CPU, GPU, RAM, Zram and Swap.
+        let normal = crate::settings_list::Viewport::new(346, 578 - 8, 24);
+        let short = crate::settings_list::Viewport::new(346, 440 - 8, 24);
+        assert!(short.rows < count && count <= normal.rows);
+
+        let rail = power_rail_x(width);
+        assert_eq!(power_rail_target(width, normal, count, rail, normal.top), None);
+        let last_y = short.top + short.rows as i32 * short.step - 1;
+        assert_eq!(power_rail_target(width, short, count, rail, last_y), Some(count - short.rows));
+        assert_eq!(power_rail_target(width, short, count, width - 1, short.top), Some(0));
+        assert_eq!(power_rail_target(width, short, count, rail, last_y + 1), None);
+        assert_eq!(power_rail_target(width, short, count, columns.right, short.top), None);
+        assert_eq!(power_rail_target(width, short, count, columns.right + 1, short.top), Some(0));
+        for row in [&battery[0], &PowerRow::new("CPU", "", Some(2499), "100%")] {
+            let c = render(row, width as u16, 2);
+            let readout = ink(&c, (columns.clock_right + POWER_COLUMN_GAP) * 2, width * 2);
+            assert!(!readout.is_empty());
+            assert!(readout.iter().all(|(x, _)| power_rail_target(width, short, count, x / 2, short.top).is_none()));
         }
     }
 
