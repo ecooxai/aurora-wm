@@ -548,7 +548,7 @@ impl Aurora {
     }
 
     pub(crate) fn switch_running_app(&mut self, forward: bool) -> AnyResult<()> {
-        let windows = self.task_client_windows();
+        let windows = self.workspace_client_windows();
         if windows.is_empty() {
             self.reset_alt_tab_sequence();
             return Ok(());
