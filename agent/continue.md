@@ -109,7 +109,7 @@ establish long-run memory behavior. Long monitoring leases included setup,
 multiple cases, screenshots, review and user-activity waits; no accepted
 individual build or test batch exceeded five minutes.
 
-The WM-only handoff took 1.537 s. The later Files-only replacement took 0.337 s
+The first WM-and-Files handoff took 1.537 s. The later Files-only replacement took 0.337 s
 without another WM restart. Xorg and session launchers were preserved.
 
 Initial rollback:
