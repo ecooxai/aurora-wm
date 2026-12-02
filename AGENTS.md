@@ -63,3 +63,8 @@ For physical iPad XLibre handoff, verify the target DRI driver path
 greetd. Use a reversible seat restart transaction requiring working
 panel, enabled touchscreen, WM, GLX and DRI3 registration. Preserve
 the original session launcher and distribution Xorg for recovery.
+
+After a reported iPad XLibre freeze, retain XLibre for diagnosis but restore
+the verified distribution Xorg launcher and default iPad manual launcher.
+Install current checksum-verified Aurora ARM64 release independently of
+the X server. Preserve existing Files clients across a WM-only reload.
