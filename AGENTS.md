@@ -89,3 +89,8 @@ postcheck in one bounded script; use a fresh normal Files process for longer
 sessions and for the final user-facing window.
 A crop from a stale or unmapped viewer is invalid evidence, even if its timing
 was correct; preserve the discarded attempt separately and repeat the capture.
+
+X window IDs may be reused after a client exits. Bind each protected client to
+its process start identity and mapped executable at the current transaction,
+and distinguish installation-time preservation from later user-active periods.
+Retain an invalid assertion with a separate evidence-backed correction.

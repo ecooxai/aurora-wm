@@ -23,7 +23,7 @@ Every listed run recorded CPU and RSS at one-second intervals. CPU percentages f
 | Native WM + Files release | bf2cde9 | 75.648 s | 77 | 1127.27 MiB | 183.00% | Passed |
 | Authenticated private `:11` smoke | bf2cde9 | 154.260 s | 156 | 233.48 MiB | 21.01% | Passed |
 | ARM64 WM + Files release | bf2cde9 | 82.944 s | 84 | 1176.20 MiB | 189.00% | Passed |
-| `cargo test --locked --all-targets` | 2fac6b5 | 2.747 s | 4 | 319.11 MiB | 75.04% | Passed |
+| `cargo test --locked --all-targets` | 2fac6b5 | 2.747 s | 4 | 319.11 MiB | 75.04% | 132 passed, zero failed |
 | Native Files release | 2fac6b5 | 51.027 s | 52 | 559.05 MiB | 102.00% | Passed |
 | Focused authenticated private `:11` video smoke | 2fac6b5 | 8.946 s | 10 | 242.36 MiB | 62.04% | Passed |
 | ARM64 Files release | 2fac6b5 | 53.511 s | 55 | 754.26 MiB | 95.10% | Passed |
@@ -38,7 +38,7 @@ cargo build --release --locked --bin aurora-files
 cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.30 --bin aurora-files
 ```
 
-All accepted individual builds and test batches finished in under five minutes. Two short second-iteration private-smoke harness attempts corrected the X11 class selector and the private display width before the accepted 750×500 run. They did not operate the physical desktop.
+All accepted individual builds and test batches finished in under five minutes. Two second-iteration private-smoke harness attempts were retained as failures: the class-selector attempt took **3.754 s / 5 samples**, and the geometry-guard attempt took **3.756 s / 5 samples**. The first used the WM_CLASS instance string where the class string was required; the second correctly found the viewer but the 1280-pixel private screen produced a 640×500 window. Correcting the class and using the tablet-sized private screen produced the accepted 750×500 run. Neither attempt operated the physical desktop or demonstrated an application failure.
 
 ## Verified binary digests
 
@@ -52,13 +52,13 @@ All ARM outputs were verified as ELF64 AArch64 with `/lib/ld-linux-aarch64.so.1`
 | Final native Files | `e1897cbb0528cca4241801c2c9789326c9d1662680783311c396da3095b39320` |
 | First-iteration native WM | `058e435c48be3f221ee4200d0a9d064a532422063d1acad13d83c5ca6dc5ac93` |
 | First-iteration native Files | `6c96286990bb9f87b30792c3dc515a2c38cf52a01a22a9192564961bc80ab83b` |
-| Preserved original mapped Files | `9df8d05065a6e29210c7ab71d70f4868a39203754d32cb841401cd856c984e27` |
+| Original Files at the installation handoffs (historical) | `9df8d05065a6e29210c7ab71d70f4868a39203754d32cb841401cd856c984e27` |
 
 ## Protected device handoff
 
 Tests used the real iPad Xorg `:0` session, 1536×2048, normal `tablet` account, real `/home/tablet` HOME. Disposable tests used only isolated supported XDG config/cache/state paths. Device access held `/run/lock/meakmcp-ipad-gpu-test.lock`; a one-second monitor owned each bounded test lease.
 
-The first handoff backed up both binaries, verified staging hashes/architecture, copied to same-filesystem temporary names, atomically replaced the canonical binaries, and invoked only the supported `aurora-wm --restart-wm`. It completed in **1.537 s**. WM PID **1112**, Xorg PID **1109**, their process start identities, original Files PID **1562**, and original class-bearing client windows **0x600000** and **0x800001** remained present. Original Files had no descendant terminal jobs at the fresh handoff snapshot. The original Files process retained its older mapped binary and in-process viewer state.
+The first handoff backed up both binaries, verified staging hashes/architecture, copied to same-filesystem temporary names, atomically replaced the canonical binaries, and invoked only the supported `aurora-wm --restart-wm`. It completed in **1.537 s**. WM PID **1112**, Xorg PID **1109**, their process start identities, original Files PID **1562**, and original class-bearing client windows **0x600000** and **0x800001** remained present. Original Files had no descendant terminal jobs at the fresh handoff snapshot. At this handoff, the original Files process retained its older mapped binary and in-process viewer state. This is a handoff-specific observation, not a claim that its PID survived subsequent user activity; see the final receipt.
 
 Backup: `/root/gpt-6.2-astra-ipad_test_deploy-wtruby-clipboard-zoom-20261202T150637Z`.
 
@@ -100,7 +100,9 @@ That review found a real small-window cosmetic defect: the video HUD's rectangul
 
 `private-v2/` passed the focused 750×500 native check, including clean footer corners, paused expiry, hidden information, and pointer-through input. Independent reviewers accepted all six captured frames.
 
-`physical/video-v2/` passed target guards in **12.474 s** at the actual tablet geometry **[60, 80, 750, 500]**, using the final installed Files hash. Independently accepted frames are `paused-footer-on/off.png`, `100-percent-footer-on/off.png`, `hidden-info-on/off.png`, and `pointer-through-badge.png` / `pointer-expired.png`: both formerly rectangular corner cutouts are gone; the footer remains continuous outside the pill and restores cleanly after expiry. The late `playing-on/off.png` and `paused-after-playback.png` are **excluded** because a Power Settings panel overlapped the viewer. A subsequent read-only XI2 observation confirmed physical touch activity in a newly opened original Files image window; that user-owned window was preserved. This establishes current activity, not the cause of every earlier invalid capture.
+`physical/video-v2/` passed target guards in **12.474 s** at the actual tablet geometry **[60, 80, 750, 500]**, using the final installed Files hash. Independently accepted frames are `paused-footer-on/off.png`, `100-percent-footer-on/off.png`, `hidden-info-on/off.png`, and `pointer-through-badge.png` / `pointer-expired.png`: both formerly rectangular corner cutouts are gone; the footer remains continuous outside the pill and restores cleanly after expiry. The late `playing-on/off.png` and `paused-after-playback.png` are **excluded** because a Power Settings panel overlapped the viewer. A subsequent read-only XI2 observation confirmed physical touch activity targeting window **0x600003**. Its ownership was initially inferred from an older XID association; later process checks showed that this client ID range had been reused, so it does not establish that PID1562 owned that image at the time. No close or input action was sent to that user-owned image after activity was detected. The observation establishes current activity, not the cause of every earlier invalid capture.
+
+A subsequent **45-second read-only observation recorded zero input events**. The final short transaction then continuously watched for non-XTEST physical input and would abort on it. `physical/playing-final/` passed its owned-process, hash, geometry, and foreground guards in **5.392 s**, using the final installed binary at 750×500. `playing-hud-on.png` shows **120%** matching the footer, `playing-098.png` remains visible at **0.9811 s**, and `playing-hud-off.png` is clear at **1.1114 s**. The video frame/progress advances from **0:02 to 0:03 to 0:04** in the paired and follow-up screenshots; the badge corners remain clean. Independent final visual review passed. No physical input was recorded during this final transaction.
 
 ### Measurement limits
 
@@ -114,8 +116,40 @@ The first physical monitoring lease lasted **1419.039 s** with **1419 one-second
 
 Across that mixed physical session: system CPU maximum **78.5%**, available RAM minimum **1166.58 MiB**, and WM RSS maximum **52.31 MiB**. The system peak coincided with an ffmpeg process and test Files activity. These maxima include capture/decoding and are not an idle comparison. A pre-install capture-free eight-sample interval had system CPU mean **33.07%**, maximum **39.51%**, WM CPU maximum **13%**, WM RSS **19.11 MiB**, and minimum available RAM **997.06 MiB**; ambient applications changed during the session, so it is not a controlled benchmark.
 
+The second physical lease recorded **347 samples over 347.034 s**, including the confirmed user-active period; it was released while waiting for a quiet desktop. Its maximum system CPU was 57.35%, minimum available RAM 1164.92 MiB, and maximum WM RSS 52.81 MiB. Its duration over five minutes includes review and coordination, not one slow software operation. The final short lease recorded **23 samples over 23.040 s**, including launch, playback and screenshot work; its maximum system CPU was 66.01% and minimum available RAM 1143.66 MiB. All three leases were stopped and released.
+
+### Final capture-free interval
+
+The final ordinary Files window was open and frontmost during **10.221 s / 10 samples** with no screenshot, test input, or media test process active. Exact interval: epoch 1796226489.548–1796226499.770. The process monitor samples by executable name, so **Files statistics aggregate the existing PID55697 and new PID56184**; they are not an isolated benchmark of the newly opened process. Defunct Files processes contribute zero CPU/RSS.
+
+| Measurement | Mean | Maximum / range |
+|---|---:|---:|
+| Whole-system CPU | 6.39% | 14.85% maximum |
+| WM PID1112 CPU | 3.50% | 19.00% maximum |
+| WM PID1112 RSS | 52.81 MiB | 52.81–52.81 MiB |
+| Both live Files processes CPU | 0.20% | 1.00% maximum |
+| Both live Files processes RSS | 28.31 MiB | 28.31–28.31 MiB |
+| Xorg PID1109 CPU | 0.70% | 2.00% maximum |
+| Xorg PID1109 RSS | 101.86 MiB | 101.86–101.86 MiB |
+| Available RAM | 1212.07 MiB | 1201.98–1220.78 MiB |
+
+A separate timestamped final snapshot measured **8.14 MiB RSS** for the newly delivered Files PID56184 and **20.17 MiB RSS** for existing Files PID55697. These are current per-process snapshots, not retroactively separated CPU samples.
+
+WM RSS is **33.70 MiB above** the pre-install 19.11 MiB reading. This is an unresolved cross-version/session-state difference; the 10.221-second stable interval neither proves a leak nor proves a memory reduction. Source review found that the icon edit adds no persistent fields or heap caches. Existing `wallpaper_pixels`, `wallpaper_cache`, and physical RGBA canvas allocations can account for large resident buffers (one 1536×2048 RGBA surface is 12 MiB), and allocator retention is a plausible contributor; those renderer/cache implementations were not changed by this task. The measured increase is not attributed to them without a controlled comparison.
+
 ## Final delivery receipt
 
-Pending the final unobscured playback pair, frontmost normal Files launch from the final binary, capture-free settled resource interval, and final protected-session/lease-release receipt. The original older Files process and its subsequently opened user image must remain intact. The user should use the new normal Files window for the updated in-process viewer.
+**Current-state verification passed**, with all final visual gates accepted. The new normal-profile Files process is **PID56184**, window **0xc00000**, title **Aurora Files**, open at **`/home/tablet/Desktop/testgpu`** and verified frontmost. It uses real `/home/tablet` HOME and no XDG config/cache/state overrides. Its `/proc/56184/exe` hash and inode match the final canonical installed Files binary. The pre-existing current Files process **PID55697** also maps that same final binary and remains intact. WM **PID1112 / start tick8888** and Xorg **PID1109 / start tick8861** retain their initial process identities. The fresh pretransaction client set **0x600000 and 0x800001** remains present alongside the delivered window.
 
-Iteration 1 was held at 90/100 after the corner defect was found. Iteration 2 remains under acceptance review until the final delivery receipt is complete; builds alone do not justify a final score.
+The final transaction's original script result is retained unaltered as `final-delivery/result.json`: it reports a failed **stale assertion about PID1562** after successfully completing the playback pair, normal Files launch, and settled sampling. This failure is not rewritten as a clean script pass. Read-only reconciliation found that PID1562 is defunct with **normal exit status0** (`wait_status=0`, `exit_signal=17`). A bounded kernel-journal check for 15:37–15:49 UTC returned no matching segfault, OOM, killed-process or Aurora crash records. Existing WM-child Files PID55697 started at **15:38:32**, before the final transaction. The exact cause of the older process's exit/relaunch is not established; no test targeted PID1562 for termination. XID reuse is explicitly not treated as proof of process continuity. Both installation handoffs had separately verified PID1562 alive, and the final transaction preserved its actual fresh starting clients.
+
+The reconciled authoritative state is recorded in `final-delivery/reconciled-final-receipt.json`, supported by `verified-state.json`, `exit-and-cleanup.json`, the unchanged original script result, the fresh before/after window snapshots, and `settled-resource-summary.json`. The timing/monitor helpers are retained in the ignored artifact directory for audit. Final verification found no remaining test viewer, XI2 watcher, or device resource monitor, confirmed the lease release receipt, and successfully acquired/released the shared lock non-blockingly. No Xorg restart, reboot, or driver changes occurred.
+
+The original older Files mapping is a historical handoff fact; the two live Files processes at delivery both use the final binary. Use the newly opened frontmost window for the updated viewer.
+
+## Iteration score and remaining limits
+
+- **Iteration1:90/100.** Functional image/video behavior passed, but the small-window video corner artifact required correction.
+- **Iteration2:96/100.** Clipboard25/25; zoom feedback39/40; compatibility/stability/resources22/25; provenance/notes10/10. The corrected physical corners, stationary and paused expiry, playing expiry, latest-change reset, hidden-information independence, normal browser path, pointer routing, final installed provenance, and current-session preservation all have evidence.
+
+The remaining points reflect scope limits: physical finger/pinch behavior was source-reviewed rather than systematically exercised by a human; screenshot timing is bounded by event/presentation latency; and short, changing-session CPU/RSS observations are not a controlled long-duration performance benchmark. No 100/100 or broad resource-improvement claim is made.

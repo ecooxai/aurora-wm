@@ -1,116 +1,126 @@
-# Aurora clipboard icons and media zoom feedback — final desktop checks pending
+# Aurora clipboard icons and media zoom feedback — verified iPad delivery
 
-Status on 2026-12-02: the updated WM and second-iteration Files binary are
-installed on the physical iPad. Source, required builds, icon checks and the
-listed image/video checks passed. Final desktop input is paused because real
-user touch is active in an original Files image window. This handoff records
-verified work and the remaining gates; it does not declare validation complete.
+Completed on 2026-12-02. The updated WM is running on the physical iPad's `:0`
+desktop. The corrected Files binary is installed, and a verified fresh ordinary
+Files window is frontmost at `/home/tablet/Desktop/testgpu`. All final desktop
+checks passed; test viewers, activity watchers and monitoring leases were cleaned
+up. The final engineering assessment is **96/100**.
 
-## Source and current installation
+## Source and implementation
 
 Task branch: `gpt-6.2-astra-inspect_aurora-clipboard-zoom-feedback`.
 Final source: `2fac6b56eea134c4eb0d488bae8420d47441ec64`.
 Initial implementation: `bf2cde9aead5b1e0eb7a6be722d5867f16970a7b`.
-Baseline: clean v0.6.6 worktree at `2a23714` in
-`/mnt/p3/project/aurorawm-gpt-6.2-astra-v064`. The older Aurora checkout was on
-an iPad Xorg-restoration branch. Keep the existing touchpad, viewer-information
-and Power fixes from the newer baseline. Cargo version and dependencies are
-unchanged; this task has not created a new release tag or merged into main.
+Baseline: clean v0.6.6 source at `2a23714`, in
+`/mnt/p3/project/aurorawm-gpt-6.2-astra-v064`. Use this worktree rather than the
+older checkout on the iPad Xorg-restoration branch. Existing touchpad, viewer
+information and Power fixes are retained. Cargo version and dependencies are
+unchanged. This task did not create a release tag or merge into main.
+
+Clipboard glyphs use clear rounded outlines: clipboard, overlapping Copy pages,
+Select All brackets and mirrored Undo/Redo return arrows. Existing actions and
+hit areas remain consistent with their symbols. The topbar clipboard opens
+history on a tap and performs its existing paste action on a long press.
+
+Image and video viewers show the actual source-pixel zoom percentage at their
+center after a changed user zoom. The latest changed scale starts a 1000 ms
+monotonic deadline; the existing event/render loop removes the badge at expiry.
+Fit and 100% share this feedback when they change scale. Initial fit, resize,
+unchanged Fit and panning do not start it. Information controls remain
+independent, idle images repaint once at expiry, and paused video restores its
+retained frame. The video HUD stays below the input plane and its bounding shape
+preserves the footer through transparent rounded corners.
 
 The [verification report](reports/gpt-6.2-astra-ipad_test_deploy-wtruby-clipboard-zoom.md)
-contains the exact commands, digests, measured costs, accepted screenshots and
-excluded captures. The [v0.6.6 handoff](archive/continue-2026-12-02-v0.6.6.md)
-preserves the preceding release and Ruby desktop history.
+contains exact commands, digests, timings, accepted and excluded screenshots,
+resource measurements and the reconciled final receipt. The preceding release
+is archived in [the v0.6.6 handoff](archive/continue-2026-12-02-v0.6.6.md).
+
+## Verification and iterations
+
+Iteration 1 passed 132 locked tests, native and AArch64 builds, normal-scale and
+physical scale-2 clipboard inspection, and guarded image/video zoom, Fit, hidden
+information, repeated-zoom timing, seeking and input-through checks. It was held
+at **90/100** when review identified a rectangular backing visible outside the
+video badge's rounded corners over the footer.
+
+Iteration 2 added only the 25-line HUD bounding-shape correction in
+`video_ui.rs`. Independent source review and native/physical visual checks
+confirmed the correction. Final unobscured playing-video captures also passed:
+120% matched the displayed geometry, playback advanced, and the badge cleared
+cleanly after approximately one second. No source changes followed verification.
+
+| Final-source gate | Elapsed | Result |
+|---|---:|---|
+| Locked all-target tests | 2.747 s | 132 passed |
+| Native Files release build | 51.027 s | Passed |
+| ARM64 Files release build | 53.511 s | Passed |
+| Focused private video smoke | 8.946 s | Passed |
+| Guarded physical correction batch | 12.474 s | Accepted paused, hidden-info and input-through pairs passed |
+| Final unobscured playing-video check | 5.392 s | Passed |
+| Capture-free settled sample | 10.221 s | Ten one-second samples, no touch activity |
+
+Earlier occluded or stale-window captures are excluded in the report. The final
+playing check closed the remaining playback gate. Timestamp bounds include
+injected-command and presentation latency; deterministic tests verify the
+1000 ms deadline. Physical interaction checks used injected keyboard/pointer
+input and do not constitute a manual finger-pinch test.
+
+## Final desktop and binary receipt
+
+| Component | Verified final state |
+|---|---|
+| Xorg | PID 1109, start identity 8861, same physical `:0` server |
+| Aurora WM | PID 1112, start identity 8888, updated binary running |
+| Pre-existing Files | PID 55697, final installed Files digest, preserved in the final transaction |
+| Fresh ordinary Files | PID 56184, window `0xc00000`, final digest, frontmost at `/home/tablet/Desktop/testgpu` |
+| Protected pre-final clients | `0x600000` and `0x800001` preserved |
+| Cleanup | Test viewers, monitors and activity watchers stopped; device test lock available |
 
 | Installed ARM64 binary | SHA-256 |
 |---|---|
 | WM | `bced8b2b0cee3e0cc2f7ec07c5a35453866be05bd70c060732004fd7d41a4dba` |
 | Files | `788f6dd60ef559ff71cd127cf0b7862f2e41ecc0baee64ac41f76686417a5b5e` |
 
-## Resulting behavior
+Both installation handoffs verified the then-original Files PID 1562 alive.
+It later exited normally with exit code 0 during the broader interactive period;
+the responsible action is unestablished. Window IDs were reused, so their
+continuity alone does not establish process continuity. The final transaction
+preserved the verified pre-existing Files PID 55697 and left PID 56184 for the
+user. The report retains the stale failed assertion and its separate reconciled
+receipt instead of rewriting that history.
 
-Clipboard glyphs now use clear rounded outlines: clipboard, overlapping Copy
-pages, Select All brackets and mirrored Undo/Redo return arrows. The existing
-shortcut actions and hit areas are unchanged. The topbar clipboard still opens
-history on a tap and performs its existing paste action on a long press.
+Final receipt:
+`target/gpt-6.2-astra-ipad_test_deploy-wtruby-clipboard-zoom/final-delivery/reconciled-final-receipt.json`.
 
-Image and video viewers show the actual source-pixel zoom percentage at the
-center after a changed user zoom. A monotonic deadline is set to 1000 ms after
-the latest changed scale; the existing render loop clears the badge at expiry.
-Explicit Fit and 100% use the same feedback when they change scale. Initial fit,
-resize, unchanged Fit and panning do not start it. Information controls remain
-independent. Idle images repaint once at expiry, and paused video restores its
-retained frame. The small video HUD stays below the input plane and its rounded
-bounding shape preserves underlying footer pixels through transparent corners.
+## Resources and recovery
 
-## Verified checks
+CPU and RSS were sampled once per second during builds and tests. In the final
+10.221 s capture-free interval, WM CPU averaged 3.5% of one core and its RSS
+stayed at 52.81 MiB. System CPU averaged 6.39% with a 14.85% maximum; available
+RAM remained at least 1201.98 MiB. The two current Files processes together
+averaged 0.2% of one core and used 28.31 MiB RSS; these are aggregate values.
 
-The first source passed all 132 locked tests, native and AArch64 release builds,
-and authenticated private `:11` GUI checks. Clipboard symbols were independently
-inspected at normal scale and on the physical iPad at scale 2.
+The WM RSS is higher than the earlier pre-install observations. Those readings
+span different software versions and UI/cache states, so they are not a matched
+memory comparison. Existing pixel buffers and allocator retention are plausible
+contributors, not a demonstrated cause. The short stable interval does not
+establish long-run memory behavior. Long monitoring leases included setup,
+multiple cases, screenshots, review and user-activity waits; no accepted
+individual build or test batch exceeded five minutes.
 
-Guarded physical image checks passed in 10.606 s: zoom, latest-change timeout
-reset, source-pixel 100%, Fit 24.4%, unchanged Fit, hidden information and panning.
-An ordinary normal-profile Files browser also passed an image HUD/expiry check.
-The first guarded physical video batch passed in 21.068 s, including playing
-and paused feedback, keyboard/pointer zoom, Fit, seeking and input through the
-badge. Captured visibility bounds were approximately one second; deterministic
-unit coverage verifies the 1000 ms deadline. Screenshot timestamps include
-injected-command and presentation latency.
-
-Iteration 1 was held at 90/100 when review found bright rectangular video-HUD
-corner cutouts over the footer in a small window. Iteration 2 added only the
-25-line bounding-shape correction in `video_ui.rs`. Peer review, rebuilt binaries,
-private tests and physical paused/100%/hidden-information/input-through pairs
-confirm that defect is corrected. No other source changes followed.
-
-| Final-source gate | Elapsed | Result |
-|---|---:|---|
-| Locked all-target tests | 2.747 s | Passed |
-| Native Files release build | 51.027 s | Passed |
-| ARM64 Files release build | 53.511 s | Passed |
-| Focused private video smoke | 8.946 s | Passed |
-| Guarded physical video correction batch | 12.474 s | Accepted pairs passed; late playing frames excluded |
-
-CPU and RSS were sampled once per second. Long physical leases include setup,
-multiple cases, screenshots, review and activity waits, and are not single slow
-application operations. Their mixed-session samples do not establish an idle
-performance comparison. The report records the measured peaks and limitations.
-
-## Remaining desktop gates
-
-- Capture an unobscured post-fix playing-video HUD/expiry pair. Late second-
-  iteration playing frames were covered by Power Settings and are excluded.
-- Take a short capture-free settled resource sample without user interaction.
-- Leave a new, frontmost ordinary Files window from the final installed digest.
-- Verify all protected process/window identities and release the final test lease.
-
-Current touch activity was directly observed in the original Files image child
-`0x600003`. Preserve it together with the original browser and other clients.
-It does not establish the causes of earlier invalid captures. Wait for a quiet
-interaction interval before the remaining desktop inputs, then append the final
-receipt and final acceptance score to the report and this handoff.
-
-## Session preservation and recovery
-
-The WM-only handoff completed in 1.537 s. WM PID 1112, Xorg PID 1109, original
-Files PID 1562 and original clients `0x600000` / `0x800001` retained their
-identities. The subsequent Files-only replacement completed in 0.337 s without
-another WM restart. Original processes and newly opened user-owned windows must
-remain intact. The existing Xorg server and session launchers were preserved.
+The WM-only handoff took 1.537 s. The later Files-only replacement took 0.337 s
+without another WM restart. Xorg and session launchers were preserved.
 
 Initial rollback:
 `/root/gpt-6.2-astra-ipad_test_deploy-wtruby-clipboard-zoom-20261202T150637Z`.
 Files-only rollback:
 `/root/gpt-6.2-astra-ipad_test_deploy-wtruby-files-v2-20261202T153729Z`.
 
-A preserved old Files browser constructs new image/video viewers in its own
-process, so media opened from it still uses its old code. The final user-facing
-window must be a fresh ordinary Files process from the canonical binary. Normal
-Files-opened images and videos have no one-minute limit. Only the built-in
+A browser process can retain its old viewer code after an executable is replaced;
+the delivered fresh ordinary Files window is bound to the final digest. Ordinary
+Files-opened image/video viewers have no one-minute limit. Only the built-in
 `--image-viewer <image>` transient screenshot mode intentionally exits after
-60 seconds; keep any test of that mode inside one bounded guarded transaction.
-
-Raw diagnostics remain in the ignored task artifact directory named in the
-report. No private desktop screenshots, environment dumps or binary artifacts
-are included in the task's source-documentation commits.
+60 seconds. Raw diagnostics stay in the ignored task artifact directory; private
+desktop screenshots, environment dumps and binary artifacts are not published
+in the task's source-documentation commits.
