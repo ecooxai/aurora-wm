@@ -1123,7 +1123,7 @@ pub(crate) fn save_app_commands(settings: &SettingsState) -> AnyResult<()> {
     fs::write(
         path,
         format!(
-            "terminal={}\nbrowser={}\nphoto={}\nvideo={}\nsleep_after_secs={}\nbrightness_percent={}\ncompositor_enabled={}\ndock_in_topbar={}\nauto_power_saver_enabled={}\nauto_power_saver_minutes={}\nshortcut_folder={}\nshortcut_terminal={}\nshortcut_clipboard={}\nshortcut_screenshot={}\ngdk_scale={}\ntopbar_keyboard={}\ntopbar_clipboard={}\ntopbar_screenshot={}\ntopbar_recording={}\ntopbar_display={}\ntopbar_audio={}\ntopbar_wifi={}\n",
+            "terminal={}\nbrowser={}\nphoto={}\nvideo={}\nsleep_after_secs={}\nbrightness_percent={}\ncompositor_enabled={}\ndock_in_topbar={}\nauto_power_saver_enabled={}\nauto_power_saver_minutes={}\nshortcut_folder={}\nshortcut_terminal={}\nshortcut_clipboard={}\nshortcut_screenshot={}\ngdk_scale={}\ntopbar_keyboard={}\ntopbar_clipboard={}\ntopbar_screenshot={}\ntopbar_recording={}\ntopbar_display={}\ntopbar_audio={}\ntopbar_wifi={}\ntouchpad_tap_to_click={}\n",
             clean(&settings.terminal_command),
             clean(&settings.browser_command),
             clean(&settings.photo_command),
@@ -1148,6 +1148,7 @@ pub(crate) fn save_app_commands(settings: &SettingsState) -> AnyResult<()> {
             u8::from(settings.topbar_icons.display),
             u8::from(settings.topbar_icons.audio),
             u8::from(settings.topbar_icons.wifi),
+            u8::from(settings.input.tap_to_click),
         ),
     )?;
     Ok(())

@@ -326,7 +326,10 @@ impl Default for SettingsState {
         let auto_power_saver_enabled =
             read_bool_setting("auto_power_saver_enabled", auto_power_saver_minutes > 0);
         Self {
-            input: Default::default(),
+            input: crate::input_settings::InputState {
+                tap_to_click: read_bool_setting("touchpad_tap_to_click", true),
+                ..Default::default()
+            },
             tab: SettingsTab::Display,
             startup_scope: Default::default(),
             list: Default::default(),
