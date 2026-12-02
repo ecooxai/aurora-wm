@@ -422,11 +422,11 @@ pub(crate) enum GpuLoad {
 }
 
 pub(crate) const GPU_ESTIMATE_HINT: &str =
-    "≈ marks usage estimated from the busiest GPU engine observed in your processes.";
+    "* Estimated usage of the busiest GPU engine class in your processes.";
 
 impl GpuUsage {
     pub(crate) fn kind_label(&self) -> &'static str {
-        if matches!(self.load, GpuLoad::VisibleEngines(_)) { "GPU ≈" } else { "GPU" }
+        if matches!(self.load, GpuLoad::VisibleEngines(_)) { "GPU*" } else { "GPU" }
     }
 
     pub(crate) fn status(&self) -> String {

@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(nvidia_fields("N/A, 2100"), (None, Some(2100)));
         assert_eq!(nvidia_fields("37, [Not Supported]"), (Some(37.0), None));
         let idle = GpuUsage { name: "Intel".into(), clock_mhz: Some(300), load: GpuLoad::VisibleEngines(0.0) };
-        assert_eq!(idle.kind_label(), "GPU ≈");
+        assert_eq!(idle.kind_label(), "GPU*");
         assert_eq!(idle.status(), "300 MHz  0%");
         assert_eq!(GpuUsage { clock_mhz: None, load: GpuLoad::Sleeping, ..idle.clone() }.status(), "Sleeping");
         assert_eq!(GpuUsage { clock_mhz: Some(2100), load: GpuLoad::Unavailable, ..idle }.status(), "2.10 GHz  Unavailable");
