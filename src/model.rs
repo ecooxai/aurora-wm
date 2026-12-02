@@ -1365,8 +1365,8 @@ pub(crate) struct Aurora {
     pub(crate) app_menu_power_open: bool,
     /// Running network restart: its result message.
     pub(crate) net_restart_rx: Option<Receiver<String>>,
-    /// Currently shown topbar tooltip: (anchor x, label).
-    pub(crate) tooltip_shown: Option<(i32, String)>,
+    /// Currently shown topbar tooltip: (anchor x, full label, configured width).
+    pub(crate) tooltip_shown: Option<(i32, String, u16)>,
     pub(crate) topbar_status: TopbarStatus,
     pub(crate) osk: crate::touch_keyboard::TouchKeyboard,
 }

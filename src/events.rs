@@ -298,9 +298,8 @@ impl Aurora {
         } else if ev.window == self.ui.confirm_dialog && self.confirm_open() {
             self.redraw_close_confirm()?;
         } else if ev.window == self.ui.tooltip {
-            if let Some((_, text)) = self.tooltip_shown.clone() {
-                let tw = (measure_text(&self.regular, &text, 12.0) + 22) as u16;
-                self.redraw_tooltip(&text, tw)?;
+            if let Some((_, text, width)) = &self.tooltip_shown {
+                self.redraw_tooltip(text, *width)?;
             }
         } else if ev.window == self.ui.aurora_menu && self.aurora_menu_visible {
             self.redraw_aurora_menu()?;

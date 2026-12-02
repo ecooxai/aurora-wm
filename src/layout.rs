@@ -62,6 +62,13 @@ use crate::textutil::*;
 use crate::procutil::*;
 use crate::files::*;
 
+fn settings_vertical_bounds(screen_height: u16) -> (i16, u16) {
+    let height = 578.min(screen_height.saturating_sub(TOPBAR_HEIGHT + 2 * SETTINGS_MARGIN))
+        .max(440.min(screen_height));
+    let y = (TOPBAR_HEIGHT + SETTINGS_MARGIN).min(screen_height - height);
+    (y as i16, height)
+}
+
 impl Aurora {
     pub(crate) fn resize_to_root(&mut self) -> AnyResult<()> {
         let geom = self.conn.get_geometry(self.root)?.reply()?;
@@ -80,6 +87,7 @@ impl Aurora {
         self.wallpaper_cache[self.wallpaper_index] = Some(self.wallpaper_pixels.clone());
         self.hide_dock_more_menu()?;
         self.hide_recording_menu()?;
+        self.hide_tooltip()?;
         let dock = self.dock_geometry();
         let settings = self.settings_geometry();
         let folder = self.folder_geometry();
@@ -480,15 +488,9 @@ impl Aurora {
         let width = SETTINGS_TARGET_WIDTH
             .min(self.screen_width.saturating_sub(SETTINGS_MARGIN * 2))
             .max(SETTINGS_MIN_WIDTH.min(self.screen_width));
-        let height = 578u16
-            .min(
-                self.screen_height
-                    .saturating_sub(TOPBAR_HEIGHT + SETTINGS_MARGIN * 2),
-            )
-            .max(440.min(self.screen_height));
+        let (y, height) = settings_vertical_bounds(self.screen_height);
         // Docked against the right edge, under the topbar icons that open it.
         let x = self.screen_width.saturating_sub(width + SETTINGS_EDGE_GAP) as i16;
-        let y = (TOPBAR_HEIGHT + SETTINGS_MARGIN) as i16;
         (x, y, width, height)
     }
 
@@ -776,6 +778,14 @@ fn dock_overflow_visible_rows(height: u16) -> usize {
 #[cfg(test)]
 mod dock_layout_tests {
     use super::*;
+
+    #[test]
+    fn settings_panel_stays_inside_short_screens() {
+        assert_eq!(settings_vertical_bounds(1080), (64, 578));
+        assert_eq!(settings_vertical_bounds(480), (40, 440));
+        assert_eq!(settings_vertical_bounds(440), (0, 440));
+        assert_eq!(settings_vertical_bounds(320), (0, 320));
+    }
 
     #[test]
     fn task_slots_and_overflow_rows_stay_within_available_space() {

@@ -26,6 +26,46 @@ pub(crate) const CONFIRM_W: u16 = 380;
 pub(crate) const CONFIRM_H: u16 = 148;
 pub(crate) const TOOLTIP_H: u16 = 30;
 
+const TOOLTIP_PAD: i32 = 11;
+
+fn tooltip_bounds(screen: u16, anchor_x: i32, text_width: i32) -> (i32, u16) {
+    let screen = i32::from(screen.max(1));
+    let margin = 4.min((screen - 1) / 2);
+    let width = text_width.saturating_add(2 * TOOLTIP_PAD).clamp(1, screen - 2 * margin);
+    let x = (anchor_x - width / 2).clamp(margin, screen - width - margin);
+    (x, width as u16)
+}
+
+fn tooltip_label(font: &rusttype::Font<'static>, text: &str, width: u16) -> String {
+    let room = i32::from(width) - 2 * TOOLTIP_PAD;
+    if room < measure_text(font, "…", 12.0) && measure_text(font, text, 12.0) > room {
+        return String::new();
+    }
+    crate::settings_list::fit(font, text, 12.0, room)
+}
+
+#[cfg(test)]
+mod tooltip_tests {
+    use super::*;
+
+    #[test]
+    fn long_battery_tooltip_fits_the_screen_and_ellipsizes() {
+        let font = rusttype::Font::try_from_bytes(FONT_REGULAR).unwrap();
+        let text = "Plugged in · BAT0 58% Discharging · ~3h 14m left · 7.2 W · BAT1 32% Charging · 24.0 W";
+        let measured = measure_text(&font, text, 12.0);
+        for screen in [1, 4, 9, 16, 32, 36, 320, 600] {
+            for anchor in [0, i32::from(screen) / 2, i32::from(screen) - 1] {
+                let (x, width) = tooltip_bounds(screen, anchor, measured);
+                assert!(x >= 0 && width > 0 && x + i32::from(width) <= i32::from(screen));
+                let label = tooltip_label(&font, text, width);
+                assert!(measure_text(&font, &label, 12.0) <= (i32::from(width) - 2 * TOOLTIP_PAD).max(0));
+                if screen == 320 { assert!(label.ends_with('…')); }
+                if screen == 600 { assert_eq!(label, text); }
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ shortcuts
 
 pub(crate) const SHORTCUT_ACTIONS: [(&str, &str); 4] = [
@@ -779,14 +819,11 @@ impl Aurora {
                 if self
                     .tooltip_shown
                     .as_ref()
-                    .is_some_and(|(ax, t)| *ax == anchor_x && *t == text)
+                    .is_some_and(|(ax, t, _)| *ax == anchor_x && *t == text)
                 {
                     return Ok(());
                 }
-                self.tooltip_shown = Some((anchor_x, text.clone()));
-                let tw = (measure_text(&self.regular, &text, 12.0) + 22) as u16;
-                let tx = (anchor_x - i32::from(tw) / 2)
-                    .clamp(4, i32::from(self.screen_width.saturating_sub(tw)) - 4);
+                let (tx, tw) = tooltip_bounds(self.screen_width, anchor_x, measure_text(&self.regular, &text, 12.0));
                 self.conn.configure_window(
                     self.ui.tooltip,
                     &ConfigureWindowAux::new()
@@ -798,6 +835,7 @@ impl Aurora {
                 )?;
                 self.conn.map_window(self.ui.tooltip)?;
                 self.redraw_tooltip(&text, tw)?;
+                self.tooltip_shown = Some((anchor_x, text, tw));
             }
             None => self.hide_tooltip()?,
         }
@@ -821,7 +859,8 @@ impl Aurora {
             8,
             Color::rgb(30, 44, 54),
         );
-        c.draw_text(&self.regular, text, 11, 7, 12.0, Color::rgb(238, 248, 252));
+        let label = tooltip_label(&self.regular, text, w);
+        c.draw_text(&self.regular, &label, TOOLTIP_PAD, 7, 12.0, Color::rgb(238, 248, 252));
         self.upload_canvas(self.ui.tooltip, &c)
     }
 
