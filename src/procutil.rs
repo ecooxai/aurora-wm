@@ -621,39 +621,6 @@ pub(crate) fn move_to_trash(path: &Path) -> AnyResult<()> {
     Ok(())
 }
 
-pub(crate) fn file_uri(path: &std::path::Path) -> String {
-    let mut out = String::from("file://");
-    for ch in path.to_string_lossy().chars() {
-        match ch {
-            ' ' => out.push_str("%20"),
-            '#' => out.push_str("%23"),
-            '%' => out.push_str("%25"),
-            '\n' | '\r' => {}
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-pub(crate) fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
-    let raw = uri.strip_prefix("file://")?;
-    let mut out = String::new();
-    let mut chars = raw.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '%' {
-            let a = chars.next()?;
-            let b = chars.next()?;
-            let hex = format!("{a}{b}");
-            if let Ok(v) = u8::from_str_radix(&hex, 16) {
-                out.push(v as char);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    Some(PathBuf::from(out))
-}
-
 #[cfg(test)]
 mod paste_tests {
     use super::terminal_uses_native_paste_shortcut;

@@ -1201,13 +1201,12 @@ impl Aurora {
         let uri = self.atom(b"text/uri-list")?;
         let mut property = x11rb::NONE;
         if ev.selection == selection && ev.target == uri {
-            if let Some(path) = self.folder_drag.as_ref() {
+            if let Some(data) = self.folder_drag.as_deref().and_then(crate::file_uri::list_entry) {
                 property = if ev.property == x11rb::NONE {
                     ev.target
                 } else {
                     ev.property
                 };
-                let data = format!("{}\r\n", file_uri(path));
                 self.conn.change_property8(
                     PropMode::REPLACE,
                     ev.requestor,
@@ -1241,15 +1240,12 @@ impl Aurora {
             .conn
             .get_property(false, self.ui.folder, ev.property, uri, 0, 65535)?
             .reply()?;
-        let text = String::from_utf8_lossy(&reply.value);
         let mut copied = 0usize;
-        for line in text.lines() {
-            if let Some(path) = path_from_file_uri(line.trim()) {
-                if path.is_file() {
-                    let dst = self.folder_path.join(path.file_name().unwrap_or_default());
-                    if fs::copy(&path, dst).is_ok() {
-                        copied += 1;
-                    }
+        for path in crate::file_uri::local_paths(&reply.value) {
+            if path.is_file() {
+                let dst = self.folder_path.join(path.file_name().unwrap_or_default());
+                if fs::copy(&path, dst).is_ok() {
+                    copied += 1;
                 }
             }
         }

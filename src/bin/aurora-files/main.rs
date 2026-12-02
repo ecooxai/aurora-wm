@@ -12,6 +12,9 @@
 mod scale;
 mod canvas;
 mod fsmodel;
+#[path = "../../file_uri.rs"]
+#[allow(dead_code)] // Files offers drops; the WM also receives them.
+mod file_uri;
 mod imgwin;
 mod media_controls;
 mod viewer_move;
@@ -4432,22 +4435,18 @@ impl App {
         if ev.selection != self.xdnd.selection {
             return Ok(());
         }
-        let mut property = ev.property;
-        if let Some(drag) = self.file_drag.as_ref() {
-            if ev.target == self.xdnd.uri_list {
-                let uri = format!("file://{}\r\n", drag.path.to_string_lossy());
+        let mut property = x11rb::NONE;
+        if ev.target == self.xdnd.uri_list {
+            if let Some(data) = self.file_drag.as_ref().and_then(|drag| file_uri::list_entry(&drag.path)) {
+                property = if ev.property == x11rb::NONE { ev.target } else { ev.property };
                 self.conn.change_property8(
                     PropMode::REPLACE,
                     ev.requestor,
-                    ev.property,
+                    property,
                     self.xdnd.uri_list,
-                    uri.as_bytes(),
+                    data.as_bytes(),
                 )?;
-            } else {
-                property = x11rb::NONE;
             }
-        } else {
-            property = x11rb::NONE;
         }
         let notify = SelectionNotifyEvent {
             response_type: SELECTION_NOTIFY_EVENT,

@@ -128,6 +128,7 @@ mod pixels;
 mod system;
 mod textutil;
 mod procutil;
+mod file_uri;
 mod files;
 mod touch_keyboard;
 mod input_settings;
