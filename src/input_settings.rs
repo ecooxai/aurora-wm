@@ -1,4 +1,4 @@
-//! Session-only pointer tuning using the existing native XInput connection.
+//! Session pointer speeds and persistent touchpad tapping over native XInput.
 //! The XLibre libinput factor covers wheel and continuous scrolling. Upstream
 //! libinput's pixel-distance fallback covers continuous scrolling only.
 use crate::AnyResult;
@@ -15,9 +15,11 @@ use x11rb::protocol::xinput::{
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, PropMode, Window};
 
 pub(crate) const CONTENT_TOP: i32 = 82;
-pub(crate) const SHORTCUT_TOP: i32 = 378;
+pub(crate) const TAP_ROW_Y: i32 = 349;
+const TAP_ROW_HEIGHT: i32 = 54;
+pub(crate) const SHORTCUT_TOP: i32 = 438;
 pub(crate) const SHORTCUT_STRIDE: i32 = 46;
-pub(crate) const CONTENT_BOTTOM: i32 = 604;
+pub(crate) const CONTENT_BOTTOM: i32 = 664;
 const POINTER_Y: i32 = 138;
 const SCROLL_Y: i32 = 232;
 const MIN_SCROLL: u16 = 25;
@@ -71,6 +73,8 @@ impl Speeds {
 
 pub(crate) struct InputState {
     pub(crate) speeds: Speeds,
+    pub(crate) tap_to_click: bool,
+    pub(crate) tap_status: String,
     pub(crate) dragging: Option<Control>,
     pub(crate) pointer_status: String,
     pub(crate) scroll_status: String,
@@ -79,6 +83,8 @@ impl Default for InputState {
     fn default() -> Self {
         Self {
             speeds: Speeds::default(),
+            tap_to_click: true,
+            tap_status: "Checking touchpad support…".into(),
             dragging: None,
             pointer_status: "Checking pointer devices…".into(),
             scroll_status: "Checking scroll support…".into(),
@@ -95,6 +101,7 @@ struct Atoms {
     distance_default: Atom,
     methods: Atom,
     profile: Atom,
+    tapping: Atom,
 }
 impl Atoms {
     fn new<C: Connection>(conn: &C) -> AnyResult<Self> {
@@ -107,6 +114,7 @@ impl Atoms {
             distance_default: atom(b"libinput Scrolling Pixel Distance Default")?,
             methods: atom(b"libinput Scroll Method Enabled")?,
             profile: atom(b"libinput Accel Profile Enabled")?,
+            tapping: atom(b"libinput Tapping Enabled")?,
         })
     }
 }
@@ -129,6 +137,7 @@ struct Device {
 pub(crate) struct Controller {
     atoms: Option<Atoms>,
     devices: Vec<Device>,
+    touchpads: Vec<u16>,
     pending: Option<Instant>,
     refresh: bool,
 }
@@ -164,6 +173,34 @@ fn bytes<C: Connection>(conn: &C, device: u16, atom: Atom) -> Option<Vec<u8>> {
         _ => None,
     }
 }
+fn tapping_value<C: Connection>(conn: &C, device: u16, atom: Atom) -> Option<bool> {
+    let data = bytes(conn, device, atom)?;
+    match data.as_slice() {
+        [0] => Some(false),
+        [1] => Some(true),
+        _ => None,
+    }
+}
+
+fn set_tapping<C: Connection>(conn: &C, device: u16, atom: Atom, enabled: bool) -> AnyResult<()> {
+    let current = tapping_value(conn, device, atom).ok_or("Touchpad tapping unavailable")?;
+    if current != enabled {
+        conn.xinput_xi_change_property(
+            device,
+            PropMode::REPLACE,
+            atom,
+            AtomEnum::INTEGER.into(),
+            1,
+            &XIChangePropertyAux::Data8(vec![u8::from(enabled)]),
+        )?
+        .check()?;
+        if tapping_value(conn, device, atom) != Some(enabled) {
+            return Err("Touchpad did not accept the tapping setting".into());
+        }
+    }
+    Ok(())
+}
+
 fn write32<C: Connection>(
     conn: &C,
     device: u16,
@@ -218,8 +255,18 @@ impl Controller {
         let Some(a) = self.atoms else {
             return Ok(());
         };
+        let devices = conn.xinput_xi_query_device(0u16)?.reply()?.infos;
         self.devices.clear();
-        for d in conn.xinput_xi_query_device(0u16)?.reply()?.infos {
+        self.touchpads.clear();
+        for d in devices {
+            if !d.enabled || d.type_ != DeviceType::SLAVE_POINTER {
+                continue;
+            }
+            // Tapping is a driver capability. Touchpads can expose absolute
+            // valuators even though taps generate ordinary pointer clicks.
+            if tapping_value(conn, d.deviceid, a.tapping).is_some() {
+                self.touchpads.push(d.deviceid);
+            }
             if !relative_pointer(&d) {
                 continue;
             }
@@ -260,6 +307,33 @@ impl Controller {
         }
         Ok(())
     }
+    fn apply_tapping<C: Connection>(&self, conn: &C, state: &mut InputState) {
+        let Some(a) = self.atoms else {
+            state.tap_status = "Touchpad control unavailable on this display".into();
+            return;
+        };
+        let mut failures = 0;
+        for &id in &self.touchpads {
+            if let Err(error) = set_tapping(conn, id, a.tapping, state.tap_to_click) {
+                failures += 1;
+                eprintln!("aurora-wm: touchpad {id} tapping: {error}");
+            }
+        }
+        state.tap_status = if self.touchpads.is_empty() {
+            "No compatible touchpad connected".into()
+        } else if failures > 0 {
+            format!(
+                "{} of {} touchpads accepted the setting",
+                self.touchpads.len() - failures,
+                self.touchpads.len()
+            )
+        } else if state.tap_to_click {
+            "Tap with one finger to click".into()
+        } else {
+            "Use the physical touchpad button to click".into()
+        };
+    }
+
     fn apply<C: Connection>(&self, conn: &C, state: &mut InputState) {
         let Some(a) = self.atoms else {
             return;
@@ -371,14 +445,19 @@ impl Controller {
 impl Aurora {
     pub(crate) fn init_pointer_settings(&mut self) {
         match self.input_controller.init(&*self.conn, self.root) {
-            Ok(()) => self
-                .input_controller
-                .apply(&*self.conn, &mut self.settings.input),
+            Ok(()) => {
+                self.input_controller
+                    .apply(&*self.conn, &mut self.settings.input);
+                self.input_controller
+                    .apply_tapping(&*self.conn, &mut self.settings.input);
+            }
             Err(e) => {
                 self.settings.input.pointer_status =
                     "XInput controls unavailable on this display".into();
                 self.settings.input.scroll_status =
                     "Connect a supported pointer to adjust scrolling".into();
+                self.settings.input.tap_status =
+                    "Touchpad control unavailable on this display".into();
                 eprintln!("aurora-wm: input settings unavailable: {e}");
             }
         }
@@ -398,8 +477,12 @@ impl Aurora {
                 eprintln!("aurora-wm: input device refresh failed: {e}");
                 self.settings.input.scroll_status =
                     "Input device changed; adjustment temporarily unavailable".into();
+                self.settings.input.tap_status =
+                    "Touchpad detection temporarily unavailable".into();
                 return Ok(false);
             }
+            self.input_controller
+                .apply_tapping(&*self.conn, &mut self.settings.input);
         }
         self.input_controller
             .apply(&*self.conn, &mut self.settings.input);
@@ -560,7 +643,7 @@ impl Aurora {
         c.draw_text(&self.bold, "Keyboard", sx, 22, 24.0, INK);
         c.draw_text(
             &self.regular,
-            "Pointer, scrolling and keyboard shortcuts.",
+            "Pointer, touchpad and keyboard shortcuts.",
             sx,
             54,
             13.0,
@@ -647,11 +730,32 @@ impl Aurora {
             12.0,
             MUTED,
         );
+        let tap_y = TAP_ROW_Y - offset;
+        content.draw_round_rect(
+            sx,
+            tap_y,
+            card_w,
+            TAP_ROW_HEIGHT,
+            12,
+            Color::rgba(255, 255, 255, 115),
+        );
+        content.draw_text(&self.bold, "Tap to click", sx + 16, tap_y + 9, 15.0, INK);
+        crate::draw_settings::draw_switch(
+            &mut content,
+            sx + card_w - 56,
+            tap_y + 15,
+            self.settings.input.tap_to_click,
+        );
+        let tap_status = crate::textutil::compact(
+            &self.settings.input.tap_status,
+            ((card_w - 84) / 6).max(8) as usize,
+        );
+        content.draw_text(&self.regular, &tap_status, sx + 16, tap_y + 32, 11.0, MUTED);
         content.draw_text(
             &self.bold,
             "Keyboard shortcuts",
             sx + 2,
-            356 - offset,
+            416 - offset,
             15.0,
             INK,
         );
@@ -707,7 +811,7 @@ impl Aurora {
             &self.regular,
             "Click a shortcut, then press Ctrl, Alt or Super + a key.",
             sx + 2,
-            568 - offset,
+            628 - offset,
             11.5,
             MUTED,
         );
@@ -715,7 +819,7 @@ impl Aurora {
             &self.regular,
             "Esc cancels while recording.",
             sx + 2,
-            587 - offset,
+            647 - offset,
             11.5,
             MUTED,
         );
@@ -778,6 +882,20 @@ impl Aurora {
             self.settings.shortcut_capture = None;
             self.input_controller.pending = Some(Instant::now());
             self.poll_pointer_settings()?;
+            return self.redraw_settings();
+        }
+        if (sx..sx + card_w).contains(&x) && (TAP_ROW_Y..TAP_ROW_Y + TAP_ROW_HEIGHT).contains(&sy) {
+            self.settings.shortcut_capture = None;
+            let previous = self.settings.input.tap_to_click;
+            self.settings.input.tap_to_click = !previous;
+            if let Err(error) = crate::system::save_app_commands(&self.settings) {
+                self.settings.input.tap_to_click = previous;
+                self.settings.input.tap_status = "Could not save touchpad preference".into();
+                eprintln!("aurora-wm: saving tap to click: {error}");
+            } else {
+                self.input_controller
+                    .apply_tapping(&*self.conn, &mut self.settings.input);
+            }
             return self.redraw_settings();
         }
         for index in 0..SHORTCUT_ACTIONS.len() {

@@ -123,70 +123,6 @@ pub(crate) fn read_cpu_status(cpu_usage: f32) -> String {
     temp.unwrap_or_else(|| format!("{}% load", cpu_usage.round()))
 }
 
-pub(crate) fn read_cpu_frequencies() -> Vec<String> {
-    let mut out = Vec::new();
-    if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") {
-        let mut cpus = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().to_string();
-                let idx = name.strip_prefix("cpu")?.parse::<usize>().ok()?;
-                Some((idx, entry.path()))
-            })
-            .collect::<Vec<_>>();
-        cpus.sort_by_key(|(idx, _)| *idx);
-        for (idx, path) in cpus {
-            let freq_path = path.join("cpufreq/scaling_cur_freq");
-            let fallback_path = path.join("cpufreq/cpuinfo_cur_freq");
-            let freq = fs::read_to_string(&freq_path)
-                .or_else(|_| fs::read_to_string(&fallback_path))
-                .ok()
-                .and_then(|text| text.trim().parse::<u64>().ok());
-            if let Some(khz) = freq {
-                out.push(format!("c{idx}: {:.2}GHz", khz as f64 / 1_000_000.0));
-            }
-        }
-    }
-    if !out.is_empty() {
-        return out;
-    }
-    let Ok(text) = fs::read_to_string("/proc/cpuinfo") else {
-        return out;
-    };
-    for (idx, mhz) in text
-        .lines()
-        .filter_map(|line| line.strip_prefix("cpu MHz").and_then(|v| v.split_once(':')))
-        .filter_map(|(_, v)| v.trim().parse::<f64>().ok())
-        .enumerate()
-    {
-        out.push(format!("c{idx}: {:.2}GHz", mhz / 1000.0));
-    }
-    out
-}
-
-pub(crate) fn cpu_frequency_lines(freqs: &[String], max_chars: usize) -> Vec<String> {
-    if freqs.is_empty() {
-        return vec!["No CPU frequency data".to_string()];
-    }
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for freq in freqs {
-        let sep = if line.is_empty() { "" } else { "  " };
-        if !line.is_empty() && line.len() + sep.len() + freq.len() > max_chars {
-            lines.push(line);
-            line = String::new();
-        }
-        if !line.is_empty() {
-            line.push_str(sep);
-        }
-        line.push_str(freq);
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
-}
-
 pub(crate) fn read_memory() -> (u64, u64, u64, u64) {
     let Ok(text) = fs::read_to_string("/proc/meminfo") else {
         return (0, 0, 0, 0);
@@ -1123,7 +1059,7 @@ pub(crate) fn save_app_commands(settings: &SettingsState) -> AnyResult<()> {
     fs::write(
         path,
         format!(
-            "terminal={}\nbrowser={}\nphoto={}\nvideo={}\nsleep_after_secs={}\nbrightness_percent={}\ncompositor_enabled={}\ndock_in_topbar={}\nauto_power_saver_enabled={}\nauto_power_saver_minutes={}\nshortcut_folder={}\nshortcut_terminal={}\nshortcut_clipboard={}\nshortcut_screenshot={}\ngdk_scale={}\ntopbar_keyboard={}\ntopbar_clipboard={}\ntopbar_screenshot={}\ntopbar_recording={}\ntopbar_display={}\ntopbar_audio={}\ntopbar_wifi={}\n",
+            "terminal={}\nbrowser={}\nphoto={}\nvideo={}\nsleep_after_secs={}\nbrightness_percent={}\ncompositor_enabled={}\ndock_in_topbar={}\nauto_power_saver_enabled={}\nauto_power_saver_minutes={}\nshortcut_folder={}\nshortcut_terminal={}\nshortcut_clipboard={}\nshortcut_screenshot={}\ngdk_scale={}\ntopbar_keyboard={}\ntopbar_clipboard={}\ntopbar_screenshot={}\ntopbar_recording={}\ntopbar_display={}\ntopbar_audio={}\ntopbar_wifi={}\ntouchpad_tap_to_click={}\n",
             clean(&settings.terminal_command),
             clean(&settings.browser_command),
             clean(&settings.photo_command),
@@ -1148,6 +1084,7 @@ pub(crate) fn save_app_commands(settings: &SettingsState) -> AnyResult<()> {
             u8::from(settings.topbar_icons.display),
             u8::from(settings.topbar_icons.audio),
             u8::from(settings.topbar_icons.wifi),
+            u8::from(settings.input.tap_to_click),
         ),
     )?;
     Ok(())
@@ -1682,19 +1619,27 @@ mod desktop_catalog_cache_tests {
     }
 }
 
-pub(crate) fn read_cpu_mhz() -> u32 {
-    let mut khz = 0u64;
-    if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu/cpufreq") {
-        for entry in entries.flatten() {
-            if let Some(v) = fs::read_to_string(entry.path().join("scaling_cur_freq"))
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-            {
-                khz = khz.max(v);
-            }
-        }
-    }
-    (khz / 1000) as u32
+pub(crate) fn read_cpu_mhz() -> Option<u32> {
+    cpu_mhz_from(Path::new("/sys/devices/system/cpu/cpufreq"), Path::new("/proc/cpuinfo"))
+}
+
+fn cpu_mhz_from(policies: &Path, cpuinfo: &Path) -> Option<u32> {
+    let peak = fs::read_dir(policies).into_iter().flatten().flatten()
+        .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(b"policy"))
+        .filter_map(|entry| {
+            // Prefer a hardware counter or a hardware-reported instantaneous reading.
+            // Generic scaling_cur_freq may be the last frequency requested by the governor.
+            ["cpuinfo_avg_freq", "cpuinfo_cur_freq"].iter().find_map(|key| {
+                let khz = fs::read_to_string(entry.path().join(key)).ok()?.trim().parse::<u64>().ok()?;
+                u32::try_from(khz / 1000).ok().filter(|mhz| *mhz > 0)
+            })
+        }).max();
+    peak.or_else(|| fs::read_to_string(cpuinfo).ok()?.lines().filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim() != "cpu MHz" { return None; }
+        let mhz = value.trim().parse::<f64>().ok()?;
+        (1.0..=f64::from(u32::MAX)).contains(&mhz).then_some(mhz.round() as u32)
+    }).max())
 }
 
 /// Battery state for the topbar (re-read every idle tick; two tiny sysfs reads).
@@ -1727,14 +1672,38 @@ pub(crate) fn format_gb(kib: u64) -> String {
     if gb >= 10.0 { format!("{gb:.0} GB") } else { format!("{gb:.1} GB") }
 }
 
-pub(crate) fn format_cpu_clock(mhz: u32) -> String {
-    if mhz >= 1000 {
-        format!("{:.2} GHz", f64::from(mhz) / 1000.0)
-    } else {
-        format!("{mhz} MHz")
+pub(crate) fn clock_and_load(mhz: Option<u32>, load: String) -> String {
+    match mhz {
+        Some(mhz) if mhz >= 1000 => format!("{:.2} GHz  {load}", f64::from(mhz) / 1000.0),
+        Some(mhz) => format!("{mhz} MHz  {load}"),
+        None => load,
     }
 }
 
+#[cfg(test)]
+mod cpu_clock_tests {
+    use super::*;
+
+    #[test]
+    fn peak_cpu_clock_uses_observations_and_preserves_unknown() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let policies = env::temp_dir().join(format!("aurora-cpu-clock-{}-{stamp}", process::id()));
+        let info = policies.join("cpuinfo");
+        let p0 = policies.join("policy0");
+        let p2 = policies.join("policy2");
+        fs::create_dir_all(&p0).unwrap();
+        fs::create_dir_all(&p2).unwrap();
+        fs::write(p0.join("scaling_cur_freq"), "5400000").unwrap();
+        assert_eq!(cpu_mhz_from(&policies, &info), None);
+        fs::write(&info, "cpu MHz\t: 817.125\ncpu MHz\t: 3050.55\n").unwrap();
+        assert_eq!(cpu_mhz_from(&policies, &info), Some(3051));
+        fs::write(p0.join("cpuinfo_cur_freq"), "4000000").unwrap();
+        fs::write(p0.join("cpuinfo_avg_freq"), "2100000").unwrap();
+        fs::write(p2.join("cpuinfo_cur_freq"), "3000000").unwrap();
+        assert_eq!(cpu_mhz_from(&policies, &info), Some(3000));
+        fs::remove_dir_all(policies).unwrap();
+    }
+}
 
 #[cfg(test)]
 mod audio_calibration_tests {

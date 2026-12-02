@@ -5,6 +5,7 @@ use x11rb::protocol::xproto::Window;
 
 pub const CONTROL_H: i32 = 44;
 pub const CONTROL_W: i32 = CONTROL_H * 4;
+pub const OVERLAY: super::Color = super::Color::rgba(0, 0, 0, 128);
 pub const COMPACT_DETAILS_WIDTH: u16 = 320;
 
 /// One viewer UI unit is always two native X pixels, independent of desktop
@@ -41,25 +42,27 @@ impl DisplayGeometry {
         Self { reference, size: (pixels(reference.0), pixels(reference.1)), magnification }
     }
 
-    pub fn label(&self, encoded: (u32, u32), manual: Option<f32>, width: u16) -> String {
-        let compact = width < COMPACT_DETAILS_WIDTH;
-        let percent = |factor: f64| (factor * 1000.).round() / 10.;
+    pub fn zoom_label(&self, manual: bool) -> String {
+        let mode = if manual { "Zoom" } else { "Fit" };
+        let percent = (self.magnification * 1000.).round() / 10.;
+        format!("{mode} {percent}%")
+    }
+
+    pub fn dimensions(&self, encoded: (u32, u32), width: u16) -> String {
         let reference = if encoded != self.reference {
-            format!(" of {}×{}", self.reference.0, self.reference.1)
+            format!(" · Ref {}×{}", self.reference.0, self.reference.1)
+        } else { String::new() };
+        if width < COMPACT_DETAILS_WIDTH {
+            format!("{}×{} -> {}×{} px{reference}", encoded.0, encoded.1, self.size.0, self.size.1)
         } else {
-            String::new()
-        };
-        let mode = match manual {
-            None => format!("Fit {}%{reference}", percent(self.magnification)),
-            Some(z) => format!("Zoom {}%{reference}", percent(f64::from(z))),
-        };
-        if compact {
-            format!("{}×{} -> {}×{} px · {mode}", encoded.0, encoded.1, self.size.0, self.size.1)
-        } else {
-            format!("Source {}×{}   ·   Display {}×{} px   ·   {mode}",
-                    encoded.0, encoded.1, self.size.0, self.size.1)
+            format!("Source {}×{}   ·   Display {}×{} px{reference}", encoded.0, encoded.1, self.size.0, self.size.1)
         }
     }
+}
+
+pub fn file_summary(zoom: &str, format: &str, size: Option<u64>, name: &std::path::Path) -> String {
+    let name = name.file_name().unwrap_or_default().to_string_lossy();
+    format!("{zoom} · {format} · {} · {name}", file_size(size))
 }
 
 /// Bound a row by actual font advance, including the ellipsis on a truncated line.
@@ -101,7 +104,7 @@ pub fn chrome_hit(x: i32, y: i32, width: i32, visible: bool) -> Option<Chrome> {
     if !visible {
         return (from_right == 0).then_some(Chrome::Reveal);
     }
-    [Chrome::Close, Chrome::Maximize, Chrome::Menu, Chrome::Hide]
+    [Chrome::Menu, Chrome::Close, Chrome::Maximize, Chrome::Hide]
         .get(from_right as usize)
         .copied()
 }
@@ -118,32 +121,22 @@ pub fn draw_chrome(c: &mut super::Canvas, right: i32, visible: bool) {
             CONTROL_H - 6,
             CONTROL_H - 6,
             12,
-            if visible && i == 0 {
-                Color::rgb(129, 53, 65)
-            } else {
-                Color::rgb(40, 61, 78)
-            },
+            OVERLAY,
         );
-        if !visible {
-            for dx in [-6, 0, 6] {
-                c.draw_circle(cx + dx, 22, 2, fg);
-            }
+        if i == 0 {
+            // The More button stays under the same finger when it reveals the UI.
+            for dx in [-6, 0, 6] { c.draw_circle(cx + dx, 22, 2, fg); }
         } else {
             match i {
-                0 => {
+                1 => {
                     c.draw_line(cx - 6, 16, cx + 6, 28, 2, fg);
                     c.draw_line(cx + 6, 16, cx - 6, 28, 2, fg);
                 }
-                1 => {
+                2 => {
                     c.draw_rect(cx - 7, 15, 14, 2, fg);
                     c.draw_rect(cx - 7, 27, 14, 2, fg);
                     c.draw_rect(cx - 7, 15, 2, 14, fg);
                     c.draw_rect(cx + 5, 15, 2, 14, fg);
-                }
-                2 => {
-                    for dy in [-5, 0, 5] {
-                        c.draw_rect(cx - 7, 21 + dy, 14, 2, fg);
-                    }
                 }
                 _ => {
                     c.draw_line(cx - 6, 24, cx, 18, 2, fg);
@@ -401,29 +394,26 @@ mod tests {
         assert_eq!(file_size(None), "Size unavailable");
         let image = (1000, 900);
         let normal = DisplayGeometry::at_scale(image, 0.45678);
-        assert_eq!(normal.label(image, None, 480),
-                   "Source 1000×900   ·   Display 457×411 px   ·   Fit 45.7%");
-        let hidpi = DisplayGeometry::at_scale(image, 0.45678 * 2.);
-        assert_eq!(hidpi.label(image, None, 480),
-                   "Source 1000×900   ·   Display 914×822 px   ·   Fit 91.4%");
+        assert_eq!(normal.zoom_label(false), "Fit 45.7%");
+        assert_eq!(normal.dimensions(image, 480), "Source 1000×900   ·   Display 457×411 px");
         let manual = DisplayGeometry::at_scale(image, 0.5);
-        assert_eq!(manual.label(image, Some(0.5), 480),
-                   "Source 1000×900   ·   Display 500×450 px   ·   Zoom 50%");
+        assert_eq!(file_summary(&manual.zoom_label(true), "PNG", Some(1234), std::path::Path::new("test.png")),
+                   "Zoom 50% · PNG · 1.2 kB · test.png");
+        let reference = DisplayGeometry::at_scale((240, 480), 306. / 480.);
+        assert_eq!(reference.dimensions((360, 240), 240), "360×240 -> 153×306 px · Ref 240×480");
     }
 
     #[test]
-    fn narrow_hidpi_geometry_fits_the_bundled_font() {
-        let font = rusttype::Font::try_from_bytes(crate::FONT_REGULAR).unwrap();
-        let encoded = (360, 240);
-        let reference = (240, 480);
-        let fit = DisplayGeometry::at_scale(reference, 306. / 480.).label(encoded, None, 240);
-        assert_eq!(fit, "360×240 -> 153×306 px · Fit 63.8% of 240×480");
-        let manual = DisplayGeometry::at_scale(reference, 0.5).label(encoded, Some(0.5), 240);
-        assert_eq!(manual, "360×240 -> 120×240 px · Zoom 50% of 240×480");
-        for row in [fit, manual] {
-            assert!(row.chars().all(|ch| font.glyph(ch).id().0 != 0), "{row}");
-            assert!(crate::measure_text(&font, &row, 12.) <= 218, "{row}");
-        }
+    fn more_stays_at_the_same_position_and_buttons_retain_alpha() {
+        let mut c = super::super::Canvas::viewer_overlay(400, 88);
+        draw_chrome(&mut c, 200, false);
+        let px = |x: usize, y: usize| &c.data[(y * 400 + x)*4..(y * 400 + x)*4+4];
+        assert_eq!(px(356, 23), &[0, 0, 0, 128]);
+        assert_eq!(px(356, 44), &[251, 248, 243, 255]);
+        assert_eq!(px(1, 1), &[0;4]);
+        assert!(matches!(chrome_hit(178, 22, 200, false), Some(Chrome::Reveal)));
+        assert!(matches!(chrome_hit(178, 22, 200, true), Some(Chrome::Menu)));
+        assert!(chrome_hit(80, 60, 200, false).is_none());
     }
 
     #[test]

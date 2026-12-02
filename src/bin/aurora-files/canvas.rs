@@ -40,6 +40,7 @@ pub struct Canvas {
     pub pw: u16,
     pub ph: u16,
     pub s: f32,
+    premultiplied: bool,
     pub data: Vec<u8>,
 }
 
@@ -57,6 +58,16 @@ impl Canvas {
         Self::raster(width, height, pw, ph, 2., color)
     }
 
+    /// An ARGB32 layer for X Render. Unlike the ordinary XRGB canvases, it
+    /// retains coverage and stores premultiplied color for source-over.
+    pub fn viewer_overlay(pw: u16, ph: u16) -> Self {
+        Self {
+            width: crate::media_controls::ui_len(pw), height: crate::media_controls::ui_len(ph),
+            pw, ph, s: 2., premultiplied: true,
+            data: vec![0; usize::from(pw) * usize::from(ph) * 4],
+        }
+    }
+
     fn raster(width: u16, height: u16, pw: u16, ph: u16, s: f32, color: Color) -> Self {
         let mut data = vec![0; usize::from(pw) * usize::from(ph) * 4];
         for px in data.chunks_exact_mut(4) {
@@ -71,6 +82,7 @@ impl Canvas {
             pw,
             ph,
             s,
+            premultiplied: false,
             data,
         }
     }
@@ -111,7 +123,7 @@ impl Canvas {
             self.data[i] = color.b;
             self.data[i + 1] = color.g;
             self.data[i + 2] = color.r;
-            self.data[i + 3] = 0;
+            self.data[i + 3] = if self.premultiplied { 255 } else { 0 };
             return;
         }
         if color.a == 0 {
@@ -124,7 +136,9 @@ impl Canvas {
             ((u32::from(color.g) * alpha + u32::from(self.data[i + 1]) * inv) / 255) as u8;
         self.data[i + 2] =
             ((u32::from(color.r) * alpha + u32::from(self.data[i + 2]) * inv) / 255) as u8;
-        self.data[i + 3] = 0;
+        self.data[i + 3] = if self.premultiplied {
+            (alpha + (u32::from(self.data[i + 3]) * inv) / 255) as u8
+        } else { 0 };
     }
 
     /// Blends one logical pixel (a block of physical pixels). Used by image

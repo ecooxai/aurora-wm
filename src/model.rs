@@ -326,7 +326,10 @@ impl Default for SettingsState {
         let auto_power_saver_enabled =
             read_bool_setting("auto_power_saver_enabled", auto_power_saver_minutes > 0);
         Self {
-            input: Default::default(),
+            input: crate::input_settings::InputState {
+                tap_to_click: read_bool_setting("touchpad_tap_to_click", true),
+                ..Default::default()
+            },
             tab: SettingsTab::Display,
             startup_scope: Default::default(),
             list: Default::default(),
@@ -385,7 +388,6 @@ pub(crate) struct Metrics {
     pub(crate) cpu_model: String,
     pub(crate) cpu_usage: f32,
     pub(crate) cpu_status: String,
-    pub(crate) cpu_frequencies: Vec<String>,
     pub(crate) ram_total_kb: u64,
     pub(crate) ram_used_kb: u64,
     pub(crate) swap_total_kb: u64,
@@ -399,7 +401,7 @@ pub(crate) struct Metrics {
     pub(crate) nic_rates: Vec<(String, f64, f64)>,
     pub(crate) battery: Option<String>,
     /// Highest current CPU clock across cpufreq policies, in MHz.
-    pub(crate) cpu_mhz: u32,
+    pub(crate) cpu_mhz: Option<u32>,
     /// Active swap areas (zram and swap files/partitions).
     pub(crate) swaps: Vec<SwapArea>,
 }
@@ -407,6 +409,7 @@ pub(crate) struct Metrics {
 #[derive(Clone)]
 pub(crate) struct GpuUsage {
     pub(crate) name: String,
+    pub(crate) clock_mhz: Option<u32>,
     pub(crate) load: GpuLoad,
 }
 
@@ -418,14 +421,23 @@ pub(crate) enum GpuLoad {
     Unavailable,
 }
 
-pub(crate) const GPU_CLIENT_HINT: &str =
-    "Client % estimates the busiest engine class across sampled user processes.";
+pub(crate) const GPU_ESTIMATE_HINT: &str =
+    "≈ marks usage estimated from the busiest GPU engine observed in your processes.";
+
+impl GpuUsage {
+    pub(crate) fn kind_label(&self) -> &'static str {
+        if matches!(self.load, GpuLoad::VisibleEngines(_)) { "GPU ≈" } else { "GPU" }
+    }
+
+    pub(crate) fn status(&self) -> String {
+        clock_and_load(self.clock_mhz, self.load.label())
+    }
+}
 
 impl GpuLoad {
     pub(crate) fn label(&self) -> String {
         match self {
-            Self::Percent(v) => format!("{v:.0}%"),
-            Self::VisibleEngines(v) => format!("≈{v:.0}% clients"),
+            Self::Percent(v) | Self::VisibleEngines(v) => format!("{v:.0}%"),
             Self::Sleeping => "Sleeping".into(),
             Self::Unavailable => "Unavailable".into(),
         }
@@ -526,7 +538,6 @@ impl SystemSampler {
             cpu_model: self.cpu_model.clone(),
             cpu_usage,
             cpu_status: read_cpu_status(cpu_usage),
-            cpu_frequencies: read_cpu_frequencies(),
             ram_total_kb,
             ram_used_kb,
             swap_total_kb,

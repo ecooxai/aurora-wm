@@ -54,4 +54,6 @@ Aurora Files v0.6.3 uses system FFmpeg and ffprobe for embedded video. Verify mi
 
 For frameless viewer changes, verify held-second-press movement, active timeline scrubbing and source-pixel zoom on an isolated X display. Measure source rulers at 100% and 110% under different GDK scales. Verify the Start menu, About and a same-PID Restart WM with an existing client on a private display, including short geometry. Compare GPU, battery and listening-port labels with the desktop user's actual access on the target system.
 
-The retained `:11` preview shares the physical desktop’s systemd user manager. While it has that configuration, leave its WM running and exercise preview reloads on a fresh private X server with user-manager access isolated. The [v0.6.4 handoff](agent/continue.md) records the physical `:0` reload and the retained preview.
+The retained `:11` preview shares the physical desktop’s systemd user manager. While it has that configuration, leave its WM running and exercise preview reloads on a fresh private X server with user-manager access isolated. The [v0.6.4 handoff](agent/archive/continue-2026-12-02-v0.6.4.md) records the physical `:0` reload and the retained preview.
+
+When testing touchpad tapping, verify the saved on/off preference independently of session-only pointer speeds. Use private XInput properties for startup, restart, and device reconnect checks. Keep physical input inspection read-only during private testing.

@@ -345,7 +345,7 @@ impl Aurora {
         let sx = SIDEBAR_WIDTH + 24;
         c.draw_text(&self.bold, "Power", sx, 22, 24.0, INK);
         let hint = if self.metrics.gpu_usage.iter().any(|g| matches!(g.load, GpuLoad::VisibleEngines(_))) {
-            GPU_CLIENT_HINT
+            GPU_ESTIMATE_HINT
         } else { "Battery mode and live resource pressure." };
         let width = i32::from(c.width) - sx - 24;
         for (i, line) in crate::settings_list::wrapped(&self.regular, hint, width).iter().take(2).enumerate() {
@@ -520,12 +520,12 @@ impl Aurora {
         for (i, line) in crate::settings_list::wrapped(&self.regular, battery, width - 5).into_iter().enumerate() {
             rows.push((if i == 0 { "Battery" } else { "" }.into(), line, String::new()));
         }
-        rows.push(("CPU".into(), format!("{} · {}", format_cpu_clock(m.cpu_mhz), m.cpu_model), format!("{:.0}%", m.cpu_usage)));
+        rows.push(("CPU".into(), m.cpu_model.clone(), clock_and_load(m.cpu_mhz, format!("{:.0}%", m.cpu_usage))));
         if m.gpu_usage.is_empty() {
             let msg = if self.settings_cache.gpu_usage.is_none() { "Reading GPUs…" } else { "No GPU reported" };
             rows.push(("GPU".into(), msg.into(), String::new()));
         }
-        for gpu in &m.gpu_usage { rows.push(("GPU".into(), gpu.name.clone(), gpu.load.label())); }
+        for gpu in &m.gpu_usage { rows.push((gpu.kind_label().into(), gpu.name.clone(), gpu.status())); }
         let percent = |used: u64, total: u64| if total == 0 { "Unavailable".into() } else { format!("{:.0}%", used as f64 * 100.0 / total as f64) };
         rows.push(("RAM".into(), format!("{} / {}", format_gb(m.ram_used_kb), format_gb(m.ram_total_kb)), percent(m.ram_used_kb, m.ram_total_kb)));
         for zram in [true, false] {

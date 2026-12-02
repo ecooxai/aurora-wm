@@ -1840,7 +1840,8 @@ impl App {
                     Close => self.close_image_window(),
                     Maximize => { let _ = self.toggle_img_maximize(); }
                     Menu => win.state.menu_open = true,
-                    Hide | Reveal => win.state.toggle_controls(w, h),
+                    Hide => win.state.controls = false,
+                    Reveal => win.state.controls = true,
                 }
                 return;
             }
@@ -1849,6 +1850,7 @@ impl App {
         let Some(win) = self.img_win.as_mut() else {
             return;
         };
+        if y >= win.state.media_height(h) { return; }
         match button {
             4 => win.state.step_at(x, y, 1),
             5 => win.state.step_at(x, y, -1),
@@ -1965,8 +1967,7 @@ impl App {
             return;
         };
         if win.state.press.take().is_some() {
-            win.state.toggle_controls(i32::from(win.width), i32::from(win.height));
-            win.dirty = true;
+            win.dirty |= win.state.hide_on_picture();
         }
         if win.state.crop_drag.is_some() {
             let (w, h) = (i32::from(win.width), i32::from(win.height));
@@ -2017,8 +2018,8 @@ impl App {
         let w = i32::from(win.width);
         let h = i32::from(win.height);
         win.state.render(&mut c);
-        media_controls::draw_chrome(&mut c,w,win.state.controls);
         win.state.draw_details(&mut c, &self.regular);
+        media_controls::draw_chrome(&mut c,w,win.state.controls);
         // Dropdown menu
         if win.state.menu_open {
             let menu=ImageMenuLayout::new(w,h);

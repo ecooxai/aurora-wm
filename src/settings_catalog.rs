@@ -97,6 +97,7 @@ impl Aurora {
             SettingsTab::Shortcuts => {
                 control(&mut rows, "Pointer settings", "Pointer speed", "Mouse movement acceleration", 138);
                 control(&mut rows, "Pointer settings", "Scroll speed", format!("{:.2}×", s.input.speeds.scroll as f32 / 100.0), 232);
+                control(&mut rows, "Touchpad settings", "Tap to click", on(s.input.tap_to_click), crate::input_settings::TAP_ROW_Y + 25);
                 for (i, (_, name)) in SHORTCUT_ACTIONS.iter().enumerate() {
                     control(&mut rows, "Keyboard shortcuts", name, format_shortcut(shortcut_by_index(&s.shortcuts, i)), crate::input_settings::SHORTCUT_TOP + 19 + i as i32 * crate::input_settings::SHORTCUT_STRIDE);
                 }
@@ -125,7 +126,7 @@ impl Aurora {
 
     fn add_hardware_entries(&self, rows: &mut Entries) {
         let m = &self.metrics;
-        info(rows, "Computer", "CPU", format!("{} · {} · {:.0}% · {}", m.cpu_model, m.cpu_status, m.cpu_usage, format_cpu_clock(m.cpu_mhz)));
+        info(rows, "Computer", "CPU", format!("{} · {}", m.cpu_model, clock_and_load(m.cpu_mhz, m.cpu_status.clone())));
         if self.settings.tab == SettingsTab::Power {
             info(rows, "Computer", "RAM", format!("{} / {}", format_kib(m.ram_used_kb), format_kib(m.ram_total_kb)));
             info(rows, "Computer", "Swap", format!("{} / {}", format_kib(m.swap_used_kb), format_kib(m.swap_total_kb)));
@@ -133,11 +134,11 @@ impl Aurora {
         for gpu in &m.gpu_usage {
             let source = match gpu.load {
                 GpuLoad::Percent(_) => "Device utilization reported by the graphics driver.",
-                GpuLoad::VisibleEngines(_) => GPU_CLIENT_HINT,
+                GpuLoad::VisibleEngines(_) => GPU_ESTIMATE_HINT,
                 GpuLoad::Sleeping => "The adapter is runtime-suspended.",
                 GpuLoad::Unavailable => "The driver did not provide a usable activity reading.",
             };
-            rows.push(Entry::new("Computer", &gpu.name, &gpu.name, format!("GPU · {}", gpu.load.label()),
+            rows.push(Entry::new("Computer", &gpu.name, &gpu.name, format!("{} · {}", gpu.kind_label(), gpu.status()),
                 String::new(), vec![source.to_owned()], RowAction::Details));
         }
         if self.settings.tab == SettingsTab::Power {
