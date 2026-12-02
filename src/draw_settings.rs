@@ -79,12 +79,12 @@ pub(crate) fn power_rail_target(width: i32, view: crate::settings_list::Viewport
 pub(crate) struct PowerRow {
     label: &'static str,
     detail: String,
-    clock_mhz: Option<u32>,
+    clock_mhz: Option<ClockRate>,
     status: String,
 }
 
 impl PowerRow {
-    fn new(label: &'static str, detail: impl Into<String>, clock_mhz: Option<u32>, status: impl Into<String>) -> Self {
+    fn new(label: &'static str, detail: impl Into<String>, clock_mhz: Option<ClockRate>, status: impl Into<String>) -> Self {
         Self { label, detail: detail.into(), clock_mhz, status: status.into() }
     }
 }
@@ -135,7 +135,7 @@ impl PowerColumns {
     }
 
     fn draw(&self, c: &mut Canvas, regular: &Font<'static>, bold: &Font<'static>, row: &PowerRow, y: i32) {
-        let clock = row.clock_mhz.map(clock_label);
+        let clock = row.clock_mhz.map(ClockRate::label);
         let detail_right = self.detail_right(bold, clock.as_deref(), &row.status);
         let detail = crate::settings_list::fit(regular, &row.detail, POWER_TEXT_SIZE, detail_right - self.detail_x);
         c.draw_text(regular, row.label, self.label_x, y, 12.0, MUTED);
@@ -429,9 +429,15 @@ impl Aurora {
     pub(crate) fn draw_power_tab(&self, c: &mut Canvas) {
         let sx = SIDEBAR_WIDTH + 24;
         c.draw_text(&self.bold, "Power", sx, 22, 24.0, INK);
-        let hint = if self.metrics.gpu_usage.iter().any(|g| matches!(g.load, GpuLoad::VisibleEngines(_))) {
-            GPU_ESTIMATE_HINT
-        } else { "Battery mode and live resource pressure." };
+        let gpu_estimate = self.metrics.gpu_usage.iter().any(|g| matches!(g.load, GpuLoad::VisibleEngines(_)));
+        let selected_clock = matches!(self.metrics.cpu_mhz, Some(ClockRate::Selected(_)))
+            || self.metrics.gpu_usage.iter().any(|g| matches!(g.clock_mhz, Some(ClockRate::Selected(_))));
+        let hint = match (gpu_estimate, selected_clock) {
+            (true, true) => "GPU* estimates visible engines. Set = driver-selected clock.",
+            (true, false) => GPU_ESTIMATE_HINT,
+            (false, true) => "Set = driver-selected clock, retained while the GPU sleeps.",
+            (false, false) => "Battery mode and live resource pressure.",
+        };
         let width = i32::from(c.width) - sx - 24;
         for (i, line) in crate::settings_list::wrapped(&self.regular, hint, width).iter().take(2).enumerate() {
             c.draw_text(&self.regular, line, sx, 52 + i as i32 * 15, 12.5, MUTED);
@@ -1547,17 +1553,22 @@ mod power_column_tests {
                 let split = (columns.clock_right + POWER_COLUMN_GAP / 2) * i32::from(scale);
                 let end = i32::from(width * scale);
                 let draw = |mhz, load| render(&PowerRow::new("", "", mhz, load), width, scale);
-                let cpu = draw(Some(999), "1%");
+                let cpu = draw(Some(ClockRate::Observed(999)), "1%");
                 let clock = ink(&cpu, 0, split);
                 let load = ink(&cpu, split, end);
                 assert!(!clock.is_empty() && !load.is_empty());
                 for state in ["10%", "100%", "Sleeping", "Unavailable"] {
-                    let rendered = draw(Some(999), state);
+                    let rendered = draw(Some(ClockRate::Observed(999)), state);
                     assert_eq!(clock, ink(&rendered, 0, split));
                     let status = ink(&rendered, split, end);
                     assert!(status[0].0 - clock.last().unwrap().0 >= POWER_COLUMN_GAP * i32::from(scale));
                 }
-                let four_digits = draw(Some(1000), "1%");
+                let selected = draw(Some(ClockRate::Selected(1000)), "1%");
+                assert_eq!(ink(&selected, split, end), load);
+                let selected_ink = ink(&selected, 0, split);
+                assert!(selected_ink[0].0 < clock[0].0);
+                assert!(load[0].0 - selected_ink.last().unwrap().0 >= POWER_COLUMN_GAP * i32::from(scale));
+                let four_digits = draw(Some(ClockRate::Observed(1000)), "1%");
                 let longer_clock = ink(&four_digits, 0, split);
                 assert!(longer_clock[0].0 < clock[0].0);
                 assert!((longer_clock.last().unwrap().0 - clock.last().unwrap().0).abs() <= i32::from(scale));
@@ -1567,7 +1578,7 @@ mod power_column_tests {
                 let edge = ink(&watts, split, end).last().unwrap().0;
                 assert!((edge - load.last().unwrap().0).abs() <= 2 * i32::from(scale));
                 assert!((14 * i32::from(scale)..=17 * i32::from(scale)).contains(&(end - edge)));
-                let long_name = render(&PowerRow::new("CPU", "Intel processor with a long model name", Some(1000), "100%"), width, scale);
+                let long_name = render(&PowerRow::new("CPU", "Intel processor with a long model name", Some(ClockRate::Observed(1000)), "100%"), width, scale);
                 let gap_start = longer_clock[0].0 - (POWER_COLUMN_GAP - 2) * i32::from(scale);
                 assert!(ink(&long_name, gap_start, longer_clock[0].0).is_empty());
             }
@@ -1598,7 +1609,7 @@ mod power_column_tests {
         assert_eq!(power_rail_target(width, short, count, rail, last_y + 1), None);
         assert_eq!(power_rail_target(width, short, count, columns.right, short.top), None);
         assert_eq!(power_rail_target(width, short, count, columns.right + 1, short.top), Some(0));
-        for row in [&battery[0], &PowerRow::new("CPU", "", Some(2499), "100%")] {
+        for row in [&battery[0], &PowerRow::new("CPU", "", Some(ClockRate::Observed(2499)), "100%")] {
             let c = render(row, width as u16, 2);
             let readout = ink(&c, (columns.clock_right + POWER_COLUMN_GAP) * 2, width * 2);
             assert!(!readout.is_empty());

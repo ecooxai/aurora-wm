@@ -39,6 +39,7 @@ pub(super) struct VideoWindow {
     strip: VideoOverlay,
     zoom_overlay: VideoOverlay,
     zoom_feedback: controls::ZoomFeedback,
+    zoom_stops: controls::ZoomStops,
     zoom_dirty: bool,
     input: Window,
     badge: Option<Window>,
@@ -217,6 +218,7 @@ impl VideoWindow {
                 strip: VideoOverlay::new(strip),
                 zoom_overlay: VideoOverlay::new(zoom_overlay),
                 zoom_feedback: Default::default(),
+                zoom_stops: Default::default(),
                 zoom_dirty: false,
                 input,
                 badge,
@@ -338,26 +340,26 @@ impl VideoWindow {
         Ok(())
     }
     fn actual_zoom(&self) -> f32 {
-        self.zoom.unwrap_or_else(|| {
-            self.details
-                .as_ref()
-                .map(|d| d.presentation)
-                .map(|(w, h)| {
-                    let view = self.picture_pixels();
-                    (f32::from(view.0) / w.max(1) as f32)
-                        .min(f32::from(view.1) / h.max(1) as f32)
-                })
-                .unwrap_or(1.0)
-        })
+        self.details.as_ref().map_or(self.zoom.unwrap_or(1.), |info|
+            super::video_surface::display_geometry(self.picture_pixels(), info.presentation, self.zoom).scale())
     }
     fn step_zoom(&mut self, direction: i32) {
         let current = self.actual_zoom();
-        let next = controls::stepped(current, direction);
+        let now = Instant::now();
+        let next = self.zoom_stops.step(current, direction, now);
+        self.gesture.rebase_pinch(next);
         if next != current {
-            self.set_zoom(Some(next));
+            self.apply_zoom(Some(next));
+        } else if self.zoom_stops.held_direction(current, now) == Some(direction > 0) {
+            self.zoom_dirty |= self.zoom_feedback.refresh(now);
         }
     }
     fn set_zoom(&mut self, zoom: Option<f32>) {
+        self.zoom_stops.clear();
+        self.apply_zoom(zoom);
+        self.gesture.rebase_pinch(self.actual_zoom());
+    }
+    fn apply_zoom(&mut self, zoom: Option<f32>) {
         let before = self.actual_zoom();
         self.zoom = zoom;
         let after = self.actual_zoom();
@@ -474,13 +476,17 @@ impl VideoWindow {
                     self.actual_zoom(),
                     self.seek_hit(x, y),
                 ),
-                1 => self.gesture.update(id, x, y, time),
+                1 => self.gesture.update(id, x, y, time, &mut self.zoom_stops, Instant::now()),
                 _ => self.gesture.end(id, x, y, time),
             };
             let cmd = match action {
                 GestureAction::Tap(x, y) => self.tap(x, y),
                 GestureAction::Zoom(_, _, scale) => {
-                    self.set_zoom(Some(scale));
+                    self.apply_zoom(Some(scale));
+                    Command::Done
+                }
+                GestureAction::ZoomHeld => {
+                    self.zoom_dirty |= self.zoom_feedback.refresh(Instant::now());
                     Command::Done
                 }
                 GestureAction::Seek(x, finish) => {
@@ -519,6 +525,8 @@ impl VideoWindow {
                     self.pixels = (ev.width, ev.height);
                     self.width = controls::ui_len(ev.width);
                     self.height = controls::ui_len(ev.height);
+                    self.zoom_stops.clear();
+                    self.gesture.rebase_pinch(self.actual_zoom());
                     self.layout_dirty = true;
                 }
             }
@@ -570,7 +578,8 @@ impl VideoWindow {
             }
             Event::KeyPress(ev) if ev.event == self.window => {
                 let keys = app.conn.get_keyboard_mapping(ev.detail, 1)?.reply()?;
-                match keys.keysyms.first().copied().unwrap_or(0) {
+                let keysym = keys.keysyms.first().copied().unwrap_or(0);
+                match keysym {
                     0xff1b if self.external_geometry.take().is_some() => {
                         if let Some(backend) = &mut self.backend {
                             backend.cancel_external();
@@ -582,8 +591,10 @@ impl VideoWindow {
                             b.toggle_pause();
                         }
                     }
-                    0x2b | 0x3d => self.step_zoom(1),
-                    0x2d => self.step_zoom(-1),
+                    0x2b | 0x3d | 0x2d => {
+                        self.step_zoom(if keysym == 0x2d { -1 } else { 1 });
+                        return Ok(Command::Done);
+                    }
                     0x30 => self.set_zoom(None),
                     0x31 => self.set_zoom(Some(1.)),
                     0xff51 | 0xff53 => {
@@ -647,12 +658,18 @@ impl VideoWindow {
         }
         let view = self.picture_pixels();
         let mut painted = false;
-        if let Some(player) = &mut self.backend {
-            if self.details.is_none() {
-                self.details = player.details();
-                self.strip_dirty |= self.details.is_some();
-                self.zoom_dirty |= self.details.is_some();
+        if self.details.is_none() {
+            self.details = self.backend.as_ref().and_then(VideoBackend::details);
+            if self.details.is_some() {
+                self.strip_dirty = true;
+                self.zoom_dirty = true;
+                if self.zoom.is_none() {
+                    self.zoom_stops.clear();
+                    self.gesture.rebase_pinch(self.actual_zoom());
+                }
             }
+        }
+        if let Some(player) = &mut self.backend {
             let original = self.details.as_ref().map(|d| d.presentation);
             let frame = player.take_frame();
             let physical_zoom = self.zoom;
@@ -1029,6 +1046,24 @@ impl Drop for App {
 #[cfg(test)]
 mod overlay_tests {
     use super::*;
+    #[test]
+    fn video_stop_uses_the_presentation_scale_reported_in_the_footer() {
+        let view = (190, 160);
+        let reference = (200, 80);
+        let geometry = |zoom| crate::video_surface::display_geometry(view, reference, zoom);
+        let mut stops = controls::ZoomStops::default();
+        let at = Instant::now();
+        let fit = geometry(None);
+        assert_eq!(fit.zoom_label(false), "Fit 95%");
+        let scale = stops.step(fit.scale(), 1, at);
+        let stopped = geometry(Some(scale));
+        assert_eq!(stopped.size, (200, 80));
+        assert_eq!(stopped.zoom_label(true), "Zoom 100%");
+        assert_eq!(stops.step(stopped.scale(), 1, at + Duration::from_millis(2999)), 1.);
+        let next = stops.step(stopped.scale(), 1, at + Duration::from_secs(3));
+        assert_eq!(geometry(Some(next)).size, (220, 88));
+    }
+
     #[test]
     fn footer_preserves_more_and_seek_targets_on_short_windows() {
         assert_eq!(footer_positions(250), (137, 192));

@@ -1578,6 +1578,7 @@ impl App {
             if win.state.path == path {
                 win.state.user_zoomed = false;
                 win.state.zoom_feedback.clear();
+                win.state.gesture.clear();
                 win.state.resize(pixels);
             } else {
                 win.state = state;
@@ -1761,8 +1762,7 @@ impl App {
             return;
         };
         match row {
-            0 => win.state.step_at(w / 2, h / 2, 1),
-            1 => win.state.step_at(w / 2, h / 2, -1),
+            0 | 1 => { win.state.step_at(w / 2, h / 2, if row == 0 { 1 } else { -1 }); }
             2 => win.state.fit_from_input(w, h),
             3 => win.state.rotate90(w, h),
             4 => win.state.flip_horizontal(),
@@ -1780,7 +1780,7 @@ impl App {
         }
     }
 
-    fn on_img_click(&mut self, x: i32, y: i32, button: u8) {
+    fn on_img_click(&mut self, x: i32, y: i32, button: u8) -> bool {
         let Some((w, h, ctx_menu, menu_open, crop_mode)) = self.img_win.as_ref().map(|win| {
             (
                 i32::from(win.width),
@@ -1790,7 +1790,7 @@ impl App {
                 win.state.crop_mode,
             )
         }) else {
-            return;
+            return false;
         };
         // Right-click context menu takes priority while open.
         if let Some((mx, my)) = ctx_menu {
@@ -1819,7 +1819,7 @@ impl App {
                     }
                 }
             }
-            return;
+            return true;
         }
         // Dropdown menu.
         if menu_open {
@@ -1831,7 +1831,7 @@ impl App {
                     self.img_menu_action(row,w,h);
                 }
             }
-            return;
+            return true;
         }
         if button == 1 {
             use media_controls::Chrome::*;
@@ -1844,17 +1844,16 @@ impl App {
                     Hide => win.state.controls = false,
                     Reveal => win.state.controls = true,
                 }
-                return;
+                return true;
             }
         }
         // Image area.
         let Some(win) = self.img_win.as_mut() else {
-            return;
+            return false;
         };
-        if y >= win.state.media_height(h) { return; }
+        if y >= win.state.media_height(h) { return false; }
         match button {
-            4 => win.state.step_at(x, y, 1),
-            5 => win.state.step_at(x, y, -1),
+            4 | 5 => return win.state.step_at(x, y, if button == 4 { 1 } else { -1 }),
             3 => win.state.ctx_menu = Some((x, y)),
             1 => {
                 if !crop_mode { win.state.press = Some((x,y)); }
@@ -1881,6 +1880,7 @@ impl App {
             }
             _ => {}
         }
+        true
     }
 
     fn handle_image_touch(&mut self, event: &Event) -> bool {
@@ -1914,10 +1914,12 @@ impl App {
         }
         let action = match phase {
             0 => win.state.gesture.begin(id,x,y,time,win.state.zoom,false),
-            1 => win.state.gesture.update(id,x,y,time),
+            1 => win.state.gesture.update(id, x, y, time, &mut win.state.zoom_stops, Instant::now()),
             _ => win.state.gesture.end(id,x,y,time),
         };
+        let mut redraw = action != media_controls::GestureAction::None;
         match action {
+            ZoomHeld => redraw = win.state.zoom_feedback.refresh(Instant::now()),
             Zoom(cx,cy,scale) => {
                 win.state.press = Option::None;
                 win.state.crop_drag = Option::None;
@@ -1939,7 +1941,7 @@ impl App {
             if phase == 2 && win.state.crop_drag.is_some() {
                 win.state.apply_crop(i32::from(win.width),i32::from(win.height));
             }
-            win.dirty |= action != media_controls::GestureAction::None;
+            win.dirty |= redraw;
         }
         true
     }
@@ -1996,11 +1998,14 @@ impl App {
                         close = true;
                     }
                 }
-                0x2b | 0x3d => win.state.step_at(w / 2, h / 2, 1),
-                0x2d => win.state.step_at(w / 2, h / 2, -1),
+                0x2b | 0x3d | 0x2d => {
+                    let direction = if keysym == 0x2d { -1 } else { 1 };
+                    win.dirty |= win.state.step_at(w / 2, h / 2, direction);
+                    return Ok(());
+                }
                 0x72 => win.state.rotate90(w, h),
                 0x30 => win.state.fit_from_input(w, h),
-                0x31 => win.state.zoom_at(w / 2, h / 2, 1.),
+                0x31 => win.state.original_size(w / 2, h / 2),
                 _ => {}
             }
             win.dirty = true;
@@ -2655,13 +2660,13 @@ impl App {
                     }
                     Event::ButtonPress(ev) => {
                         if Some(ev.event) == img_window {
-                            self.on_img_click(
+                            let redraw = self.on_img_click(
                                 i32::from(ev.event_x),
                                 i32::from(ev.event_y),
                                 ev.detail,
                             );
                             if let Some(win) = self.img_win.as_mut() {
-                                win.dirty = true;
+                                win.dirty |= redraw;
                             }
                         } else if Some(ev.event) == txt_window {
                             self.on_txt_click(
@@ -2679,6 +2684,10 @@ impl App {
                             needs_draw = true;
                         }
                     }
+                    // A viewer wheel step is complete on press. Its synthetic
+                    // release need not redraw Files or end a content drag.
+                    Event::ButtonRelease(ev) if Some(ev.event) == img_window
+                        && matches!(ev.detail, 4 | 5) => {}
                     Event::ButtonRelease(ev) => {
                         if Some(ev.event) == txt_window {
                             self.on_txt_release();
