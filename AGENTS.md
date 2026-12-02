@@ -94,3 +94,28 @@ X window IDs may be reused after a client exits. Bind each protected client to
 its process start identity and mapped executable at the current transaction,
 and distinguish installation-time preservation from later user-active periods.
 Retain an invalid assertion with a separate evidence-backed correction.
+
+For the iPad A10, compare Power as the desktop user against the Apple CPU
+policy's readable current rate and the PowerVR device's own devfreq current
+rate. A driver-selected operating point is marked `Set` and may persist across
+GPU sleep. Preserve independently reported engine usage or sleep state, the
+fixed percentage column and the battery wattage column. Confirm that direct
+hardware readings take priority whenever available.
+
+For image and video zoom, exercise wheel, keyboard, on-screen controls and
+pinch against the actual source-pixel magnification. Check both directions,
+explicit Fit and original size, intervening resize, file changes and continued
+input either side of the three-second deadline. Verify that held input renews
+the one-second feedback while the image or paused video remains stationary.
+Use disposable files and verify physical session identities before and after
+each live handoff. A feature audit records the result per exercised action,
+including unavailable hardware or commands intercepted on an isolated display.
+
+Check Alt+Tab with an ordinary Files client and another app in both dock
+layouts. Verify focused X window IDs, forward and reverse traversal, minimized
+restoration, workspace/sticky eligibility and the separate dock's single
+pinned Files icon. For XDND, test real source and recipient clients. A file's
+URI must identify the same Unix pathname after one decoding step. Include
+spaces, reserved characters, a literal percent escape, Unicode and arbitrary
+Unix bytes. Compare destination name and contents, and verify a local recipient
+skips malformed or nonlocal records in a multiline URI list.
