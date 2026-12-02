@@ -65,3 +65,27 @@ For Power estimate labels, select glyphs present in both bundled proportional fo
 For current-frequency and Power layout changes, compare the sampled value with observed per-CPU or per-policy rates. Test mixed frequencies, one- and three-digit utilization, and wattage magnitudes for signed battery inputs under the bundled fonts. Run synthetic battery fixtures inside a private mount namespace.
 
 The [v0.6.6 verification report](agent/reports/gpt-6.2-astra-tap_input-wtruby-v0.6.6-verification.md) records mixed-policy clocks, persistent numeric alignment, two-pack battery fixtures, narrow 2× Settings geometry and the published artifacts. On a pre-restart rollback, atomic restoration can leave the original WM inode mapped as deleted. Identify the exact rollback, mapped executable and restored metadata before a retry. Preserve every client in the fresh transaction snapshot.
+
+Before continuing from a named Aurora directory, reconcile `git worktree list`,
+its clean source revision and installed binary provenance: an older checkout
+may coexist with the newer release worktree. Aurora does not provide a safe
+`--version` probe; that argument can try to connect to X. Read release/source
+metadata and executable checksums instead.
+
+For clipboard icon changes, retain truthful action symbols and existing
+shortcuts. The first menu-row action is Copy; the topbar clipboard's long press
+is the paste action. For zoom feedback, verify actual source-pixel percentages,
+the one-second deadline after the last changed scale, idle images, paused video,
+and hidden information controls. Keep video feedback below the input plane,
+shape its visual child from rendered alpha so transparent corners preserve
+underlying controls, release its small overlay resources, and restore the
+retained frame at expiry.
+
+The built-in `--image-viewer <image>` transient screenshot mode intentionally
+closes after 60 seconds; this is production behavior, not a test wrapper.
+Ordinary Files-opened image and video viewers have no such limit. Keep a
+transient test's launch, mapped-window geometry check, timed input/capture and
+postcheck in one bounded script; use a fresh normal Files process for longer
+sessions and for the final user-facing window.
+A crop from a stale or unmapped viewer is invalid evidence, even if its timing
+was correct; preserve the discarded attempt separately and repeat the capture.
