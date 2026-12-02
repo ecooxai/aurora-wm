@@ -1624,22 +1624,43 @@ pub(crate) fn read_cpu_mhz() -> Option<u32> {
 }
 
 fn cpu_mhz_from(policies: &Path, cpuinfo: &Path) -> Option<u32> {
-    let peak = fs::read_dir(policies).into_iter().flatten().flatten()
-        .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(b"policy"))
-        .filter_map(|entry| {
-            // Prefer a hardware counter or a hardware-reported instantaneous reading.
-            // Generic scaling_cur_freq may be the last frequency requested by the governor.
-            ["cpuinfo_avg_freq", "cpuinfo_cur_freq"].iter().find_map(|key| {
-                let khz = fs::read_to_string(entry.path().join(key)).ok()?.trim().parse::<u64>().ok()?;
-                u32::try_from(khz / 1000).ok().filter(|mhz| *mhz > 0)
-            })
-        }).max();
-    peak.or_else(|| fs::read_to_string(cpuinfo).ok()?.lines().filter_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        if key.trim() != "cpu MHz" { return None; }
-        let mhz = value.trim().parse::<f64>().ok()?;
-        (1.0..=f64::from(u32::MAX)).contains(&mhz).then_some(mhz.round() as u32)
-    }).max())
+    let readings = fs::read_dir(policies).into_iter().flatten().flatten().filter_map(|entry| {
+        entry.file_name().to_str()?.strip_prefix("policy")?.parse::<u32>().ok()?;
+        let policy = entry.path();
+        let read_mhz = |key: &str| {
+            let khz = fs::read_to_string(policy.join(key)).ok()?.trim().parse::<u64>().ok()?;
+            valid_cpu_mhz(khz as f64 / 1000.0)
+        };
+        let mhz = read_mhz("cpuinfo_avg_freq").or_else(|| read_mhz("cpuinfo_cur_freq")).or_else(|| {
+            // Active intel_pstate reports the average P-state between scheduler samples.
+            // Other drivers can expose a governor request through this attribute.
+            let driver = fs::read_to_string(policy.join("scaling_driver")).ok()?;
+            if driver.trim() == "intel_pstate" { read_mhz("scaling_cur_freq") } else { None }
+        })?;
+        // A policy can cover several online CPUs sharing a frequency domain.
+        let cpus = fs::read_to_string(policy.join("affected_cpus"))
+            .map(|list| list.split_ascii_whitespace().count()).unwrap_or(1);
+        Some((mhz, cpus))
+    });
+    mean_cpu_mhz(readings).or_else(|| {
+        let info = fs::read_to_string(cpuinfo).ok()?;
+        mean_cpu_mhz(info.lines().filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            if key.trim() != "cpu MHz" { return None; }
+            Some((valid_cpu_mhz(value.trim().parse().ok()?)?, 1))
+        }))
+    })
+}
+
+fn valid_cpu_mhz(mhz: f64) -> Option<f64> {
+    (1.0..=f64::from(u32::MAX)).contains(&mhz).then_some(mhz)
+}
+
+fn mean_cpu_mhz(readings: impl Iterator<Item = (f64, usize)>) -> Option<u32> {
+    let (sum, count) = readings.fold((0.0, 0), |(sum, count), (mhz, cpus)| {
+        (sum + mhz * cpus as f64, count + cpus)
+    });
+    (count > 0).then(|| (sum / count as f64).round() as u32)
 }
 
 /// Battery state for the topbar (re-read every idle tick; two tiny sysfs reads).
@@ -1672,10 +1693,13 @@ pub(crate) fn format_gb(kib: u64) -> String {
     if gb >= 10.0 { format!("{gb:.0} GB") } else { format!("{gb:.1} GB") }
 }
 
+pub(crate) fn clock_label(mhz: u32) -> String {
+    format!("{mhz} MHz")
+}
+
 pub(crate) fn clock_and_load(mhz: Option<u32>, load: String) -> String {
     match mhz {
-        Some(mhz) if mhz >= 1000 => format!("{:.2} GHz  {load}", f64::from(mhz) / 1000.0),
-        Some(mhz) => format!("{mhz} MHz  {load}"),
+        Some(mhz) => format!("{}  {load}", clock_label(mhz)),
         None => load,
     }
 }
@@ -1685,7 +1709,7 @@ mod cpu_clock_tests {
     use super::*;
 
     #[test]
-    fn peak_cpu_clock_uses_observations_and_preserves_unknown() {
+    fn cpu_clock_averages_online_observations_and_preserves_unknown() {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let policies = env::temp_dir().join(format!("aurora-cpu-clock-{}-{stamp}", process::id()));
         let info = policies.join("cpuinfo");
@@ -1694,13 +1718,22 @@ mod cpu_clock_tests {
         fs::create_dir_all(&p0).unwrap();
         fs::create_dir_all(&p2).unwrap();
         fs::write(p0.join("scaling_cur_freq"), "5400000").unwrap();
+        fs::write(p0.join("scaling_driver"), "intel_cpufreq").unwrap();
         assert_eq!(cpu_mhz_from(&policies, &info), None);
-        fs::write(&info, "cpu MHz\t: 817.125\ncpu MHz\t: 3050.55\n").unwrap();
-        assert_eq!(cpu_mhz_from(&policies, &info), Some(3051));
+        fs::write(&info, "cpu MHz\t: 817.125\ncpu MHz\t: 3050.55\ncpu MHz\t: NaN\n").unwrap();
+        assert_eq!(cpu_mhz_from(&policies, &info), Some(1934));
+        fs::write(p0.join("scaling_driver"), "intel_pstate").unwrap();
+        fs::write(p0.join("scaling_cur_freq"), "800000").unwrap();
+        fs::write(p2.join("cpuinfo_cur_freq"), "3400000").unwrap();
+        assert_eq!(cpu_mhz_from(&policies, &info), Some(2100));
+        fs::write(p0.join("affected_cpus"), "0 1 3\n").unwrap();
+        fs::write(p2.join("affected_cpus"), "2\n").unwrap();
+        assert_eq!(cpu_mhz_from(&policies, &info), Some(1450));
         fs::write(p0.join("cpuinfo_cur_freq"), "4000000").unwrap();
         fs::write(p0.join("cpuinfo_avg_freq"), "2100000").unwrap();
-        fs::write(p2.join("cpuinfo_cur_freq"), "3000000").unwrap();
-        assert_eq!(cpu_mhz_from(&policies, &info), Some(3000));
+        assert_eq!(cpu_mhz_from(&policies, &info), Some(2425));
+        fs::write(p2.join("affected_cpus"), "\n").unwrap();
+        assert_eq!(cpu_mhz_from(&policies, &info), Some(2100));
         fs::remove_dir_all(policies).unwrap();
     }
 }

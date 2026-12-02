@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(idle.kind_label(), "GPU*");
         assert_eq!(idle.status(), "300 MHz  0%");
         assert_eq!(GpuUsage { clock_mhz: None, load: GpuLoad::Sleeping, ..idle.clone() }.status(), "Sleeping");
-        assert_eq!(GpuUsage { clock_mhz: Some(2100), load: GpuLoad::Unavailable, ..idle }.status(), "2.10 GHz  Unavailable");
+        assert_eq!(GpuUsage { clock_mhz: Some(2100), load: GpuLoad::Unavailable, ..idle }.status(), "2100 MHz  Unavailable");
     }
 
     #[test]
