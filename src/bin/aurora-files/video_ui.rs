@@ -4,6 +4,8 @@ use super::media_controls::{self as controls, Chrome, Gesture, GestureAction};
 use super::video_backend::{VideoBackend, VideoDetails};
 use super::video_surface::VideoOverlay;
 use std::sync::Arc;
+use x11rb::connection::RequestConnection as _;
+use x11rb::protocol::shape::{self, ConnectionExt as _};
 use super::*;
 
 const TIMELINE_H: i32 = 58;
@@ -854,6 +856,29 @@ impl VideoWindow {
                     (1, 1), f64::from(self.actual_zoom())));
                 let mut c = Canvas::viewer_overlay(w, h);
                 controls::draw_zoom_feedback(&mut c, &app.bold, &geometry);
+                if app.conn.0.extension_information(shape::X11_EXTENSION_NAME)?.is_some() {
+                    // The overlay compositor samples the video beneath its whole
+                    // child window. Clip transparent corners out of that child so
+                    // any underlying information strip remains visible there.
+                    let mut rects: Vec<Rectangle> = Vec::with_capacity(usize::from(c.ph));
+                    for (y, row) in c.data.chunks_exact(usize::from(c.pw) * 4).enumerate() {
+                        let mut pixels = row.chunks_exact(4);
+                        let Some(left) = pixels.position(|pixel| pixel[3] != 0) else { continue; };
+                        let right = left + 1 + pixels.rposition(|pixel| pixel[3] != 0)
+                            .map_or(0, |index| index + 1);
+                        let width = (right - left) as u16;
+                        if let Some(last) = rects.last_mut().filter(|last|
+                            last.x == left as i16 && last.width == width
+                            && i32::from(last.y) + i32::from(last.height) == y as i32) {
+                            last.height += 1;
+                        } else {
+                            rects.push(Rectangle { x: left as i16, y: y as i16,
+                                width, height: 1 });
+                        }
+                    }
+                    app.conn.0.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING,
+                        ClipOrdering::YX_BANDED, self.zoom_overlay.window, 0, 0, &rects)?;
+                }
                 Some(c)
             } else { None };
             if self.zoom_dirty { app.conn.0.map_window(self.zoom_overlay.window)?; }
