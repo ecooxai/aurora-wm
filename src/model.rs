@@ -399,7 +399,7 @@ pub(crate) struct Metrics {
     pub(crate) net_tx_bps: f64,
     /// Per interface (name, down B/s, up B/s), excluding loopback.
     pub(crate) nic_rates: Vec<(String, f64, f64)>,
-    pub(crate) battery: Option<String>,
+    pub(crate) battery: Option<BatteryStatus>,
     /// Mean observed clock across sampled online logical CPUs, in MHz.
     pub(crate) cpu_mhz: Option<u32>,
     /// Active swap areas (zram and swap files/partitions).

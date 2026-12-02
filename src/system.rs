@@ -1492,11 +1492,39 @@ pub(crate) fn read_net_totals() -> Option<NetTotals> {
     })
 }
 
-pub(crate) fn read_battery() -> Option<String> {
+#[derive(Clone)]
+pub(crate) struct BatteryReading {
+    pub(crate) description: String,
+    pub(crate) watts: Option<f64>,
+}
+
+impl BatteryReading {
+    pub(crate) fn wattage_label(&self) -> String {
+        self.watts.map(|w| format!("{w:.1} W")).unwrap_or_default()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct BatteryStatus {
+    pub(crate) readings: Vec<BatteryReading>,
+}
+
+impl BatteryStatus {
+    pub(crate) fn summary(&self) -> String {
+        self.readings.iter().map(|r| {
+            match r.watts {
+                Some(_) => format!("{} · {}", r.description, r.wattage_label()),
+                None => r.description.clone(),
+            }
+        }).collect::<Vec<_>>().join(" · ")
+    }
+}
+
+pub(crate) fn read_battery() -> Option<BatteryStatus> {
     battery_summary(Path::new("/sys/class/power_supply"))
 }
 
-fn battery_summary(root: &Path) -> Option<String> {
+fn battery_summary(root: &Path) -> Option<BatteryStatus> {
     let read = |path: &Path, key: &str| fs::read_to_string(path.join(key)).ok().map(|s| s.trim().to_owned());
     let mut batteries = Vec::new();
     let mut plugged = None;
@@ -1513,15 +1541,17 @@ fn battery_summary(root: &Path) -> Option<String> {
             _ => {}
         }
     }
+    let adapter = match plugged {
+        Some(true) => "Plugged in", Some(false) => "Unplugged", None => "AC state unavailable",
+    };
     if batteries.is_empty() {
-        return plugged.map(|online| format!("{} · No system battery", if online { "Plugged in" } else { "Unplugged" }));
+        return plugged.map(|_| BatteryStatus { readings: vec![BatteryReading {
+            description: format!("{adapter} · No system battery"), watts: None,
+        }] });
     }
     batteries.sort();
     let multiple = batteries.len() > 1;
-    let mut parts = Vec::new();
-    parts.push(match plugged {
-        Some(true) => "Plugged in".into(), Some(false) => "Unplugged".into(), None => "AC state unavailable".into(),
-    });
+    let mut readings = Vec::new();
     for path in batteries {
         let number = |key: &str| read(&path, key).and_then(|s| s.parse::<i64>().ok()).map(|n| n as f64);
         let state = read(&path, "status").unwrap_or_else(|| "State unavailable".into());
@@ -1529,30 +1559,26 @@ fn battery_summary(root: &Path) -> Option<String> {
         let mut label = if multiple { format!("{} ", path.file_name()?.to_string_lossy()) } else { String::new() };
         if let Some(percent) = capacity { label.push_str(&format!("{percent:.0}% ")); }
         label.push_str(&state);
-        parts.push(label);
+        let mut description = if readings.is_empty() { format!("{adapter} · {label}") } else { label };
         let watts = number("power_now").map(|uw| uw.abs() / 1e6).or_else(|| {
             Some(number("current_now")?.abs() * number("voltage_now").filter(|v| *v > 0.0)? / 1e12)
         });
-        match watts {
-            Some(w) => {
-                let direction = match state.as_str() {
-                    "Charging" => "charging", "Discharging" => "discharging", _ => "battery",
-                };
-                parts.push(format!("{w:.1} W {direction}"));
-                if w > 0.0 && state == "Discharging" {
-                    let wh = number("energy_now").map(|e| e / 1e6).or_else(|| {
-                        Some(number("charge_now")? * number("voltage_now")? / 1e12)
-                    });
-                    if let Some(wh) = wh.filter(|e| *e > 0.0) {
-                        let minutes = (wh / w * 60.0) as u64;
-                        parts.push(format!("~{}h {:02}m left", minutes / 60, minutes % 60));
-                    }
+        if let Some(w) = watts {
+            if w > 0.0 && state == "Discharging" {
+                let wh = number("energy_now").map(|e| e / 1e6).or_else(|| {
+                    Some(number("charge_now")? * number("voltage_now")? / 1e12)
+                });
+                if let Some(wh) = wh.filter(|e| *e > 0.0) {
+                    let minutes = (wh / w * 60.0) as u64;
+                    description.push_str(&format!(" · ~{}h {:02}m left", minutes / 60, minutes % 60));
                 }
             }
-            None => parts.push("Battery watts unavailable".into()),
+        } else {
+            description.push_str(" · Battery watts unavailable");
         }
+        readings.push(BatteryReading { description, watts });
     }
-    Some(parts.join(" · "))
+    Some(BatteryStatus { readings })
 }
 
 pub(crate) fn format_kib(kib: u64) -> String {
@@ -1784,22 +1810,36 @@ mod battery_tests {
         let bat = root.join("BAT0");
         fs::create_dir_all(&ac).unwrap();
         for (k, v) in [("type", "Mains"), ("online", "1"), ("power_now", "65000000")] { fs::write(ac.join(k), v).unwrap(); }
-        assert_eq!(battery_summary(&root).as_deref(), Some("Plugged in · No system battery"));
+        assert_eq!(battery_summary(&root).map(|b| b.summary()).as_deref(), Some("Plugged in · No system battery"));
         fs::create_dir_all(&bat).unwrap();
         for (k, v) in [("type", "Battery"), ("capacity", "52"), ("status", "Charging"), ("current_now", "-2000000"), ("voltage_now", "12000000")] {
             fs::write(bat.join(k), v).unwrap();
         }
-        assert_eq!(battery_summary(&root).as_deref(), Some("Plugged in · 52% Charging · 24.0 W charging"));
+        assert_eq!(battery_summary(&root).map(|b| b.summary()).as_deref(), Some("Plugged in · 52% Charging · 24.0 W"));
         fs::write(ac.join("online"), "0").unwrap();
         fs::write(bat.join("status"), "Discharging").unwrap();
         fs::write(bat.join("power_now"), "-7200000").unwrap();
-        assert_eq!(battery_summary(&root).as_deref(), Some("Unplugged · 52% Discharging · 7.2 W discharging"));
+        assert_eq!(battery_summary(&root).map(|b| b.summary()).as_deref(), Some("Unplugged · 52% Discharging · 7.2 W"));
         fs::write(bat.join("power_now"), "0").unwrap();
         fs::write(bat.join("status"), "Full").unwrap();
-        assert!(battery_summary(&root).unwrap().contains("Full · 0.0 W battery"));
+        assert!(battery_summary(&root).unwrap().summary().contains("Full · 0.0 W"));
         fs::remove_file(bat.join("power_now")).unwrap();
         fs::remove_file(bat.join("current_now")).unwrap();
-        assert!(battery_summary(&root).unwrap().contains("Battery watts unavailable"));
+        let missing = battery_summary(&root).unwrap();
+        assert!(missing.summary().contains("Battery watts unavailable"));
+        assert!(missing.readings[0].watts.is_none());
+
+        fs::write(bat.join("power_now"), "-7200000").unwrap();
+        fs::write(bat.join("status"), "Discharging").unwrap();
+        let second = root.join("BAT1");
+        fs::create_dir(&second).unwrap();
+        for (k, v) in [("type", "Battery"), ("status", "Charging"), ("power_now", "11000000")] {
+            fs::write(second.join(k), v).unwrap();
+        }
+        let multiple = battery_summary(&root).unwrap();
+        assert_eq!(multiple.readings.len(), 2);
+        assert_eq!((&*multiple.readings[0].description, multiple.readings[0].watts), ("Unplugged · BAT0 52% Discharging", Some(7.2)));
+        assert_eq!((&*multiple.readings[1].description, multiple.readings[1].watts), ("BAT1 Charging", Some(11.0)));
         fs::remove_dir_all(root).unwrap();
     }
 }

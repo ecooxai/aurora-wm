@@ -62,6 +62,81 @@ use crate::textutil::*;
 use crate::procutil::*;
 use crate::files::*;
 
+const POWER_TEXT_SIZE: f32 = 12.5;
+const POWER_COLUMN_GAP: i32 = 10;
+pub(crate) const POWER_RIGHT_MARGIN: i32 = 14;
+
+pub(crate) struct PowerRow {
+    label: &'static str,
+    detail: String,
+    clock_mhz: Option<u32>,
+    status: String,
+}
+
+impl PowerRow {
+    fn new(label: &'static str, detail: impl Into<String>, clock_mhz: Option<u32>, status: impl Into<String>) -> Self {
+        Self { label, detail: detail.into(), clock_mhz, status: status.into() }
+    }
+}
+
+struct PowerColumns {
+    label_x: i32,
+    detail_x: i32,
+    clock_right: i32,
+    right: i32,
+}
+
+impl PowerColumns {
+    fn new(width: i32, bold: &Font<'static>) -> Self {
+        let label_x = SIDEBAR_WIDTH + 36;
+        let detail_x = label_x + if width < i32::from(SETTINGS_MIN_WIDTH) { 43 } else { 62 };
+        let right = width - POWER_RIGHT_MARGIN;
+        // Reserve the complete load column, including the longest GPU state.
+        let load_width = measure_text(bold, "100%", POWER_TEXT_SIZE)
+            .max(measure_text(bold, "Unavailable", POWER_TEXT_SIZE));
+        Self { label_x, detail_x, clock_right: right - load_width - POWER_COLUMN_GAP, right }
+    }
+
+    fn detail_right(&self, bold: &Font<'static>, clock: Option<&str>, status: &str) -> i32 {
+        if let Some(clock) = clock {
+            self.clock_right - measure_text(bold, clock, POWER_TEXT_SIZE) - POWER_COLUMN_GAP
+        } else if status.is_empty() {
+            self.right
+        } else {
+            self.right - measure_text(bold, status, POWER_TEXT_SIZE) - POWER_COLUMN_GAP
+        }
+    }
+
+    fn battery_rows(&self, battery: Option<&BatteryStatus>, regular: &Font<'static>, bold: &Font<'static>) -> Vec<PowerRow> {
+        let Some(battery) = battery else {
+            return vec![PowerRow::new("Battery", "No system battery", None, "")];
+        };
+        let mut rows = Vec::new();
+        for reading in &battery.readings {
+            let watts = reading.wattage_label();
+            let width = self.detail_right(bold, None, &watts) - self.detail_x;
+            for (i, line) in crate::settings_list::wrapped(regular, &reading.description, width).into_iter().enumerate() {
+                let label = if rows.is_empty() { "Battery" } else { "" };
+                let status = if i == 0 { watts.as_str() } else { "" };
+                rows.push(PowerRow::new(label, line, None, status));
+            }
+        }
+        rows
+    }
+
+    fn draw(&self, c: &mut Canvas, regular: &Font<'static>, bold: &Font<'static>, row: &PowerRow, y: i32) {
+        let clock = row.clock_mhz.map(clock_label);
+        let detail_right = self.detail_right(bold, clock.as_deref(), &row.status);
+        let detail = crate::settings_list::fit(regular, &row.detail, POWER_TEXT_SIZE, detail_right - self.detail_x);
+        c.draw_text(regular, row.label, self.label_x, y, 12.0, MUTED);
+        c.draw_text(regular, &detail, self.detail_x, y, POWER_TEXT_SIZE, INK);
+        if let Some(clock) = clock {
+            c.draw_text_right(bold, &clock, self.clock_right, y, POWER_TEXT_SIZE, MINT_DARK);
+        }
+        c.draw_text_right(bold, &row.status, self.right, y, POWER_TEXT_SIZE, MINT_DARK);
+    }
+}
+
 impl Aurora {
     pub(crate) fn draw_settings_sidebar(&self, c: &mut Canvas) {
         let items = [
@@ -490,54 +565,47 @@ impl Aurora {
             );
         }
 
-        draw_card(c, sx, 304, i32::from(c.width) - sx - 24, 0);
+        let columns = PowerColumns::new(i32::from(c.width), &self.bold);
+        draw_card(c, sx, 304, columns.right - sx, 0);
         c.draw_text(&self.bold, "System", sx + 16, 318, 15.0, INK);
         let view = self.power_view();
         let rows = self.power_rows();
         let offset = (self.settings.scroll.max(0) as usize).min(view.max_offset(rows.len()));
-        let right = i32::from(c.width) - 38;
-        for (i, (label, value, status)) in rows.iter().skip(offset).take(view.rows).enumerate() {
-            let y = view.top + i as i32 * view.step;
-            let value_x = sx + 74;
-            let status_w = if status.is_empty() { 0 } else { measure_text(&self.bold, status, 12.5) + 12 };
-            c.draw_text(&self.regular, label, sx + 12, y, 12.0, MUTED);
-            let value = crate::settings_list::fit(&self.regular, value, 12.5, right - value_x - status_w);
-            c.draw_text(&self.regular, &value, value_x, y, 12.5, INK);
-            c.draw_text_right(&self.bold, status, right, y, 12.5, MINT_DARK);
+        for (i, row) in rows.iter().skip(offset).take(view.rows).enumerate() {
+            columns.draw(c, &self.regular, &self.bold, row, view.top + i as i32 * view.step);
         }
-        view.rail(c, right + 9, offset, rows.len());
+        view.rail(c, columns.right + 5, offset, rows.len());
     }
 
     pub(crate) fn power_view(&self) -> crate::settings_list::Viewport {
         crate::settings_list::Viewport::new(346, i32::from(self.settings_geometry().3) - 8, 24)
     }
 
-    pub(crate) fn power_rows(&self) -> Vec<(String, String, String)> {
+    pub(crate) fn power_rows(&self) -> Vec<PowerRow> {
         let m = &self.metrics;
-        let mut rows = Vec::new();
-        let battery = m.battery.as_deref().unwrap_or("No system battery");
-        let width = i32::from(self.settings_geometry().2) - 38 - (SIDEBAR_WIDTH + 24 + 74);
-        for (i, line) in crate::settings_list::wrapped(&self.regular, battery, width - 5).into_iter().enumerate() {
-            rows.push((if i == 0 { "Battery" } else { "" }.into(), line, String::new()));
-        }
-        rows.push(("CPU".into(), m.cpu_model.clone(), clock_and_load(m.cpu_mhz, format!("{:.0}%", m.cpu_usage))));
+        let columns = PowerColumns::new(i32::from(self.settings_geometry().2), &self.bold);
+        let mut rows = columns.battery_rows(m.battery.as_ref(), &self.regular, &self.bold);
+
+        rows.push(PowerRow::new("CPU", &m.cpu_model, m.cpu_mhz, format!("{:.0}%", m.cpu_usage)));
         if m.gpu_usage.is_empty() {
             let msg = if self.settings_cache.gpu_usage.is_none() { "Reading GPUs…" } else { "No GPU reported" };
-            rows.push(("GPU".into(), msg.into(), String::new()));
+            rows.push(PowerRow::new("GPU", msg, None, ""));
         }
-        for gpu in &m.gpu_usage { rows.push((gpu.kind_label().into(), gpu.name.clone(), gpu.status())); }
+        for gpu in &m.gpu_usage {
+            rows.push(PowerRow::new(gpu.kind_label(), &gpu.name, gpu.clock_mhz, gpu.load.label()));
+        }
         let percent = |used: u64, total: u64| if total == 0 { "Unavailable".into() } else { format!("{:.0}%", used as f64 * 100.0 / total as f64) };
-        rows.push(("RAM".into(), format!("{} / {}", format_gb(m.ram_used_kb), format_gb(m.ram_total_kb)), percent(m.ram_used_kb, m.ram_total_kb)));
+        rows.push(PowerRow::new("RAM", format!("{} / {}", format_gb(m.ram_used_kb), format_gb(m.ram_total_kb)), None, percent(m.ram_used_kb, m.ram_total_kb)));
         for zram in [true, false] {
             let label = if zram { "Zram" } else { "Swap" };
             if !m.swaps.iter().any(|s| s.zram == zram) {
-                rows.push((label.into(), "Off".into(), String::new()));
+                rows.push(PowerRow::new(label, "Off", None, ""));
             }
             for area in m.swaps.iter().filter(|s| s.zram == zram) {
                 let mut value = format!("{} · {} / {}", area.path.trim_start_matches("/dev/"), format_swap_size(area.used_kb), format_swap_size(area.size_kb));
                 if let Some(algo) = &area.zram_algorithm { value.push_str(&format!(" · {algo}")); }
                 if let Some(kb) = area.zram_ram_kb { value.push_str(&format!(" · {} in RAM", format_swap_size(kb))); }
-                rows.push((label.into(), value, percent(area.used_kb, area.size_kb)));
+                rows.push(PowerRow::new(label, value, None, percent(area.used_kb, area.size_kb)));
             }
         }
         rows
@@ -1428,6 +1496,90 @@ pub(crate) fn draw_chevron(c: &mut Canvas, cx: i32, cy: i32, up: bool, color: Co
         let half = 4 - i;
         let y = if up { cy + 2 - i } else { cy - 2 + i };
         c.draw_rect(cx - half, y, half * 2 + 1, 1, color);
+    }
+}
+
+#[cfg(test)]
+mod power_column_tests {
+    use super::*;
+
+    // Exercise the actual row renderer with the bundled fonts at each physical scale.
+    fn render(row: &PowerRow, width: u16, scale: u16) -> Canvas {
+        let regular = Font::try_from_bytes(FONT_REGULAR).unwrap();
+        let bold = Font::try_from_bytes(FONT_BOLD).unwrap();
+        let pw = width * scale;
+        let ph = 24 * scale;
+        let mut c = Canvas {
+            width, height: 24, pw, ph, s: f32::from(scale), data: vec![255; usize::from(pw) * usize::from(ph) * 4],
+        };
+        PowerColumns::new(i32::from(width), &bold).draw(&mut c, &regular, &bold, row, 2);
+        c
+    }
+
+    // Sorted positions of painted physical pixels in a horizontal interval.
+    fn ink(c: &Canvas, left: i32, right: i32) -> Vec<(i32, i32)> {
+        let mut painted = Vec::new();
+        for x in left..right {
+            for y in 0..i32::from(c.ph) {
+                let index = 4 * (y as usize * usize::from(c.pw) + x as usize);
+                if c.data[index] < 250 { painted.push((x, y)); }
+            }
+        }
+        painted
+    }
+
+    #[test]
+    fn clock_load_and_battery_keep_their_pixel_columns() {
+        let bold = Font::try_from_bytes(FONT_BOLD).unwrap();
+        for width in [320u16, 432, 600] {
+            for scale in [1u16, 2] {
+                let columns = PowerColumns::new(i32::from(width), &bold);
+                let split = (columns.clock_right + POWER_COLUMN_GAP / 2) * i32::from(scale);
+                let end = i32::from(width * scale);
+                let draw = |mhz, load| render(&PowerRow::new("", "", mhz, load), width, scale);
+                let cpu = draw(Some(999), "1%");
+                let clock = ink(&cpu, 0, split);
+                let load = ink(&cpu, split, end);
+                assert!(!clock.is_empty() && !load.is_empty());
+                for state in ["10%", "100%", "Sleeping", "Unavailable"] {
+                    let rendered = draw(Some(999), state);
+                    assert_eq!(clock, ink(&rendered, 0, split));
+                    let status = ink(&rendered, split, end);
+                    assert!(status[0].0 - clock.last().unwrap().0 >= POWER_COLUMN_GAP * i32::from(scale));
+                }
+                let four_digits = draw(Some(1000), "1%");
+                let longer_clock = ink(&four_digits, 0, split);
+                assert!(longer_clock[0].0 < clock[0].0);
+                assert!((longer_clock.last().unwrap().0 - clock.last().unwrap().0).abs() <= i32::from(scale));
+                assert_eq!(ink(&four_digits, split, end), load);
+
+                let watts = draw(None, "14.7 W");
+                let edge = ink(&watts, split, end).last().unwrap().0;
+                assert!((edge - load.last().unwrap().0).abs() <= 2 * i32::from(scale));
+                assert!((14 * i32::from(scale)..=17 * i32::from(scale)).contains(&(end - edge)));
+                let long_name = render(&PowerRow::new("CPU", "Intel processor with a long model name", Some(1000), "100%"), width, scale);
+                let gap_start = longer_clock[0].0 - (POWER_COLUMN_GAP - 2) * i32::from(scale);
+                assert!(ink(&long_name, gap_start, longer_clock[0].0).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn each_pack_keeps_its_watts_on_its_first_wrapped_line() {
+        let regular = Font::try_from_bytes(FONT_REGULAR).unwrap();
+        let bold = Font::try_from_bytes(FONT_BOLD).unwrap();
+        let columns = PowerColumns::new(320, &bold);
+        let battery = BatteryStatus { readings: vec![
+            BatteryReading { description: "Plugged in · BAT0 55% Discharging · ~2h 00m left".into(), watts: Some(7.2) },
+            BatteryReading { description: "BAT1 80% Charging".into(), watts: Some(12.4) },
+        ] };
+        let rows = columns.battery_rows(Some(&battery), &regular, &bold);
+        assert!(rows.len() > 2);
+        assert_eq!((&*rows[0].status, rows[0].label), ("7.2 W", "Battery"));
+        let second = rows.iter().find(|row| row.detail.starts_with("BAT1")).unwrap();
+        assert_eq!(second.status, "12.4 W");
+        assert_eq!(rows.iter().filter(|row| !row.status.is_empty()).count(), 2);
+        assert_eq!(columns.battery_rows(None, &regular, &bold)[0].status, "");
     }
 }
 

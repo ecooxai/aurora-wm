@@ -143,7 +143,7 @@ impl Aurora {
         }
         if self.settings.tab == SettingsTab::Power {
             for swap in &m.swaps { info(rows, "Computer", &swap.path, format!("{} · {} / {}", if swap.zram { "Zram" } else { "Swap" }, format_kib(swap.used_kb), format_kib(swap.size_kb))); }
-            info(rows, "Computer", "Battery", m.battery.as_deref().unwrap_or("Unavailable"));
+            info(rows, "Computer", "Battery", m.battery.as_ref().map(BatteryStatus::summary).unwrap_or_else(|| "Unavailable".into()));
         } else {
             info(rows, "Computer", "NIC", m.nics.join(", "));
         }

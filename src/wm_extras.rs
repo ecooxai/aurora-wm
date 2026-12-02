@@ -759,7 +759,7 @@ impl Aurora {
         } else if (controls.battery_left..=controls.battery_right).contains(&x) {
             Some((
                 (controls.battery_left + controls.battery_right) / 2,
-                read_battery().unwrap_or_else(|| "Power settings".to_string()),
+                read_battery().map(|b| b.summary()).unwrap_or_else(|| "Power settings".to_string()),
             ))
         } else {
             let workspace = (0..self.workspace_count).find(|&index| {

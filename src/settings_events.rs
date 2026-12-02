@@ -751,7 +751,7 @@ impl Aurora {
     pub(crate) fn handle_power_click(&mut self, x: i32, y: i32) -> AnyResult<()> {
         let width = i32::from(self.settings_geometry().2);
         let view = self.power_view();
-        if (width - 39..width - 15).contains(&x) && (view.top..view.top + view.step * view.rows as i32).contains(&y) {
+        if (width - 24..width).contains(&x) && (view.top..view.top + view.step * view.rows as i32).contains(&y) {
             self.settings.scroll = view.rail_offset(self.power_rows().len(), y) as i32;
             return self.redraw_settings();
         }
