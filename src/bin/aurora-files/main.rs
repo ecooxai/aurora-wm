@@ -1577,6 +1577,7 @@ impl App {
         if let Some(win) = self.img_win.as_mut() {
             if win.state.path == path {
                 win.state.user_zoomed = false;
+                win.state.zoom_feedback.clear();
                 win.state.resize(pixels);
             } else {
                 win.state = state;
@@ -1762,7 +1763,7 @@ impl App {
         match row {
             0 => win.state.step_at(w / 2, h / 2, 1),
             1 => win.state.step_at(w / 2, h / 2, -1),
-            2 => win.state.fit(w, h),
+            2 => win.state.fit_from_input(w, h),
             3 => win.state.rotate90(w, h),
             4 => win.state.flip_horizontal(),
             5 => win.state.flip_vertical(),
@@ -1813,7 +1814,7 @@ impl App {
                     }
                     _ => {
                         if let Some(win) = self.img_win.as_mut() {
-                            win.state.fit(w, h);
+                            win.state.fit_from_input(w, h);
                         }
                     }
                 }
@@ -1998,7 +1999,7 @@ impl App {
                 0x2b | 0x3d => win.state.step_at(w / 2, h / 2, 1),
                 0x2d => win.state.step_at(w / 2, h / 2, -1),
                 0x72 => win.state.rotate90(w, h),
-                0x30 => win.state.fit(w, h),
+                0x30 => win.state.fit_from_input(w, h),
                 0x31 => win.state.zoom_at(w / 2, h / 2, 1.),
                 _ => {}
             }
@@ -2032,7 +2033,11 @@ impl App {
                 c.draw_text(&self.regular,item,x+12,y+(menu.row_h-17)/2,13.0,INK);
             }
         }
-        if self.viewer_only { self.draw_version(&mut c); }
+        if win.state.zoom_feedback.visible(Instant::now()) {
+            let geometry = media_controls::DisplayGeometry::at_scale(
+                win.state.img.dimensions(), f64::from(win.state.zoom));
+            media_controls::draw_zoom_feedback(&mut c, &self.bold, &geometry);
+        } else if self.viewer_only { self.draw_version(&mut c); }
         // Right-click context menu
         if let Some((mx, my)) = win.state.ctx_menu {
             let (gx, gy, gw, gh) = img_ctx_geometry(mx, my, w, h);
@@ -2853,6 +2858,9 @@ impl App {
                 needs_draw = false;
                 terminal_dirty = false;
                 last_draw = Instant::now();
+            }
+            if let Some(win) = &mut self.img_win {
+                win.dirty |= win.state.zoom_feedback.expire(Instant::now());
             }
             if self.img_win.as_ref().is_some_and(|win| win.dirty) {
                 self.draw_image_window()?;

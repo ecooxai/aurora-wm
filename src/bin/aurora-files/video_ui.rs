@@ -35,6 +35,9 @@ pub(super) struct VideoWindow {
     renderer: super::video_surface::VideoSurface,
     panel: VideoOverlay,
     strip: VideoOverlay,
+    zoom_overlay: VideoOverlay,
+    zoom_feedback: controls::ZoomFeedback,
+    zoom_dirty: bool,
     input: Window,
     badge: Option<Window>,
     badge_dirty: bool,
@@ -194,6 +197,10 @@ impl VideoWindow {
             } else {
                 None
             };
+            // The visual-only HUD covers the startup badge while zooming;
+            // the full-window input plane stays above both.
+            let zoom_overlay = child(false)?;
+            conn.unmap_window(zoom_overlay)?;
             let input = child(true)?;
             controls::select_touch(&**conn, input);
             let gc = conn.generate_id()?;
@@ -206,6 +213,9 @@ impl VideoWindow {
                 renderer: super::video_surface::VideoSurface::new(&**conn, surface, gc, app.depth),
                 panel: VideoOverlay::new(panel),
                 strip: VideoOverlay::new(strip),
+                zoom_overlay: VideoOverlay::new(zoom_overlay),
+                zoom_feedback: Default::default(),
+                zoom_dirty: false,
                 input,
                 badge,
                 badge_dirty: true,
@@ -310,6 +320,10 @@ impl VideoWindow {
         } else {
             conn.0.unmap_window(self.strip.window)?;
         }
+        let (zx, zy, zw, zh) = controls::zoom_feedback_rect(self.pixels);
+        conn.0.configure_window(self.zoom_overlay.window, &ConfigureWindowAux::new()
+            .x(zx).y(zy).width(u32::from(zw)).height(u32::from(zh)))?;
+        self.zoom_dirty = true;
         self.renderer.invalidate();
         if let Some(badge) = self.badge {
             conn.0.configure_window(badge, &ConfigureWindowAux::new()
@@ -342,7 +356,10 @@ impl VideoWindow {
         }
     }
     fn set_zoom(&mut self, zoom: Option<f32>) {
+        let before = self.actual_zoom();
         self.zoom = zoom;
+        let after = self.actual_zoom();
+        self.zoom_dirty |= self.zoom_feedback.changed(before, after, Instant::now());
         self.renderer.invalidate();
         self.strip_dirty = true;
     }
@@ -484,6 +501,7 @@ impl VideoWindow {
                     self.input,
                     self.strip.window,
                     self.panel.window,
+                    self.zoom_overlay.window,
                 ]
                 .contains(&ev.window) =>
             {
@@ -492,6 +510,7 @@ impl VideoWindow {
                 }
                 self.panel_dirty |= ev.window == self.panel.window;
                 self.strip_dirty |= ev.window == self.strip.window;
+                self.zoom_dirty |= ev.window == self.zoom_overlay.window;
             }
             Event::ConfigureNotify(ev) if ev.window == self.window => {
                 if (ev.width, ev.height) != self.pixels {
@@ -607,6 +626,13 @@ impl VideoWindow {
     }
 
     fn poll(&mut self, app: &App) -> AnyResult<()> {
+        let now = Instant::now();
+        let zoom_expired = self.zoom_feedback.expire(now);
+        if zoom_expired {
+            app.conn.0.unmap_window(self.zoom_overlay.window)?;
+            // Repaint the retained frame even when playback is paused.
+            self.renderer.invalidate();
+        }
         if self
             .external_notice_until
             .is_some_and(|until| Instant::now() >= until)
@@ -623,6 +649,7 @@ impl VideoWindow {
             if self.details.is_none() {
                 self.details = player.details();
                 self.strip_dirty |= self.details.is_some();
+                self.zoom_dirty |= self.details.is_some();
             }
             let original = self.details.as_ref().map(|d| d.presentation);
             let frame = player.take_frame();
@@ -687,6 +714,8 @@ impl VideoWindow {
             || self.panel_dirty
             || self.strip_dirty
             || self.badge_dirty
+            || self.zoom_dirty
+            || zoom_expired
             || (self.badge.is_some() && app.startup_until.is_none());
         if let Some(id) = self.badge {
             if app.startup_until.is_none() {
@@ -816,6 +845,23 @@ impl VideoWindow {
             self.renderer.paint_overlay(&app.conn, &mut self.strip, (0, strip_y), strip_update)?;
         }
         self.strip_dirty = false;
+        if self.zoom_feedback.visible(now) {
+            let (x, y, w, h) = controls::zoom_feedback_rect(self.pixels);
+            let update = if self.zoom_dirty {
+                let geometry = self.details.as_ref().map(|info| {
+                    super::video_surface::display_geometry(view, info.presentation, self.zoom)
+                }).unwrap_or_else(|| controls::DisplayGeometry::at_scale(
+                    (1, 1), f64::from(self.actual_zoom())));
+                let mut c = Canvas::viewer_overlay(w, h);
+                controls::draw_zoom_feedback(&mut c, &app.bold, &geometry);
+                Some(c)
+            } else { None };
+            if self.zoom_dirty { app.conn.0.map_window(self.zoom_overlay.window)?; }
+            if painted || update.is_some() {
+                self.renderer.paint_overlay(&app.conn, &mut self.zoom_overlay, (x, y), update)?;
+            }
+        }
+        self.zoom_dirty = false;
         if changed {
             app.conn.flush()?;
         }
@@ -854,6 +900,7 @@ impl App {
             drop(view.backend.take());
             view.panel.release(&self.conn);
             view.strip.release(&self.conn);
+            view.zoom_overlay.release(&self.conn);
             view.renderer.release(&*self.conn);
             if view.window != self.window {
                 let _ = self.conn.destroy_window(view.window);
@@ -861,6 +908,7 @@ impl App {
                 for id in [
                     Some(view.input),
                     view.badge,
+                    Some(view.zoom_overlay.window),
                     Some(view.panel.window),
                     Some(view.strip.window),
                     Some(view.surface),

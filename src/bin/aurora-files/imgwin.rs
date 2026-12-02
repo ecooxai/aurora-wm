@@ -3,6 +3,7 @@
 
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::canvas::{Canvas, Color, MINT_DARK};
 
@@ -22,6 +23,7 @@ pub struct ImgState {
     source: (u32, u32),
     /// Absolute scale: screen pixels per image pixel.
     pub zoom: f32,
+    pub zoom_feedback: crate::media_controls::ZoomFeedback,
     /// Top-left corner of the drawn image, in window coordinates.
     pub origin: (f32, f32),
     /// True once the user zoomed manually (disables auto-refit on resize).
@@ -64,6 +66,7 @@ impl ImgState {
             img,
             error,
             zoom: 1.0,
+            zoom_feedback: Default::default(),
             origin: (0.0, 0.0),
             user_zoomed: false,
             menu_open: false,
@@ -131,6 +134,13 @@ impl ImgState {
         self.user_zoomed = false;
     }
 
+    /// Explicit Fit/Reset shares zoom feedback; initial fit and resize stay quiet.
+    pub fn fit_from_input(&mut self, win_w: i32, win_h: i32) {
+        let before = self.zoom;
+        self.fit(win_w, win_h);
+        self.zoom_feedback.changed(before, self.zoom, Instant::now());
+    }
+
     pub fn step_at(&mut self, mx: i32, my: i32, direction: i32) {
         let next=crate::media_controls::stepped(self.zoom,direction);
         if next != self.zoom { self.zoom_at(mx,my,next); }
@@ -138,6 +148,7 @@ impl ImgState {
 
     /// Keep the source point beneath the gesture center fixed.
     pub fn zoom_at(&mut self, mx: i32, my: i32, new_zoom: f32) {
+        self.zoom_feedback.changed(self.zoom, new_zoom, Instant::now());
         let ratio = new_zoom / self.zoom;
         self.origin.0 = mx as f32 - (mx as f32 - self.origin.0) * ratio;
         self.origin.1 = my as f32 - (my as f32 - self.origin.1) * ratio;
@@ -253,17 +264,35 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
         assert!(state.error.is_none());
+        assert!(!state.zoom_feedback.visible(Instant::now()));
         assert_eq!(state.format, Some(image::ImageFormat::Png));
         assert_eq!(state.file_size, Some(bytes));
         assert_eq!(state.source, (100, 40));
         state.fit(40, 53);
         assert!((state.zoom - 0.8).abs() < 0.001);
+        assert!(!state.zoom_feedback.visible(Instant::now()));
         let fitted = (state.origin, state.zoom);
         assert!(state.hide_on_picture());
         assert!(!state.hide_on_picture());
         assert!(!state.controls);
         state.controls = true;
         assert_eq!((state.origin, state.zoom), fitted);
+        state.controls = false;
+        state.zoom_at(20, 20, 1.);
+        assert!(state.zoom_feedback.visible(Instant::now()));
+        assert!(!state.controls);
+        state.zoom_feedback.clear();
+        state.pan(4, 5);
+        assert!(!state.zoom_feedback.visible(Instant::now()));
+        state.fit_from_input(40, 53);
+        assert!(state.zoom_feedback.visible(Instant::now()));
+        assert!(!state.controls);
+        state.zoom_feedback.clear();
+        state.fit_from_input(40, 53);
+        assert!(!state.zoom_feedback.visible(Instant::now()));
+        state.resize((160, 160));
+        assert!(!state.zoom_feedback.visible(Instant::now()));
+        state.pixels = (0, 0);
         state.fit(100, 100);
         assert_eq!(state.zoom, 2.0);
         state.rotate90(80, 63);

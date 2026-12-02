@@ -1,4 +1,5 @@
 //! Input shared by image and video windows. Coordinates are logical pixels.
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::Window;
@@ -7,6 +8,51 @@ pub const CONTROL_H: i32 = 44;
 pub const CONTROL_W: i32 = CONTROL_H * 4;
 pub const OVERLAY: super::Color = super::Color::rgba(0, 0, 0, 128);
 pub const COMPACT_DETAILS_WIDTH: u16 = 320;
+const ZOOM_FEEDBACK_DURATION: Duration = Duration::from_millis(1000);
+
+/// A user zoom owns one deadline, independent of the information overlay.
+#[derive(Default)]
+pub struct ZoomFeedback {
+    until: Option<Instant>,
+}
+
+impl ZoomFeedback {
+    pub fn changed(&mut self, before: f32, after: f32, now: Instant) -> bool {
+        if before == after || !after.is_finite() || after <= 0. { return false; }
+        self.until = Some(now + ZOOM_FEEDBACK_DURATION);
+        true
+    }
+
+    pub fn visible(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    /// Return true once so an idle or paused viewer repaints at expiry.
+    pub fn expire(&mut self, now: Instant) -> bool {
+        if self.until.is_some_and(|until| now >= until) {
+            self.clear();
+            true
+        } else { false }
+    }
+
+    pub fn clear(&mut self) { self.until = None; }
+}
+
+/// A small device-pixel overlay centered on the same full picture area as Fit.
+pub fn zoom_feedback_rect(pixels: (u16, u16)) -> (i32, i32, u16, u16) {
+    let (w, h) = (pixels.0.min(216).max(1), pixels.1.min(88).max(1));
+    ((i32::from(pixels.0) - i32::from(w)) / 2,
+     (i32::from(pixels.1) - i32::from(h)) / 2, w, h)
+}
+
+pub fn draw_zoom_feedback(c: &mut super::Canvas, font: &rusttype::Font<'static>,
+                          geometry: &DisplayGeometry) {
+    let (x, y, w, h) = zoom_feedback_rect((c.pw, c.ph));
+    let (x, y, w, h) = (ui_coord(x), ui_coord(y), i32::from(ui_len(w)), i32::from(ui_len(h)));
+    c.draw_round_rect(x, y, w, h, 14, OVERLAY);
+    c.draw_text_center(font, &geometry.zoom_percent(), x + w / 2, y + (h - 22) / 2,
+                       18., super::Color::rgb(250, 250, 250));
+}
 
 /// One viewer UI unit is always two native X pixels, independent of desktop
 /// settings. Native image and video samples use device pixels directly.
@@ -44,8 +90,12 @@ impl DisplayGeometry {
 
     pub fn zoom_label(&self, manual: bool) -> String {
         let mode = if manual { "Zoom" } else { "Fit" };
+        format!("{mode} {}", self.zoom_percent())
+    }
+
+    pub fn zoom_percent(&self) -> String {
         let percent = (self.magnification * 1000.).round() / 10.;
-        format!("{mode} {percent}%")
+        format!("{percent}%")
     }
 
     pub fn dimensions(&self, encoded: (u32, u32), width: u16) -> String {
@@ -386,6 +436,31 @@ impl Gesture {
 mod tests {
     use super::*;
     #[test]
+    fn zoom_feedback_expires_one_second_after_the_last_actual_change() {
+        let mut feedback = ZoomFeedback::default();
+        let start = Instant::now();
+        assert!(!feedback.visible(start));
+        assert!(!feedback.changed(1., 1., start));
+        assert!(!feedback.changed(1., f32::NAN, start));
+        assert!(!feedback.changed(1., 0., start));
+        assert!(feedback.changed(1., 1.1, start));
+        assert!(feedback.visible(start + Duration::from_millis(999)));
+        assert!(!feedback.changed(1.1, 1.1, start + Duration::from_millis(800)));
+        assert!(!feedback.visible(start + Duration::from_millis(1000)));
+        assert!(feedback.expire(start + Duration::from_millis(1000)));
+        assert!(!feedback.expire(start + Duration::from_millis(1001)));
+        assert!(feedback.changed(1.1, 1.2, start));
+        let latest = start + Duration::from_millis(700);
+        assert!(feedback.changed(1.2, 1.3, latest));
+        assert!(!feedback.expire(start + Duration::from_millis(1000)));
+        assert!(feedback.visible(latest + Duration::from_millis(999)));
+        assert!(feedback.expire(latest + Duration::from_millis(1000)));
+        feedback.changed(1.3, 1., latest);
+        feedback.clear();
+        assert!(!feedback.visible(latest));
+    }
+
+    #[test]
     fn decimal_file_units_and_fractional_fit() {
         for (bytes, expected) in [(0, "0 B"), (1234, "1.2 kB"), (1_234_567, "1.2 MB"),
                                    (1_234_567_890, "1.23 GB")] {
@@ -395,6 +470,8 @@ mod tests {
         let image = (1000, 900);
         let normal = DisplayGeometry::at_scale(image, 0.45678);
         assert_eq!(normal.zoom_label(false), "Fit 45.7%");
+        assert_eq!(normal.zoom_percent(), "45.7%");
+        assert_eq!(DisplayGeometry::at_scale(image, 1.).zoom_percent(), "100%");
         assert_eq!(normal.dimensions(image, 480), "Source 1000×900   ·   Display 457×411 px");
         let manual = DisplayGeometry::at_scale(image, 0.5);
         assert_eq!(file_summary(&manual.zoom_label(true), "PNG", Some(1234), std::path::Path::new("test.png")),

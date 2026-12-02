@@ -1033,79 +1033,68 @@ pub(crate) fn draw_screenshot_icon(c: &mut Canvas, cx: i32, cy: i32, color: Colo
     c.draw_circle(cx, cy, (lens - 2).max(2), fill);
 }
 
-/// Select all: a dashed square outline.
+/// Select all: four balanced selection corners around two selected text lines.
 pub(crate) fn draw_select_all_icon(c: &mut Canvas, cx: i32, cy: i32, color: Color) {
-    let (x0, y0) = (cx - 8, cy - 8);
-    let (x1, y1) = (cx + 8, cy + 8);
-    for offset in (0..16).step_by(5) {
-        let len = (offset + 3).min(16) - offset;
-        c.draw_rect(x0 + offset, y0, len, 2, color);
-        c.draw_rect(x0 + offset, y1 - 2, len, 2, color);
-        c.draw_rect(x0, y0 + offset, 2, len, color);
-        c.draw_rect(x1 - 2, y0 + offset, 2, len, color);
+    for (sx, sy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+        draw_round_line(c, cx + sx * 8, cy + sy * 4, cx + sx * 8, cy + sy * 8, 2, color);
+        draw_round_line(c, cx + sx * 8, cy + sy * 8, cx + sx * 4, cy + sy * 8, 2, color);
     }
+    draw_round_line(c, cx - 3, cy - 2, cx + 3, cy - 2, 2, color);
+    draw_round_line(c, cx - 3, cy + 2, cx + 3, cy + 2, 2, color);
 }
 
-/// Undo (or redo): a half-turn arc over the top, ending in a downward arrowhead.
+/// A returning arrow with a clear left-facing head; redo is its exact mirror.
 pub(crate) fn draw_undo_icon(c: &mut Canvas, cx: i32, cy: i32, redo: bool, color: Color) {
-    let radius = 6.5_f64;
-    let dir = if redo { -1.0 } else { 1.0 };
-    let (ox, oy) = (f64::from(cx), f64::from(cy + 2));
-    let mut prev: Option<(i32, i32)> = None;
-    for step in 0..=18 {
-        let theta = std::f64::consts::PI * f64::from(step) / 18.0;
-        let x = (ox + dir * radius * theta.cos()).round() as i32;
-        let y = (oy - radius * theta.sin()).round() as i32;
-        if let Some((px, py)) = prev {
-            c.draw_line(px, py, x, y, 2, color);
-        }
-        prev = Some((x, y));
-    }
-    if let Some((tx, ty)) = prev {
-        c.draw_line(tx, ty, tx - 4, ty - 4, 2, color);
-        c.draw_line(tx, ty, tx + 4, ty - 4, 2, color);
-    }
+    let direction = if redo { -1 } else { 1 };
+    draw_round_line(c, cx - direction * 8, cy - 3, cx + direction, cy - 3, 2, color);
+    let (start, end) = if redo { (90.0, 270.0) } else { (270.0, 90.0) };
+    draw_arc(c, cx + direction, cy + 2, 5, start, end, 18, 2, color);
+    draw_round_line(c, cx + direction, cy + 7, cx - direction * 2, cy + 7, 2, color);
+    draw_round_line(c, cx - direction * 3, cy - 8, cx - direction * 8, cy - 3, 2, color);
+    draw_round_line(c, cx - direction * 8, cy - 3, cx - direction * 3, cy + 2, 2, color);
 }
 
 pub(crate) fn draw_clipboard_icon(c: &mut Canvas, cx: i32, cy: i32, color: Color) {
-    let fill = if color == MINT_LIGHT {
-        Color::rgb(175, 218, 245)
+    let ink = if color == MINT_LIGHT {
+        // Keep the topbar tile identical in size and color to its neighbours.
+        let s = TOPBAR_ICON_SIZE;
+        c.draw_round_rect(cx - s / 2, cy - s / 2, s, s, 5, BLUE_LIGHT);
+        Color::rgb(55, 78, 96)
     } else {
         color
     };
-    let paper = if color == MINT_LIGHT {
-        Color::rgba(23, 34, 42, 118)
-    } else {
-        Color::rgba(255, 255, 255, 150)
-    };
-    if color == MINT_LIGHT {
-        // Square tile; the clip sits inside the top edge so the footprint
-        // stays TOPBAR_ICON_SIZE square like its neighbours.
-        let s = TOPBAR_ICON_SIZE;
-        c.draw_round_rect(cx - s / 2, cy - s / 2, s, s, 5, fill);
-        c.draw_round_rect(cx - 7, cy - 5, 14, 13, 2, paper);
-        c.draw_round_rect(cx - 5, cy - 8, 10, 5, 2, fill);
-        c.draw_round_rect(cx - 3, cy - 7, 6, 2, 1, paper);
-    } else {
-        c.draw_round_rect(cx - 8, cy - 6, 16, 16, 4, fill);
-        c.draw_round_rect(cx - 5, cy - 3, 10, 10, 2, paper);
-        c.draw_round_rect(cx - 5, cy - 9, 10, 6, 3, fill);
-        c.draw_round_rect(cx - 2, cy - 7, 4, 2, 1, paper);
-    }
+    // The sheet is open beneath the clip, so no background-colored eraser
+    // pixels are needed on the translucent menu or the coloured topbar tile.
+    draw_round_line(c, cx - 6, cy - 4, cx - 6, cy + 6, 2, ink);
+    draw_arc(c, cx - 4, cy + 6, 2, 90.0, 180.0, 8, 2, ink);
+    draw_round_line(c, cx - 4, cy + 8, cx + 4, cy + 8, 2, ink);
+    draw_arc(c, cx + 4, cy + 6, 2, 0.0, 90.0, 8, 2, ink);
+    draw_round_line(c, cx + 6, cy + 6, cx + 6, cy - 4, 2, ink);
+    draw_arc(c, cx + 4, cy - 4, 2, 270.0, 360.0, 8, 2, ink);
+    draw_arc(c, cx - 4, cy - 4, 2, 180.0, 270.0, 8, 2, ink);
+    c.draw_round_rect(cx - 3, cy - 9, 6, 5, 2, ink);
+    draw_round_line(c, cx - 3, cy, cx + 3, cy, 2, ink);
+    draw_round_line(c, cx - 3, cy + 4, cx + 3, cy + 4, 2, ink);
 }
 
 pub(crate) fn draw_copy_icon(c: &mut Canvas, cx: i32, cy: i32, color: Color) {
-    c.draw_round_rect(cx - 5, cy - 7, 10, 12, 2, Color::rgba(255, 255, 255, 150));
-    c.draw_round_rect(
-        cx - 2,
-        cy - 4,
-        10,
-        12,
-        2,
-        Color::rgba(color.r, color.g, color.b, 155),
-    );
-    c.draw_rect(cx + 1, cy - 1, 4, 1, Color::rgba(255, 255, 255, 210));
-    c.draw_rect(cx + 1, cy + 3, 4, 1, Color::rgba(255, 255, 255, 210));
+    // Exposed edges of the rear page keep the two sheets distinguishable.
+    draw_round_line(c, cx - 6, cy - 9, cx + 1, cy - 9, 2, color);
+    draw_arc(c, cx + 1, cy - 7, 2, 270.0, 360.0, 8, 2, color);
+    draw_round_line(c, cx + 3, cy - 7, cx + 3, cy - 6, 2, color);
+    draw_arc(c, cx - 6, cy - 7, 2, 180.0, 270.0, 8, 2, color);
+    draw_round_line(c, cx - 8, cy - 7, cx - 8, cy + 2, 2, color);
+    draw_arc(c, cx - 6, cy + 2, 2, 90.0, 180.0, 8, 2, color);
+    draw_round_line(c, cx - 6, cy + 4, cx - 5, cy + 4, 2, color);
+    // A complete front-page outline uses the same two-pixel rounded stroke.
+    draw_round_line(c, cx - 1, cy - 4, cx + 6, cy - 4, 2, color);
+    draw_arc(c, cx + 6, cy - 2, 2, 270.0, 360.0, 8, 2, color);
+    draw_round_line(c, cx + 8, cy - 2, cx + 8, cy + 7, 2, color);
+    draw_arc(c, cx + 6, cy + 7, 2, 0.0, 90.0, 8, 2, color);
+    draw_round_line(c, cx + 6, cy + 9, cx - 1, cy + 9, 2, color);
+    draw_arc(c, cx - 1, cy + 7, 2, 90.0, 180.0, 8, 2, color);
+    draw_round_line(c, cx - 3, cy + 7, cx - 3, cy - 2, 2, color);
+    draw_arc(c, cx - 1, cy - 2, 2, 180.0, 270.0, 8, 2, color);
 }
 
 pub(crate) fn draw_edit_icon(c: &mut Canvas, cx: i32, cy: i32, color: Color) {
