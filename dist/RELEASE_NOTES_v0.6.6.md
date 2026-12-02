@@ -1,7 +1,7 @@
 # Aurora WM v0.6.6
 
 - Settings → Power shows the mean observed CPU frequency across sampled online logical CPUs. CPU and GPU clocks use MHz throughout. Each clock stays in the same column as utilization changes.
-- Each system battery has its own right-aligned wattage in the CPU utilization column. Discharging readings use a minus sign. The reduced right margin leaves more room for device details in narrow Settings windows.
+- Each system battery has its own right-aligned wattage in the CPU utilization column. The battery state identifies the direction of power flow. The reduced right margin leaves more room for device details in narrow Settings windows.
 
 ## Packages
 
