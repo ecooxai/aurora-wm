@@ -62,4 +62,6 @@ For touchpad changes, exercise the saved preference and XInput hierarchy updates
 
 For Power estimate labels, select glyphs present in both bundled proportional fonts and inspect the rendered label and legend with an observed idle engine counter. The [v0.6.5 verification report](agent/reports/gpt-6.2-astra-release_integrator-wtruby-v0.6.5.md) records the released source, physical session and public asset checks.
 
-For current-frequency and Power layout changes, compare the sampled value with observed per-CPU or per-policy rates. Test mixed frequencies, one- and three-digit utilization, and signed battery watts under the bundled fonts. Run synthetic battery fixtures inside a private mount namespace.
+For current-frequency and Power layout changes, compare the sampled value with observed per-CPU or per-policy rates. Test mixed frequencies, one- and three-digit utilization, and wattage magnitudes for signed battery inputs under the bundled fonts. Run synthetic battery fixtures inside a private mount namespace.
+
+The [v0.6.6 verification report](agent/reports/gpt-6.2-astra-tap_input-wtruby-v0.6.6-verification.md) records mixed-policy clocks, persistent numeric alignment, two-pack battery fixtures, narrow 2× Settings geometry and the published artifacts. On a pre-restart rollback, atomic restoration can leave the original WM inode mapped as deleted. Identify the exact rollback, mapped executable and restored metadata before a retry. Preserve every client in the fresh transaction snapshot.
