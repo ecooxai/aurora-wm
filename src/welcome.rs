@@ -190,7 +190,7 @@ impl Aurora {
         if !self.welcome_visible { return Ok(false); }
         let on_card = ev.event == self.ui.welcome || ev.event == self.root && ev.child == self.ui.welcome;
         if on_card && ev.event == self.root {
-            self.conn.allow_events(Allow::REPLAY_POINTER, ev.time)?;
+            self.allow_pointer(Allow::REPLAY_POINTER, ev.time)?;
             return Ok(true);
         }
         let (_, _, w, h) = self.welcome_geometry();

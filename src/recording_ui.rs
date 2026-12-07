@@ -304,7 +304,7 @@ impl Aurora {
         let y = i32::from(ev.root_y) - i32::from(my);
         if (0..i32::from(mw)).contains(&x) && (0..i32::from(mh)).contains(&y) {
             if ev.event == self.root {
-                self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?;
+                self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
             }
             if ev.detail == 1 && y >= 48 {
                 let row = (y - 48) / 34;
@@ -319,7 +319,7 @@ impl Aurora {
         self.hide_recording_menu()?;
         if self.recording_button_contains(i32::from(ev.root_x), i32::from(ev.root_y)) {
             if ev.event == self.root {
-                self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?;
+                self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
             }
             return Ok(true);
         }

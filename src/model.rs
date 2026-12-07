@@ -1384,4 +1384,6 @@ pub(crate) struct Aurora {
     pub(crate) tooltip_shown: Option<(i32, String, u16)>,
     pub(crate) topbar_status: TopbarStatus,
     pub(crate) osk: crate::touch_keyboard::TouchKeyboard,
+    /// Set when the frozen root-grab press has been released or replayed.
+    pub(crate) pointer_allowed: std::cell::Cell<bool>,
 }
