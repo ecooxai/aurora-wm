@@ -1,4 +1,5 @@
 //! Input shared by image and video windows. Coordinates are logical pixels.
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::Window;
@@ -7,6 +8,94 @@ pub const CONTROL_H: i32 = 44;
 pub const CONTROL_W: i32 = CONTROL_H * 4;
 pub const OVERLAY: super::Color = super::Color::rgba(0, 0, 0, 128);
 pub const COMPACT_DETAILS_WIDTH: u16 = 320;
+const ZOOM_FEEDBACK_DURATION: Duration = Duration::from_millis(1000);
+const ZOOM_STOP_DURATION: Duration = Duration::from_secs(3);
+
+/// Input-driven stops at whole source-pixel magnifications. No timer moves the view.
+#[derive(Default)]
+pub struct ZoomStops {
+    hold: Option<(f32, bool, Instant)>, // magnification, increasing, deadline
+}
+
+impl ZoomStops {
+    pub fn clear(&mut self) { self.hold = None; }
+
+    pub fn held_direction(&self, current: f32, now: Instant) -> Option<bool> {
+        self.hold.and_then(|(mark, increasing, until)|
+            (current == mark && now < until).then_some(increasing))
+    }
+
+    fn limit(&mut self, current: f32, target: f32, now: Instant) -> f32 {
+        if target == current || !target.is_finite() || target <= 0. { return current; }
+        let increasing = target > current;
+        if self.held_direction(current, now) == Some(increasing) { return current; }
+        self.clear();
+        let mark = if increasing { current.floor() + 1. } else { current.ceil() - 1. };
+        let crossed = if increasing { mark <= target } else { mark >= target };
+        if mark >= 1. && crossed {
+            self.hold = Some((mark, increasing, now + ZOOM_STOP_DURATION));
+            mark
+        } else {
+            target
+        }
+    }
+
+    pub fn step(&mut self, current: f32, direction: i32, now: Instant) -> f32 {
+        self.limit(current, stepped(current, direction), now)
+    }
+}
+
+/// A user zoom owns one deadline, independent of the information overlay.
+#[derive(Default)]
+pub struct ZoomFeedback {
+    until: Option<Instant>,
+}
+
+impl ZoomFeedback {
+    /// Return whether the held percentage must be drawn again. Repeated input
+    /// while it is already visible only updates its disappearance deadline.
+    pub fn refresh(&mut self, now: Instant) -> bool {
+        let redraw = !self.visible(now);
+        self.until = Some(now + ZOOM_FEEDBACK_DURATION);
+        redraw
+    }
+
+    pub fn changed(&mut self, before: f32, after: f32, now: Instant) -> bool {
+        if before == after || !after.is_finite() || after <= 0. { return false; }
+        self.refresh(now);
+        true
+    }
+
+    pub fn visible(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    /// Return true once so an idle or paused viewer repaints at expiry.
+    pub fn expire(&mut self, now: Instant) -> bool {
+        if self.until.is_some_and(|until| now >= until) {
+            self.clear();
+            true
+        } else { false }
+    }
+
+    pub fn clear(&mut self) { self.until = None; }
+}
+
+/// A small device-pixel overlay centered on the same full picture area as Fit.
+pub fn zoom_feedback_rect(pixels: (u16, u16)) -> (i32, i32, u16, u16) {
+    let (w, h) = (pixels.0.min(216).max(1), pixels.1.min(88).max(1));
+    ((i32::from(pixels.0) - i32::from(w)) / 2,
+     (i32::from(pixels.1) - i32::from(h)) / 2, w, h)
+}
+
+pub fn draw_zoom_feedback(c: &mut super::Canvas, font: &rusttype::Font<'static>,
+                          geometry: &DisplayGeometry) {
+    let (x, y, w, h) = zoom_feedback_rect((c.pw, c.ph));
+    let (x, y, w, h) = (ui_coord(x), ui_coord(y), i32::from(ui_len(w)), i32::from(ui_len(h)));
+    c.draw_round_rect(x, y, w, h, 14, OVERLAY);
+    c.draw_text_center(font, &geometry.zoom_percent(), x + w / 2, y + (h - 22) / 2,
+                       18., super::Color::rgb(250, 250, 250));
+}
 
 /// One viewer UI unit is always two native X pixels, independent of desktop
 /// settings. Native image and video samples use device pixels directly.
@@ -44,9 +133,15 @@ impl DisplayGeometry {
 
     pub fn zoom_label(&self, manual: bool) -> String {
         let mode = if manual { "Zoom" } else { "Fit" };
-        let percent = (self.magnification * 1000.).round() / 10.;
-        format!("{mode} {percent}%")
+        format!("{mode} {}", self.zoom_percent())
     }
+
+    pub fn zoom_percent(&self) -> String {
+        let percent = (self.magnification * 1000.).round() / 10.;
+        format!("{percent}%")
+    }
+
+    pub fn scale(&self) -> f32 { self.magnification as f32 }
 
     pub fn dimensions(&self, encoded: (u32, u32), width: u16) -> String {
         let reference = if encoded != self.reference {
@@ -239,6 +334,7 @@ pub enum GestureAction {
     Tap(i32, i32),
     Pan(i32, i32),
     Zoom(i32, i32, f32),
+    ZoomHeld,
     Seek(i32, bool),
 }
 
@@ -256,6 +352,13 @@ pub struct Gesture {
     last_touch: Option<(u32, i32, i32)>,
 }
 impl Gesture {
+    /// Wheel, keyboard, or explicit positioning can change scale during a pinch.
+    pub fn rebase_pinch(&mut self, scale: f32) {
+        if matches!(self.mode, Some(Mode::Pinch { .. })) {
+            self.mode = Some(Mode::Pinch { span: self.pair().2.max(1.), scale, applied: scale });
+        }
+    }
+
     pub fn clear(&mut self) {
         self.points.clear();
         self.mode = None;
@@ -315,7 +418,8 @@ impl Gesture {
         }
         GestureAction::None
     }
-    pub fn update(&mut self, id: u64, x: i32, y: i32, time: u32) -> GestureAction {
+    pub fn update(&mut self, id: u64, x: i32, y: i32, time: u32,
+                  stops: &mut ZoomStops, now: Instant) -> GestureAction {
         self.last_touch = Some((time, x, y));
         let Some(i) = self.points.iter().position(|p| p.0 == id) else {
             return GestureAction::None;
@@ -338,6 +442,12 @@ impl Gesture {
                 applied,
             }) if self.points.len() == 2 => {
                 let (cx, cy, dist) = self.pair();
+                // Consume even sub-step forward motion during a hold. Keep the
+                // anchor for a reversal so small successive motions can add up.
+                if dist != span && stops.held_direction(applied, now) == Some(dist > span) {
+                    self.rebase_pinch(applied);
+                    return GestureAction::ZoomHeld;
+                }
                 let target = scale * dist / span;
                 let next = (target * 10.0).round().clamp(1.0, 400.0) / 10.0;
                 if (dist - span).abs() >= 3.0
@@ -345,12 +455,13 @@ impl Gesture {
                     && (target - applied).signum() == (next - applied).signum()
                     && next != applied
                 {
-                    self.mode = Some(Mode::Pinch {
-                        span,
-                        scale,
-                        applied: next,
-                    });
-                    GestureAction::Zoom(cx, cy, next)
+                    let actual = stops.limit(applied, next, now);
+                    if stops.held_direction(actual, now).is_some() {
+                        self.rebase_pinch(actual);
+                    } else {
+                        self.mode = Some(Mode::Pinch { span, scale, applied: actual });
+                    }
+                    GestureAction::Zoom(cx, cy, actual)
                 } else {
                     GestureAction::None
                 }
@@ -386,6 +497,44 @@ impl Gesture {
 mod tests {
     use super::*;
     #[test]
+    fn zoom_feedback_expires_one_second_after_the_last_actual_change() {
+        let mut feedback = ZoomFeedback::default();
+        let start = Instant::now();
+        assert!(!feedback.visible(start));
+        assert!(!feedback.changed(1., 1., start));
+        assert!(!feedback.changed(1., f32::NAN, start));
+        assert!(!feedback.changed(1., 0., start));
+        assert!(feedback.changed(1., 1.1, start));
+        assert!(feedback.visible(start + Duration::from_millis(999)));
+        assert!(!feedback.changed(1.1, 1.1, start + Duration::from_millis(800)));
+        assert!(!feedback.visible(start + Duration::from_millis(1000)));
+        assert!(feedback.expire(start + Duration::from_millis(1000)));
+        assert!(!feedback.expire(start + Duration::from_millis(1001)));
+        assert!(feedback.changed(1.1, 1.2, start));
+        let latest = start + Duration::from_millis(700);
+        assert!(feedback.changed(1.2, 1.3, latest));
+        assert!(!feedback.expire(start + Duration::from_millis(1000)));
+        assert!(feedback.visible(latest + Duration::from_millis(999)));
+        assert!(feedback.expire(latest + Duration::from_millis(1000)));
+        feedback.changed(1.3, 1., latest);
+        feedback.clear();
+        assert!(!feedback.visible(latest));
+    }
+
+    #[test]
+    fn held_input_refreshes_visibility_without_repainting_unchanged_pixels() {
+        let at = Instant::now();
+        let mut feedback = ZoomFeedback::default();
+        assert!(feedback.changed(0.9, 1., at));
+        assert!(!feedback.refresh(at + Duration::from_millis(850)));
+        assert!(feedback.visible(at + Duration::from_millis(1849)));
+        assert!(feedback.expire(at + Duration::from_millis(1850)));
+        assert!(feedback.refresh(at + Duration::from_millis(1900)));
+        assert!(!feedback.refresh(at + Duration::from_millis(1901)));
+        assert!(feedback.expire(at + Duration::from_millis(2901)));
+    }
+
+    #[test]
     fn decimal_file_units_and_fractional_fit() {
         for (bytes, expected) in [(0, "0 B"), (1234, "1.2 kB"), (1_234_567, "1.2 MB"),
                                    (1_234_567_890, "1.23 GB")] {
@@ -395,6 +544,8 @@ mod tests {
         let image = (1000, 900);
         let normal = DisplayGeometry::at_scale(image, 0.45678);
         assert_eq!(normal.zoom_label(false), "Fit 45.7%");
+        assert_eq!(normal.zoom_percent(), "45.7%");
+        assert_eq!(DisplayGeometry::at_scale(image, 1.).zoom_percent(), "100%");
         assert_eq!(normal.dimensions(image, 480), "Source 1000×900   ·   Display 457×411 px");
         let manual = DisplayGeometry::at_scale(image, 0.5);
         assert_eq!(file_summary(&manual.zoom_label(true), "PNG", Some(1234), std::path::Path::new("test.png")),
@@ -425,13 +576,61 @@ mod tests {
         assert_eq!(stepped(0.03, -1), 0.03);
         assert_eq!(stepped(43.0, 1), 43.0);
     }
+
+    #[test]
+    fn whole_scale_stops_have_fixed_deadlines_and_do_not_queue_input() {
+        let mut stops = ZoomStops::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut scale = stops.limit(0.625, 3.7, start);
+        assert_eq!(scale, 1.);
+        for t in [100, 1200, 2200, 2999] {
+            scale = stops.limit(scale, 3.7, at(t));
+            assert_eq!(scale, 1.);
+        }
+        // A fresh small step at expiry has no debt from the four large steps.
+        scale = stops.step(scale, 1, at(3000));
+        assert_eq!(scale, 1.1);
+        scale = stops.limit(scale, 3.7, at(3001));
+        assert_eq!(scale, 2.);
+        assert_eq!(stops.limit(scale, 3.7, at(6000)), 2.);
+        assert_eq!(stops.limit(scale, 3.7, at(6001)), 3.);
+        // Reversing is immediate, then descending meets each mark in turn.
+        assert_eq!(stops.limit(3., 0.2, at(6002)), 2.);
+        assert_eq!(stops.limit(2., 0.2, at(9001)), 2.);
+        assert_eq!(stops.limit(2., 0.2, at(9002)), 1.);
+        assert_eq!(stops.limit(1., 0.2, at(12002)), 0.2);
+    }
+
+    #[test]
+    fn pinch_consumes_motion_at_a_stop_and_reverses_from_current_span() {
+        let mut g = Gesture::default();
+        let mut stops = ZoomStops::default();
+        let start = Instant::now();
+        g.begin(1, 0, 0, 1, 0.8, false);
+        g.begin(2, 100, 0, 2, 0.8, false);
+        let mut move_to = |x: i32, ms: u32| g.update(2, x, 0, ms, &mut stops,
+            start + Duration::from_millis(u64::from(ms)));
+        assert_eq!(move_to(300, 10), GestureAction::Zoom(150, 0, 1.));
+        assert_eq!(move_to(500, 100), GestureAction::ZoomHeld);
+        assert_eq!(move_to(700, 3008), GestureAction::ZoomHeld);
+        assert_eq!(move_to(701, 3009), GestureAction::ZoomHeld);
+        assert_eq!(move_to(702, 3010), GestureAction::None);
+        assert_eq!(move_to(751, 3011), GestureAction::Zoom(375, 0, 1.1));
+        assert_eq!(move_to(1390, 3012), GestureAction::Zoom(695, 0, 2.));
+        assert_eq!(move_to(1900, 3013), GestureAction::ZoomHeld);
+        assert_eq!(move_to(1800, 3014), GestureAction::Zoom(900, 0, 1.9));
+    }
+
     #[test]
     fn pinch_is_stepped_and_never_becomes_a_tap() {
         let mut g = Gesture::default();
+        let mut stops = ZoomStops::default();
+        let now = Instant::now();
         g.begin(1, 0, 0, 1, 1.0, false);
         g.begin(2, 100, 0, 2, 1.0, false);
-        assert_eq!(g.update(2, 107, 0, 3), GestureAction::Zoom(53, 0, 1.1));
-        assert_eq!(g.update(2, 105, 0, 4), GestureAction::None);
+        assert_eq!(g.update(2, 107, 0, 3, &mut stops, now), GestureAction::Zoom(53, 0, 1.1));
+        assert_eq!(g.update(2, 105, 0, 4, &mut stops, now), GestureAction::None);
         assert_eq!(g.end(2, 105, 0, 5), GestureAction::None);
         assert_eq!(g.end(1, 0, 0, 6), GestureAction::None);
     }
@@ -443,7 +642,7 @@ mod tests {
             GestureAction::Seek(20, false)
         );
         g.begin(9, 33, 0, 2, 1.0, false);
-        assert_eq!(g.update(9, 50, 0, 3), GestureAction::None);
+        assert_eq!(g.update(9, 50, 0, 3, &mut ZoomStops::default(), Instant::now()), GestureAction::None);
         assert_eq!(g.end(8, 73, 0, 4), GestureAction::Seek(73, true));
         assert_eq!(g.end(9, 50, 0, 5), GestureAction::None);
     }

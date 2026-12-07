@@ -3,6 +3,7 @@
 
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::canvas::{Canvas, Color, MINT_DARK};
 
@@ -22,6 +23,8 @@ pub struct ImgState {
     source: (u32, u32),
     /// Absolute scale: screen pixels per image pixel.
     pub zoom: f32,
+    pub zoom_feedback: crate::media_controls::ZoomFeedback,
+    pub zoom_stops: crate::media_controls::ZoomStops,
     /// Top-left corner of the drawn image, in window coordinates.
     pub origin: (f32, f32),
     /// True once the user zoomed manually (disables auto-refit on resize).
@@ -64,6 +67,8 @@ impl ImgState {
             img,
             error,
             zoom: 1.0,
+            zoom_feedback: Default::default(),
+            zoom_stops: Default::default(),
             origin: (0.0, 0.0),
             user_zoomed: false,
             menu_open: false,
@@ -115,7 +120,12 @@ impl ImgState {
     pub fn resize(&mut self, pixels: (u16, u16)) -> (u16, u16) {
         self.pixels = pixels;
         let units = (crate::media_controls::ui_len(pixels.0), crate::media_controls::ui_len(pixels.1));
-        if !self.user_zoomed { self.fit(i32::from(units.0), i32::from(units.1)); }
+        if self.user_zoomed {
+            self.zoom_stops.clear();
+            self.gesture.rebase_pinch(self.zoom);
+        } else {
+            self.fit(i32::from(units.0), i32::from(units.1));
+        }
         units
     }
 
@@ -125,19 +135,43 @@ impl ImgState {
         let vw = if self.pixels.0 == 0 { win_w.max(1) as f32 } else { f32::from(self.pixels.0) / 2. };
         let vh = if self.pixels.1 == 0 { win_h.max(1) as f32 } else { f32::from(self.pixels.1) / 2. };
         self.zoom = (2.0 * vw / iw).min(2.0 * vh / ih);
+        self.zoom_stops.clear();
+        self.gesture.rebase_pinch(self.zoom);
         let sw = iw * self.zoom / 2.;
         let sh = ih * self.zoom / 2.;
         self.origin = ((vw - sw) / 2.0, (vh - sh) / 2.0);
         self.user_zoomed = false;
     }
 
-    pub fn step_at(&mut self, mx: i32, my: i32, direction: i32) {
-        let next=crate::media_controls::stepped(self.zoom,direction);
-        if next != self.zoom { self.zoom_at(mx,my,next); }
+    /// Explicit Fit/Reset shares zoom feedback; initial fit and resize stay quiet.
+    pub fn fit_from_input(&mut self, win_w: i32, win_h: i32) {
+        let before = self.zoom;
+        self.fit(win_w, win_h);
+        self.zoom_feedback.changed(before, self.zoom, Instant::now());
+    }
+
+    pub fn step_at(&mut self, mx: i32, my: i32, direction: i32) -> bool {
+        let now = Instant::now();
+        let next = self.zoom_stops.step(self.zoom, direction, now);
+        self.gesture.rebase_pinch(next);
+        if next != self.zoom {
+            self.zoom_at(mx, my, next);
+            true
+        } else {
+            self.zoom_stops.held_direction(self.zoom, now) == Some(direction > 0)
+                && self.zoom_feedback.refresh(now)
+        }
+    }
+
+    pub fn original_size(&mut self, mx: i32, my: i32) {
+        self.zoom_stops.clear();
+        self.gesture.rebase_pinch(1.);
+        self.zoom_at(mx, my, 1.);
     }
 
     /// Keep the source point beneath the gesture center fixed.
     pub fn zoom_at(&mut self, mx: i32, my: i32, new_zoom: f32) {
+        self.zoom_feedback.changed(self.zoom, new_zoom, Instant::now());
         let ratio = new_zoom / self.zoom;
         self.origin.0 = mx as f32 - (mx as f32 - self.origin.0) * ratio;
         self.origin.1 = my as f32 - (my as f32 - self.origin.1) * ratio;
@@ -242,6 +276,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fractional_fit_stops_at_source_size_and_explicit_positioning_releases_it() {
+        let path = std::env::temp_dir().join(format!("aurora-stop-{}.png", std::process::id()));
+        image::RgbaImage::new(100, 40).save(&path).unwrap();
+        let mut state = ImgState::open(&path);
+        state.resize((95, 80));
+        assert_eq!(state.zoom, 0.95);
+        state.step_at(12, 9, 1);
+        assert_eq!(state.zoom, 1.);
+        let origin = state.origin;
+        assert!(!state.step_at(12, 9, 1));
+        assert_eq!((state.zoom, state.origin), (1., origin));
+        state.original_size(12, 9);
+        state.step_at(12, 9, 1);
+        assert_eq!(state.zoom, 1.1);
+        state.step_at(12, 9, -1);
+        state.fit_from_input(48, 40);
+        assert_eq!(state.zoom, 0.95);
+        state.step_at(12, 9, 1);
+        assert_eq!(state.zoom, 1.);
+        state.resize((110, 80));
+        state.step_at(12, 9, 1);
+        assert_eq!(state.zoom, 1.1);
+        let mut reopened = ImgState::open(&path);
+        std::fs::remove_file(path).unwrap();
+        reopened.resize((100, 80));
+        reopened.step_at(12, 9, 1);
+        assert_eq!(reopened.zoom, 1.1);
+    }
+
+    #[test]
     fn header_format_survives_a_mismatched_extension_and_edits() {
         let dir = std::env::temp_dir().join(format!("aurora-image-probe-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -253,17 +317,35 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
         assert!(state.error.is_none());
+        assert!(!state.zoom_feedback.visible(Instant::now()));
         assert_eq!(state.format, Some(image::ImageFormat::Png));
         assert_eq!(state.file_size, Some(bytes));
         assert_eq!(state.source, (100, 40));
         state.fit(40, 53);
         assert!((state.zoom - 0.8).abs() < 0.001);
+        assert!(!state.zoom_feedback.visible(Instant::now()));
         let fitted = (state.origin, state.zoom);
         assert!(state.hide_on_picture());
         assert!(!state.hide_on_picture());
         assert!(!state.controls);
         state.controls = true;
         assert_eq!((state.origin, state.zoom), fitted);
+        state.controls = false;
+        state.zoom_at(20, 20, 1.);
+        assert!(state.zoom_feedback.visible(Instant::now()));
+        assert!(!state.controls);
+        state.zoom_feedback.clear();
+        state.pan(4, 5);
+        assert!(!state.zoom_feedback.visible(Instant::now()));
+        state.fit_from_input(40, 53);
+        assert!(state.zoom_feedback.visible(Instant::now()));
+        assert!(!state.controls);
+        state.zoom_feedback.clear();
+        state.fit_from_input(40, 53);
+        assert!(!state.zoom_feedback.visible(Instant::now()));
+        state.resize((160, 160));
+        assert!(!state.zoom_feedback.visible(Instant::now()));
+        state.pixels = (0, 0);
         state.fit(100, 100);
         assert_eq!(state.zoom, 2.0);
         state.rotate90(80, 63);

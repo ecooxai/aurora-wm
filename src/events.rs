@@ -63,7 +63,39 @@ use crate::textutil::*;
 use crate::procutil::*;
 use crate::files::*;
 
+pub(crate) fn input_debug() -> bool {
+    std::path::Path::new("/tmp/aurora-input-debug").exists()
+}
+
 impl Aurora {
+    /// Release or replay the frozen root-grab press. CurrentTime is used on
+    /// purpose: touch-emulated presses can carry timestamps the server treats
+    /// as earlier than the grab or later than its clock, and AllowEvents with
+    /// such a time is silently ignored, leaving the pointer frozen so that no
+    /// core-input window (touch keyboard, Files) gets taps anymore.
+    pub(crate) fn allow_pointer(&self, mode: Allow, time: u32) -> Result<x11rb::cookie::VoidCookie<'_, RustConnection>, x11rb::errors::ConnectionError> {
+        if input_debug() {
+            eprintln!("aurora-input: allow {mode:?} t={time}");
+        }
+        self.pointer_allowed.set(true);
+        self.conn.allow_events(mode, CURRENT_TIME)
+    }
+
+    /// Handle a press and guarantee that a synchronous root-grab press never
+    /// stays frozen, whatever path (or error) the handler took.
+    fn handle_button_press_guarded(&mut self, ev: ButtonPressEvent) -> AnyResult<()> {
+        let grabbed = ev.event == self.root;
+        self.pointer_allowed.set(false);
+        let result = self.handle_button_press(ev);
+        if grabbed && !self.pointer_allowed.get() {
+            eprintln!("aurora-input: press at {},{} left frozen; replaying", ev.root_x, ev.root_y);
+            let _ = self.conn.allow_events(Allow::REPLAY_POINTER, CURRENT_TIME);
+            let _ = self.conn.flush();
+        }
+        self.pointer_allowed.set(true);
+        result
+    }
+
     pub(crate) fn handle_event(&mut self, event: Event) -> AnyResult<()> {
         if let Some(cover) = self.sleep_cover {
             match &event {
@@ -93,7 +125,7 @@ impl Aurora {
             }
             Event::KeyPress(ev) => self.handle_key_press(ev)?,
             Event::KeyRelease(ev) => self.handle_key_release(ev)?,
-            Event::ButtonPress(ev) => self.handle_button_press(ev)?,
+            Event::ButtonPress(ev) => self.handle_button_press_guarded(ev)?,
             Event::ButtonRelease(ev) => {
                 if self.osk.is_window(ev.event) {
                     self.handle_touch_keyboard_release(ev)?;
@@ -332,6 +364,9 @@ impl Aurora {
     }
 
     pub(crate) fn handle_button_press(&mut self, ev: ButtonPressEvent) -> AnyResult<()> {
+        if input_debug() {
+            eprintln!("aurora-input: press ev=0x{:x} child=0x{:x} root={},{} detail={} t={}", ev.event, ev.child, ev.root_x, ev.root_y, ev.detail, ev.time);
+        }
         self.last_pointer_activity = Instant::now();
         if self.welcome_press(ev)? { self.conn.flush()?; return Ok(()); }
         self.observe_fullscreen_pointer(Some(ev.root_y))?;
@@ -345,7 +380,7 @@ impl Aurora {
             return Ok(());
         }
         if ev.event == self.root && self.touch_keyboard_contains(ev.root_x, ev.root_y) {
-            self.conn.allow_events(Allow::REPLAY_POINTER, ev.time)?;
+            self.allow_pointer(Allow::REPLAY_POINTER, ev.time)?;
             self.conn.flush()?;
             return Ok(());
         }
@@ -371,7 +406,7 @@ impl Aurora {
                     return Ok(());
                 }
                 if ev.event == self.root {
-                    self.conn.allow_events(Allow::REPLAY_POINTER, ev.time)?;
+                    self.allow_pointer(Allow::REPLAY_POINTER, ev.time)?;
                     self.conn.flush()?;
                     return Ok(());
                 }
@@ -393,7 +428,7 @@ impl Aurora {
                     // The synchronous root grab reports the press on the root window; handle
                     // it directly (rather than replaying) so the click reaches the menu.
                     if ev.event == self.root {
-                        self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?;
+                        self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
                     }
                     self.handle_title_menu_click(ry - i32::from(my))?;
                     self.conn.flush()?;
@@ -421,7 +456,7 @@ impl Aurora {
             let rx = i32::from(ev.root_x);
             let ry = i32::from(ev.root_y);
             if rx >= mx && rx < mx + mw && ry >= my && ry < my + mh {
-                if ev.event == self.root { self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?; }
+                if ev.event == self.root { self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?; }
                 if ev.detail == 1 { self.handle_hold_menu_click(ry - my)?; }
                 self.conn.flush()?;
                 return Ok(());
@@ -436,7 +471,7 @@ impl Aurora {
             let ry = i32::from(ev.root_y);
             if rx >= i32::from(mx) && rx < i32::from(mx) + i32::from(mw)
                 && ry >= i32::from(my) && ry < i32::from(my) + i32::from(mh) {
-                if ev.event == self.root { self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?; }
+                if ev.event == self.root { self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?; }
                 self.handle_dock_more_menu_press(ev.detail, rx - i32::from(mx), ry - i32::from(my))?;
                 self.conn.flush()?;
                 return Ok(());
@@ -462,7 +497,7 @@ impl Aurora {
                 && ry >= i32::from(my)
                 && ry <= i32::from(my) + i32::from(mh)
             {
-                self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?;
+                self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
                 self.handle_clipboard_menu_press(
                     ev.detail,
                     rx - i32::from(mx),
@@ -482,7 +517,7 @@ impl Aurora {
                 && ry >= i32::from(my)
                 && ry <= i32::from(my) + i32::from(mh)
             {
-                self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?;
+                self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
                 self.handle_aurora_menu_click(rx - i32::from(mx), ry - i32::from(my))?;
                 return Ok(());
             }
@@ -494,7 +529,7 @@ impl Aurora {
             let ry = i32::from(ev.root_y);
             if rx >= i32::from(mx) && rx < i32::from(mx) + i32::from(mw)
                 && ry >= i32::from(my) && ry < i32::from(my) + i32::from(mh) {
-                if ev.event == self.root { self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?; }
+                if ev.event == self.root { self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?; }
                 self.handle_app_menu_click(ev.detail, rx - i32::from(mx), ry - i32::from(my))?;
                 self.conn.flush()?;
                 return Ok(());
@@ -526,7 +561,7 @@ impl Aurora {
         if self.screenshot_mode && ev.detail == 1 {
             self.start_screenshot_selection(ev.root_x, ev.root_y)?;
             if ev.event == self.root {
-                self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?;
+                self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
             }
         } else if ev.event == self.ui.settings || pointer_target == self.ui.settings {
             let (settings_x, settings_y, _, _) = self.settings_geometry();
@@ -539,7 +574,7 @@ impl Aurora {
                 )
             };
             if ev.detail == 1 {
-                self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?;
+                self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
                 self.conn.set_input_focus(
                     InputFocus::POINTER_ROOT,
                     self.ui.settings,
@@ -567,7 +602,7 @@ impl Aurora {
                 )
             };
             if ev.detail == 1 {
-                self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?;
+                self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
             }
             if ev.detail == 1 && !self.begin_dock_hold(event_x, event_y)? {
                 self.handle_dock_click(event_x, event_y)?;
@@ -642,7 +677,7 @@ impl Aurora {
                 )
             };
             if ev.detail == 1 {
-                self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?;
+                self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
             }
             self.handle_app_menu_click(ev.detail, event_x, event_y)?;
         } else if ev.event == self.ui.aurora_menu {
@@ -675,7 +710,7 @@ impl Aurora {
             )?;
         } else if ev.event == self.ui.topbar || pointer_target == self.ui.topbar {
             if ev.detail == 1 {
-                if ev.event == self.root { self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?; }
+                if ev.event == self.root { self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?; }
                 if !self.begin_topbar_hold(i32::from(ev.root_x))? {
                     let _ = self.handle_topbar_press_x(i32::from(ev.root_x))?;
                 }
@@ -1201,13 +1236,12 @@ impl Aurora {
         let uri = self.atom(b"text/uri-list")?;
         let mut property = x11rb::NONE;
         if ev.selection == selection && ev.target == uri {
-            if let Some(path) = self.folder_drag.as_ref() {
+            if let Some(data) = self.folder_drag.as_deref().and_then(crate::file_uri::list_entry) {
                 property = if ev.property == x11rb::NONE {
                     ev.target
                 } else {
                     ev.property
                 };
-                let data = format!("{}\r\n", file_uri(path));
                 self.conn.change_property8(
                     PropMode::REPLACE,
                     ev.requestor,
@@ -1241,15 +1275,12 @@ impl Aurora {
             .conn
             .get_property(false, self.ui.folder, ev.property, uri, 0, 65535)?
             .reply()?;
-        let text = String::from_utf8_lossy(&reply.value);
         let mut copied = 0usize;
-        for line in text.lines() {
-            if let Some(path) = path_from_file_uri(line.trim()) {
-                if path.is_file() {
-                    let dst = self.folder_path.join(path.file_name().unwrap_or_default());
-                    if fs::copy(&path, dst).is_ok() {
-                        copied += 1;
-                    }
+        for path in crate::file_uri::local_paths(&reply.value) {
+            if path.is_file() {
+                let dst = self.folder_path.join(path.file_name().unwrap_or_default());
+                if fs::copy(&path, dst).is_ok() {
+                    copied += 1;
                 }
             }
         }
@@ -1284,7 +1315,7 @@ impl Aurora {
             ev.event_x,
             ev.event_y,
         ) {
-            self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?;
+            self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
             self.pending_resize = Some(PendingResize {
                 client,
                 root_x: ev.root_x,
@@ -1302,7 +1333,7 @@ impl Aurora {
         }
         let title_h = self.titlebar_height(&info);
         if title_h == 0 || ev.event_y >= i16::try_from(title_h).unwrap_or(i16::MAX) {
-            self.conn.allow_events(Allow::REPLAY_POINTER, ev.time)?;
+            self.allow_pointer(Allow::REPLAY_POINTER, ev.time)?;
             return Ok(());
         }
         let x = ev.event_x;
@@ -1311,7 +1342,7 @@ impl Aurora {
             ((info.width / 9).max(8)) as usize,
         );
         let title_w = measure_text(&self.bold, &title, 13.0);
-        self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?;
+        self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
         let press = if (12..=26).contains(&x) {
             Some(TitlebarPress::Close)
         } else if (34..=50).contains(&x) {
@@ -1351,7 +1382,7 @@ impl Aurora {
         let client_x = ev.root_x.saturating_sub(info.x);
         let client_y = ev.root_y.saturating_sub(info.y).saturating_sub(title_h);
         if let Some(edges) = resize_corner_edges_for_client(&info, client_x, client_y) {
-            self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?;
+            self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
             self.pending_resize = Some(PendingResize {
                 client,
                 root_x: ev.root_x,
@@ -1372,14 +1403,14 @@ impl Aurora {
             // inside its frame instead of moving the whole window.
             self.focus_window_at(client, ev.time)?;
             self.conn.flush()?;
-            self.conn.allow_events(Allow::REPLAY_POINTER, ev.time)?;
+            self.allow_pointer(Allow::REPLAY_POINTER, ev.time)?;
         }
         Ok(())
     }
 
     pub(crate) fn handle_root_button_press(&mut self, ev: ButtonPressEvent) -> AnyResult<()> {
         if ev.detail != 1 {
-            self.conn.allow_events(Allow::REPLAY_POINTER, ev.time)?;
+            self.allow_pointer(Allow::REPLAY_POINTER, ev.time)?;
             return Ok(());
         }
         let pointer = self.conn.query_pointer(self.root)?.reply()?;
@@ -1387,7 +1418,7 @@ impl Aurora {
             && pointer.root_y < TOPBAR_HEIGHT as i16
             && self.handle_topbar_press_x(i32::from(pointer.root_x))?
         {
-            self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?;
+            self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
             return Ok(());
         }
         let target = pointer.child;
@@ -1407,7 +1438,7 @@ impl Aurora {
                         edges,
                         pressed_at: Instant::now(),
                     });
-                    self.conn.allow_events(Allow::ASYNC_POINTER, ev.time)?;
+                    self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
                     return Ok(());
                 }
                 if resize_side_hint_for_frame(&info, frame_x) {
@@ -1420,7 +1451,7 @@ impl Aurora {
                 // titlebar sends _NET_WM_MOVERESIZE and remains fully interactive.
             }
         }
-        self.conn.allow_events(Allow::REPLAY_POINTER, ev.time)?;
+        self.allow_pointer(Allow::REPLAY_POINTER, ev.time)?;
         Ok(())
     }
 

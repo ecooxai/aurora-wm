@@ -82,3 +82,57 @@ After a reported iPad XLibre freeze, retain XLibre for diagnosis but restore
 the verified distribution Xorg launcher and default iPad manual launcher.
 Install current checksum-verified Aurora ARM64 release independently of
 the X server. Preserve existing Files clients across a WM-only reload.
+
+Before continuing from a named Aurora directory, reconcile `git worktree list`,
+its clean source revision and installed binary provenance: an older checkout
+may coexist with the newer release worktree. Aurora does not provide a safe
+`--version` probe; that argument can try to connect to X. Read release/source
+metadata and executable checksums instead.
+
+For clipboard icon changes, retain truthful action symbols and existing
+shortcuts. The first menu-row action is Copy; the topbar clipboard's long press
+is the paste action. For zoom feedback, verify actual source-pixel percentages,
+the one-second deadline after the last changed scale, idle images, paused video,
+and hidden information controls. Keep video feedback below the input plane,
+shape its visual child from rendered alpha so transparent corners preserve
+underlying controls, release its small overlay resources, and restore the
+retained frame at expiry.
+
+The built-in `--image-viewer <image>` transient screenshot mode intentionally
+closes after 60 seconds; this is production behavior, not a test wrapper.
+Ordinary Files-opened image and video viewers have no such limit. Keep a
+transient test's launch, mapped-window geometry check, timed input/capture and
+postcheck in one bounded script; use a fresh normal Files process for longer
+sessions and for the final user-facing window.
+A crop from a stale or unmapped viewer is invalid evidence, even if its timing
+was correct; preserve the discarded attempt separately and repeat the capture.
+
+X window IDs may be reused after a client exits. Bind each protected client to
+its process start identity and mapped executable at the current transaction,
+and distinguish installation-time preservation from later user-active periods.
+Retain an invalid assertion with a separate evidence-backed correction.
+
+For the iPad A10, compare Power as the desktop user against the Apple CPU
+policy's readable current rate and the PowerVR device's own devfreq current
+rate. A driver-selected operating point is marked `Set` and may persist across
+GPU sleep. Preserve independently reported engine usage or sleep state, the
+fixed percentage column and the battery wattage column. Confirm that direct
+hardware readings take priority whenever available.
+
+For image and video zoom, exercise wheel, keyboard, on-screen controls and
+pinch against the actual source-pixel magnification. Check both directions,
+explicit Fit and original size, intervening resize, file changes and continued
+input either side of the three-second deadline. Verify that held input renews
+the one-second feedback while the image or paused video remains stationary.
+Use disposable files and verify physical session identities before and after
+each live handoff. A feature audit records the result per exercised action,
+including unavailable hardware or commands intercepted on an isolated display.
+
+Check Alt+Tab with an ordinary Files client and another app in both dock
+layouts. Verify focused X window IDs, forward and reverse traversal, minimized
+restoration, workspace/sticky eligibility and the separate dock's single
+pinned Files icon. For XDND, test real source and recipient clients. A file's
+URI must identify the same Unix pathname after one decoding step. Include
+spaces, reserved characters, a literal percent escape, Unicode and arbitrary
+Unix bytes. Compare destination name and contents, and verify a local recipient
+skips malformed or nonlocal records in a multiline URI list.

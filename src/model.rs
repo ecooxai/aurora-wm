@@ -400,16 +400,31 @@ pub(crate) struct Metrics {
     /// Per interface (name, down B/s, up B/s), excluding loopback.
     pub(crate) nic_rates: Vec<(String, f64, f64)>,
     pub(crate) battery: Option<BatteryStatus>,
-    /// Mean observed clock across sampled online logical CPUs, in MHz.
-    pub(crate) cpu_mhz: Option<u32>,
+    /// Mean clock across sampled online logical CPUs, with its source.
+    pub(crate) cpu_mhz: Option<ClockRate>,
     /// Active swap areas (zram and swap files/partitions).
     pub(crate) swaps: Vec<SwapArea>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClockRate {
+    Observed(u32),
+    Selected(u32),
+}
+
+impl ClockRate {
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Observed(mhz) => format!("{mhz} MHz"),
+            Self::Selected(mhz) => format!("Set {mhz} MHz"),
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct GpuUsage {
     pub(crate) name: String,
-    pub(crate) clock_mhz: Option<u32>,
+    pub(crate) clock_mhz: Option<ClockRate>,
     pub(crate) load: GpuLoad,
 }
 
@@ -1369,4 +1384,6 @@ pub(crate) struct Aurora {
     pub(crate) tooltip_shown: Option<(i32, String, u16)>,
     pub(crate) topbar_status: TopbarStatus,
     pub(crate) osk: crate::touch_keyboard::TouchKeyboard,
+    /// Set when the frozen root-grab press has been released or replayed.
+    pub(crate) pointer_allowed: std::cell::Cell<bool>,
 }

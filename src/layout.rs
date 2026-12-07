@@ -661,18 +661,20 @@ impl Aurora {
             })
     }
 
-    pub(crate) fn task_client_windows(&self) -> Vec<Window> {
-        // Only the separate dock has a pinned Files launcher.
-        let merged = self.dock_is_merged();
-        let mut windows = self
-            .clients
-            .iter()
-            .filter_map(|(window, info)| {
-                (self.client_on_active_workspace(info) && (merged || !self.is_files_client(*window)))
-                    .then_some(*window)
-            })
+    pub(crate) fn workspace_client_windows(&self) -> Vec<Window> {
+        let mut windows = self.clients.iter()
+            .filter_map(|(&window, info)| self.client_on_active_workspace(info).then_some(window))
             .collect::<Vec<_>>();
         windows.sort_unstable();
+        windows
+    }
+
+    pub(crate) fn task_client_windows(&self) -> Vec<Window> {
+        let mut windows = self.workspace_client_windows();
+        // Only the separate dock has a pinned Files launcher.
+        if !self.dock_is_merged() {
+            windows.retain(|&window| !self.is_files_client(window));
+        }
         windows
     }
 

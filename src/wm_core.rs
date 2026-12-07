@@ -323,6 +323,7 @@ impl Aurora {
             tooltip_shown: None,
             topbar_status: read_topbar_status(),
             osk: Default::default(),
+            pointer_allowed: std::cell::Cell::new(true),
         };
         app.init_pointer_settings();
         app.panel_seat = crate::panel::PanelSeat::discover(&app);

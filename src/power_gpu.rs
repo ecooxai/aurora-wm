@@ -1,5 +1,5 @@
 //! GPU samples are collected by the single Power/About worker.
-use crate::model::{GpuLoad, GpuUsage};
+use crate::model::{ClockRate, GpuLoad, GpuUsage};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -109,6 +109,16 @@ fn driver_clock_mhz(dev: &Path, vendor: &str) -> Option<u32> {
     // The generic devfreq cur_freq ABI may return the governor's target on an
     // unrecognized driver, even when there is no hardware frequency reading.
     None
+}
+
+fn apple_selected_clock(dev: &Path, driver: &str) -> Option<ClockRate> {
+    if driver != "powervr" { return None; }
+    let compatible = fs::read(dev.join("of_node/compatible")).ok()?;
+    if !compatible.split(|&b| b == 0).any(|name| name == b"apple,t8010-gpu") { return None; }
+    // This PowerVR driver reports the last selected OPP, including while asleep.
+    // Reading the cached devfreq attribute doesn't resume the physical device.
+    let node = dev.join("devfreq").join(dev.file_name()?);
+    clock_mhz(&node.join("cur_freq"), 1_000_000).filter(|&mhz| mhz > 0).map(ClockRate::Selected)
 }
 
 fn append_vram(dev: &Path, name: &mut String) {
@@ -233,12 +243,12 @@ pub(crate) fn read_gpu_usage() -> Vec<GpuUsage> {
         let mut name = device_name(&dev, &driver, &vendor);
         let state = field(&dev, "power/runtime_status");
         let awake = matches!(state.as_deref(), Some("active" | "unsupported"));
-        let mut clock_mhz = None;
+        let mut clock_mhz = apple_selected_clock(&dev, &driver);
         let load = if matches!(state.as_deref(), Some("suspended" | "suspending" | "resuming")) {
             if state.as_deref() == Some("suspended") { GpuLoad::Sleeping } else { GpuLoad::Unavailable }
         } else {
             if awake {
-                clock_mhz = driver_clock_mhz(&dev, &vendor);
+                clock_mhz = clock_mhz.or_else(|| driver_clock_mhz(&dev, &vendor).map(ClockRate::Observed));
                 append_vram(&dev, &mut name);
             }
             let mut busy = field(&dev, "gpu_busy_percent").and_then(|s| percent(&s));
@@ -252,7 +262,7 @@ pub(crate) fn read_gpu_usage() -> Vec<GpuUsage> {
                     if output.status.success() {
                         let (usage, graphics_clock) = nvidia_fields(&String::from_utf8_lossy(&output.stdout));
                         busy = busy.or(usage);
-                        clock_mhz = clock_mhz.or(graphics_clock);
+                        clock_mhz = clock_mhz.or(graphics_clock.map(ClockRate::Observed));
                     }
                 }
             }
@@ -326,15 +336,38 @@ mod tests {
     }
 
     #[test]
+    fn apple_gpu_uses_its_own_selected_rate_even_while_asleep() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-apple-gpu-{}-{stamp}", std::process::id()));
+        let dev = root.join("201000000.gpu");
+        let node = dev.join("devfreq/201000000.gpu");
+        fs::create_dir_all(&node).unwrap();
+        fs::create_dir_all(dev.join("of_node")).unwrap();
+        fs::write(dev.join("of_node/compatible"), b"apple,t8010-gpu\0").unwrap();
+        fs::write(node.join("max_freq"), "900000000").unwrap();
+        fs::write(node.join("target_freq"), "600000000").unwrap();
+        assert_eq!(apple_selected_clock(&dev, "powervr"), None);
+        fs::write(node.join("cur_freq"), "378000000").unwrap();
+        let clock = apple_selected_clock(&dev, "powervr");
+        assert_eq!(clock, Some(ClockRate::Selected(378)));
+        let sleeping = GpuUsage { name: "PowerVR".into(), clock_mhz: clock, load: GpuLoad::Sleeping };
+        assert_eq!(sleeping.status(), "Set 378 MHz  Sleeping");
+        assert_eq!(apple_selected_clock(&dev, "other"), None);
+        fs::write(dev.join("of_node/compatible"), b"other,soc-gpu\0").unwrap();
+        assert_eq!(apple_selected_clock(&dev, "powervr"), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn idle_and_independently_missing_fields_keep_their_meaning() {
         assert_eq!(nvidia_fields("0, 135\n"), (Some(0.0), Some(135)));
         assert_eq!(nvidia_fields("N/A, 2100"), (None, Some(2100)));
         assert_eq!(nvidia_fields("37, [Not Supported]"), (Some(37.0), None));
-        let idle = GpuUsage { name: "Intel".into(), clock_mhz: Some(300), load: GpuLoad::VisibleEngines(0.0) };
+        let idle = GpuUsage { name: "Intel".into(), clock_mhz: Some(ClockRate::Observed(300)), load: GpuLoad::VisibleEngines(0.0) };
         assert_eq!(idle.kind_label(), "GPU*");
         assert_eq!(idle.status(), "300 MHz  0%");
         assert_eq!(GpuUsage { clock_mhz: None, load: GpuLoad::Sleeping, ..idle.clone() }.status(), "Sleeping");
-        assert_eq!(GpuUsage { clock_mhz: Some(2100), load: GpuLoad::Unavailable, ..idle }.status(), "2100 MHz  Unavailable");
+        assert_eq!(GpuUsage { clock_mhz: Some(ClockRate::Observed(2100)), load: GpuLoad::Unavailable, ..idle }.status(), "2100 MHz  Unavailable");
     }
 
     #[test]
