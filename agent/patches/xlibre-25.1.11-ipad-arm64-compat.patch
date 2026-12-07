@@ -1,0 +1,28 @@
+diff --git a/hw/xfree86/common/xf86Globals.c b/hw/xfree86/common/xf86Globals.c
+index 371b851..d1bb8dc 100644
+--- a/hw/xfree86/common/xf86Globals.c
++++ b/hw/xfree86/common/xf86Globals.c
+@@ -149,7 +149,8 @@ Bool xf86Initialising = FALSE;
+ Bool xf86DoConfigure = FALSE;
+ Bool xf86ProbeIgnorePrimary = FALSE;
+ DriverPtr *xf86DriverList = NULL;
+-int xf86NumDrivers = 0;
++/* Compatibility export for the iPad software-screen DRI3 module. */
++_X_EXPORT int xf86NumDrivers = 0;
+ InputDriverPtr *xf86InputDriverList = NULL;
+ int xf86NumInputDrivers = 0;
+ int xf86NumScreens = 0;
+diff --git a/include/meson.build b/include/meson.build
+index bddb11f..335ce09 100644
+--- a/include/meson.build
++++ b/include/meson.build
+@@ -232,7 +232,8 @@ conf_data.set('DRI2', build_dri2 ? '1' : false)
+ conf_data.set('DRI3', build_dri3 ? '1' : false)
+ if build_glx
+     if build_glx_dri
+-        conf_data.set_quoted('DRI_DRIVER_PATH', dri_dep.get_variable(pkgconfig : 'dridriverdir'))
++        # The target DRI loader must not use the cross-build sysroot.
++        conf_data.set_quoted('DRI_DRIVER_PATH', '/usr/lib/dri')
+         conf_data.set('BUILD_GLX_DRI', 1)
+     endif
+ endif

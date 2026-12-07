@@ -65,3 +65,20 @@ For Power estimate labels, select glyphs present in both bundled proportional fo
 For current-frequency and Power layout changes, compare the sampled value with observed per-CPU or per-policy rates. Test mixed frequencies, one- and three-digit utilization, and wattage magnitudes for signed battery inputs under the bundled fonts. Run synthetic battery fixtures inside a private mount namespace.
 
 The [v0.6.6 verification report](agent/reports/gpt-6.2-astra-tap_input-wtruby-v0.6.6-verification.md) records mixed-policy clocks, persistent numeric alignment, two-pack battery fixtures, narrow 2× Settings geometry and the published artifacts. On a pre-restart rollback, atomic restoration can leave the original WM inode mapped as deleted. Identify the exact rollback, mapped executable and restored metadata before a retry. Preserve every client in the fresh transaction snapshot.
+
+For the iPad AArch64 XLibre port, keep the distribution Xorg and the
+versioned XLibre module directory separate. Compile matching libinput
+and iPad-specific DRI3 against the selected server SDK; verify ELF,
+runtime libraries and isolated X server before switching the real seat.
+Do not terminate existing X clients merely to install an update.
+
+For physical iPad XLibre handoff, verify the target DRI driver path
+(/usr/lib/dri) and all custom DRI3 module symbols before changing
+greetd. Use a reversible seat restart transaction requiring working
+panel, enabled touchscreen, WM, GLX and DRI3 registration. Preserve
+the original session launcher and distribution Xorg for recovery.
+
+After a reported iPad XLibre freeze, retain XLibre for diagnosis but restore
+the verified distribution Xorg launcher and default iPad manual launcher.
+Install current checksum-verified Aurora ARM64 release independently of
+the X server. Preserve existing Files clients across a WM-only reload.
