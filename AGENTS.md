@@ -40,6 +40,23 @@ For Files media changes, verify the visible controls and seeking by pointer and 
 
 Use a dedicated release branch; run locked tests and architecture-specific release builds, package verified binaries with the installer, and publish a new immutable release tag with SHA-256 assets.
 
+### linuxonweb is a default build target
+
+Every build and release covers x86-64, ARM64 and linuxonweb. Build linuxonweb
+with `scripts/build-linuxonweb.sh`. It compiles Aurora WM and Aurora Files for
+`wasm32-unknown-linux-musl`, the Linux guest that linuxonweb runs in a browser,
+checks the guest ABI and writes the archive with its SHA-256. The modules need
+that guest and an X server in it; a browser cannot run them on their own.
+
+- The toolchain comes from the Nix flake in the linuxonweb checkout
+  (`build/toolchain/tombl-distro`). The first build compiles LLVM and rustc and
+  takes over an hour; later builds reuse it. Set `LINUXONWEB_DISTRO` for another
+  checkout or `AURORA_GUEST_CARGO` for a ready toolchain. Adding a third-party
+  binary cache or its signing key needs the user's approval.
+- The guest has `posix_spawn` but no `fork`. Keep process and PTY code working
+  there behind `cfg(target_arch = "wasm32")`.
+- State whether a release was run in the guest or only built and checked.
+
 ## Keyboard and pointer controls
 
 The Keyboard tab's pointer and scroll controls are session settings: starting Aurora resets pointer acceleration to `+0.25` and scroll factor to `0.60`. Verify both the values displayed and the actual supported XInput properties. Do not change touchscreen calibration or absolute tablet mappings when tuning relative pointers. Physical X server replacement requires a staged, separately tested server, a retained Xorg rollback path and verification of GPU rendering on the resulting session.

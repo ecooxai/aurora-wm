@@ -350,6 +350,77 @@ pub(crate) fn entry_size(entry: &FolderEntry) -> u64 {
         .unwrap_or(0)
 }
 
+/// The linuxonweb guest has posix_spawn but no fork. Opening the slave by name
+/// after SETSID gives the shell a controlling terminal, including job control.
+#[cfg(any(target_arch = "wasm32", test))]
+fn spawn_guest_pty(cwd: &Path, cols: usize, rows: usize) -> AnyResult<(RawFd, libc::pid_t)> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    let check = |rc: libc::c_int| -> std::io::Result<()> {
+        if rc == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(rc)) }
+    };
+    let size = libc::winsize { ws_row: rows as u16, ws_col: cols as u16, ws_xpixel: 0, ws_ypixel: 0 };
+    let (mut master, mut slave) = (-1, -1);
+    let mut name = [0 as libc::c_char; 128];
+    if unsafe { libc::openpty(&mut master, &mut slave, name.as_mut_ptr(), std::ptr::null(), &size) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // Both ends close themselves on every early return.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let (lines, columns) = (rows.to_string(), cols.to_string());
+    let fixed = [
+        ("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("LINES", lines.as_str()),
+        ("COLUMNS", columns.as_str()), ("PS1", "$ "), ("ENV", "/dev/null"),
+    ];
+    let mut vars = Vec::new();
+    for (key, value) in env::vars_os() {
+        if !fixed.iter().any(|(name, _)| key == *name) {
+            vars.push(CString::new([key.as_bytes(), b"=", value.as_bytes()].concat())?);
+        }
+    }
+    for (key, value) in fixed {
+        vars.push(CString::new(format!("{key}={value}"))?);
+    }
+    let mut envp: Vec<_> = vars.iter().map(|var| var.as_ptr() as *mut libc::c_char).collect();
+    envp.push(std::ptr::null_mut());
+    let argv = [c"/bin/sh".as_ptr() as *mut libc::c_char, c"-i".as_ptr() as *mut _, std::ptr::null_mut()];
+    let cwd = CString::new(cwd.as_os_str().as_bytes())?;
+    let mut pid = 0;
+    unsafe {
+        let mut attr = std::mem::zeroed();
+        let mut actions = std::mem::zeroed();
+        check(libc::posix_spawnattr_init(&mut attr))?;
+        if let Err(error) = check(libc::posix_spawn_file_actions_init(&mut actions)) {
+            libc::posix_spawnattr_destroy(&mut attr);
+            return Err(error.into());
+        }
+        let spawned = (|| {
+            check(libc::posix_spawnattr_setflags(&mut attr, libc::POSIX_SPAWN_SETSID as _))?;
+            check(libc::posix_spawn_file_actions_addclose(&mut actions, master.as_raw_fd()))?;
+            check(libc::posix_spawn_file_actions_addclose(&mut actions, slave.as_raw_fd()))?;
+            check(libc::posix_spawn_file_actions_addopen(&mut actions, 0, name.as_ptr(), libc::O_RDWR, 0))?;
+            check(libc::posix_spawn_file_actions_adddup2(&mut actions, 0, 1))?;
+            check(libc::posix_spawn_file_actions_adddup2(&mut actions, 0, 2))?;
+            check(libc::posix_spawn_file_actions_addchdir_np(&mut actions, cwd.as_ptr()))?;
+            check(libc::posix_spawn(&mut pid, argv[0], &actions, &attr, argv.as_ptr(), envp.as_ptr()))
+        })();
+        libc::posix_spawn_file_actions_destroy(&mut actions);
+        libc::posix_spawnattr_destroy(&mut attr);
+        spawned?;
+        let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    Ok((master.into_raw_fd(), pid))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn spawn_terminal_pty(cwd: &Path, cols: usize, rows: usize) -> AnyResult<(RawFd, libc::pid_t)> {
+    spawn_guest_pty(cwd, cols, rows)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn spawn_terminal_pty(cwd: &Path, cols: usize, rows: usize) -> AnyResult<(RawFd, libc::pid_t)> {
     let mut master: libc::c_int = -1;
     let mut slave: libc::c_int = -1;
@@ -546,5 +617,34 @@ mod launcher_tests {
             assert!(last < i32::from(h));
             assert_eq!(launcher_hit(h, last), Some(AppAction::About));
         }
+    }
+}
+
+#[cfg(test)]
+mod guest_pty_tests {
+    use super::*;
+
+    #[test]
+    fn guest_shell_has_directory_size_and_controlling_terminal() {
+        let (master, pid) = spawn_guest_pty(Path::new("/usr"), 91, 17).unwrap();
+        let command = b"echo \"<$PWD $COLUMNS $LINES $TERM>\"; : </dev/tty && echo \"<tty>\"; stty size; exit\n";
+        assert_eq!(unsafe { libc::write(master, command.as_ptr().cast(), command.len()) }, command.len() as isize);
+        let (mut seen, start) = (Vec::new(), std::time::Instant::now());
+        let done = |seen: &[u8]| {
+            let text = String::from_utf8_lossy(seen);
+            text.contains("</usr 91 17 xterm-256color>") && text.contains("\n<tty>") && text.contains("\n17 91")
+        };
+        while !done(&seen) && start.elapsed().as_secs() < 5 {
+            let mut buf = [0u8; 4096];
+            let n = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 { seen.extend_from_slice(&buf[..n as usize]); }
+            else { std::thread::sleep(std::time::Duration::from_millis(10)); }
+        }
+        unsafe {
+            libc::close(master);
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        assert!(done(&seen), "{}", String::from_utf8_lossy(&seen));
     }
 }
