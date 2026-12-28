@@ -1002,16 +1002,56 @@ pub(crate) fn read_autostart_apps() -> Vec<(String, String)> {
     apps
 }
 
-pub(crate) fn terminal_settings_path() -> PathBuf {
-    home_dir().join(".config/aurora-wm/settings.conf")
+fn settings_dir() -> PathBuf {
+    home_dir().join(".config/aurora-wm")
+}
+
+/// File name holding the settings of one X display: `:0` and `:0.0` share
+/// `settings-display-0.conf`, `host:10` uses `settings-host-10.conf`.
+pub(crate) fn display_settings_name(display: &str) -> String {
+    let display = display.trim();
+    let (host, number) = display.rsplit_once(':').unwrap_or(("", display));
+    let number = number.split('.').next().unwrap_or_default();
+    let clean = |text: &str| {
+        text.chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+            .collect::<String>()
+    };
+    let host = if host.is_empty() { "display".to_string() } else { clean(host) };
+    let number = if number.is_empty() { "0".to_string() } else { clean(number) };
+    format!("settings-{host}-{number}.conf")
+}
+
+/// Settings of the display this process runs on.
+pub(crate) fn display_settings_path() -> PathBuf {
+    settings_dir().join(display_settings_name(&env::var("DISPLAY").unwrap_or_default()))
+}
+
+/// The display's own file, or the older shared `settings.conf` until the
+/// display has saved its first settings.
+fn settings_read_path() -> PathBuf {
+    let own = display_settings_path();
+    if own.exists() { own } else { settings_dir().join("settings.conf") }
+}
+
+/// The main display sleeps after 10 minutes by default; other displays (nested
+/// or remote) never do until a time is chosen on them, whatever the older
+/// shared file says.
+pub(crate) fn saved_sleep_after_secs() -> u32 {
+    let own = display_settings_path();
+    let main = own.ends_with("settings-display-0.conf");
+    if !main && !own.exists() {
+        return 0;
+    }
+    read_u32_setting("sleep_after_secs", if main { 600 } else { 0 }).min(SLEEP_AFTER_MAX_SECS)
 }
 
 pub(crate) fn shared_settings_mtime() -> Option<std::time::SystemTime> {
-    fs::metadata(terminal_settings_path()).and_then(|m| m.modified()).ok()
+    fs::metadata(display_settings_path()).and_then(|m| m.modified()).ok()
 }
 
 pub(crate) fn read_setting_value(key: &str) -> Option<String> {
-    fs::read_to_string(terminal_settings_path())
+    fs::read_to_string(settings_read_path())
         .ok()
         .and_then(|text| {
             text.lines().find_map(|line| {
@@ -1055,7 +1095,7 @@ pub(crate) fn read_app_command(kind: DefaultAppKind) -> String {
 }
 
 pub(crate) fn save_app_commands(settings: &SettingsState) -> AnyResult<()> {
-    let path = terminal_settings_path();
+    let path = display_settings_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1071,7 +1111,7 @@ pub(crate) fn save_app_commands(settings: &SettingsState) -> AnyResult<()> {
             clean(&settings.browser_command),
             clean(&settings.photo_command),
             clean(&settings.video_command),
-            settings.sleep_after_secs.min(7200),
+            settings.sleep_after_secs.min(SLEEP_AFTER_MAX_SECS),
             settings.brightness_percent.clamp(10, 100),
             u8::from(settings.compositor_enabled),
             u8::from(settings.dock_in_topbar),
@@ -1944,5 +1984,20 @@ mod power_saver_controller_tests {
         assert_eq!(wallpaper_index_from_setting(Some("1")), 1);
         assert_eq!(wallpaper_index_from_setting(Some("missing")), 2);
         assert_eq!(wallpaper_index_from_setting(Some("9")), 2);
+    }
+}
+
+#[cfg(test)]
+mod display_settings_tests {
+    use super::display_settings_name;
+
+    #[test]
+    fn each_display_has_its_own_file_and_screens_share_it() {
+        assert_eq!(display_settings_name(":0"), "settings-display-0.conf");
+        assert_eq!(display_settings_name(":0.1"), "settings-display-0.conf");
+        assert_eq!(display_settings_name(":100"), "settings-display-100.conf");
+        assert_eq!(display_settings_name("host:10.0"), "settings-host-10.conf");
+        assert_eq!(display_settings_name("../x:1"), "settings-___x-1.conf");
+        assert_eq!(display_settings_name(""), "settings-display-0.conf");
     }
 }

@@ -174,7 +174,7 @@ pub fn draw_detail(c: &mut super::Canvas, font: &rusttype::Font<'static>, text: 
     if budget < 0 { return; }
     let scale = Scale::uniform(size);
     let mut end = 0;
-    for ((offset, ch), glyph) in text.char_indices().zip(font.layout(text, scale, point(0., 0.))) {
+    for ((offset, ch), glyph) in text.char_indices().zip(crate::japanese::layout(font, text, scale, point(0., 0.))) {
         if glyph.position().x + glyph.unpositioned().h_metrics().advance_width > budget as f32 {
             break;
         }

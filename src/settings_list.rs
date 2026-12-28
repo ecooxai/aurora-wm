@@ -270,7 +270,7 @@ impl Aurora {
         matches!(self.settings.tab, SettingsTab::Startup | SettingsTab::About) || self.settings.list.search_open || self.settings.list.detail.is_some()
     }
 
-    fn list_view(&self) -> Viewport {
+    pub(crate) fn list_view(&self) -> Viewport {
         let h = i32::from(self.settings_geometry().3);
         let detail = self.settings.list.detail.is_some();
         let top = if detail { 96 } else if self.settings.tab == SettingsTab::Startup {
@@ -462,6 +462,10 @@ impl Aurora {
                 let target = if self.settings.tab == SettingsTab::Shortcuts {
                     self.settings.scroll = (*y - crate::input_settings::CONTENT_TOP - 40).clamp(0, self.keyboard_scroll_max());
                     *y - self.settings.scroll
+                } else if let Some(row) = WALLPAPERS.iter()
+                    .position(|asset| self.settings.tab == SettingsTab::Wallpaper && asset.name == entry.title) {
+                    self.settings.scroll = (row as i32).min(self.wallpaper_scroll_max());
+                    *y + (row as i32 - self.settings.scroll) * WALLPAPER_ROW_H
                 } else { *y };
                 self.settings.list = ListState { reveal_y: Some(target), ..ListState::default() };
             },
@@ -520,13 +524,13 @@ impl Aurora {
         Ok(true)
     }
 
-    pub(crate) fn scroll_settings_list(&mut self, down: bool) -> AnyResult<()> {
+    pub(crate) fn scroll_settings_list(&mut self, steps: i32) -> AnyResult<()> {
         let view = self.list_view();
         let state = &mut self.settings.list;
         let (offset, count) = if state.detail.is_some() { (&mut state.detail_offset, state.detail_lines.len()) }
             else { (&mut state.offset, state.lines.len()) };
         let old = *offset;
-        *offset = if down { offset.saturating_add(2).min(view.max_offset(count)) } else { offset.saturating_sub(2) };
+        *offset = offset.saturating_add_signed(steps as isize).min(view.max_offset(count));
         if *offset != old { self.redraw_settings()?; }
         Ok(())
     }

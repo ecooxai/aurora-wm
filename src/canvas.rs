@@ -75,6 +75,11 @@ impl Color {
         Self { r, g, b, a }
     }
 
+    pub(crate) fn luminance(self) -> Self {
+        let y = ((u32::from(self.r) * 54 + u32::from(self.g) * 183 + u32::from(self.b) * 19) >> 8) as u8;
+        Self::rgba(y, y, y, self.a)
+    }
+
     pub(crate) const fn rgb(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b, a: 255 }
     }
@@ -87,15 +92,12 @@ pub(crate) const MINT_DARK: Color = Color::rgb(29, 145, 137);
 pub(crate) const MINT_LIGHT: Color = Color::rgb(160, 238, 220);
 pub(crate) const BLUE: Color = Color::rgb(73, 156, 231);
 pub(crate) const BLUE_LIGHT: Color = Color::rgb(175, 218, 245);
-pub(crate) const RED_LIGHT: Color = Color::rgb(255, 174, 184);
-pub(crate) const RECORD_CAMERA_HEIGHT: i32 = 16;
+
 /// Side of every square topbar icon tile (keyboard, clipboard, screenshot,
 /// recording, display), in logical pixels.
 pub(crate) const TOPBAR_ICON_SIZE: i32 = 22;
 /// Side of the square topbar recording button; same as its neighbours.
 pub(crate) const TOPBAR_RECORD_SIZE: i32 = TOPBAR_ICON_SIZE;
-/// Very light red of the idle record dot.
-pub(crate) const RECORD_DOT_LIGHT: Color = Color::rgb(248, 180, 180);
 /// Fill of the recording button while capturing.
 pub(crate) const RECORD_GREEN: Color = Color::rgb(86, 206, 120);
 pub(crate) const CARD_LINE: Color = Color::rgba(198, 214, 224, 130);
@@ -139,6 +141,8 @@ pub(crate) struct Canvas {
     pub(crate) ph: u16,
     pub(crate) s: f32,
     pub(crate) data: Vec<u8>,
+    /// Draw every colour as its luminance (icons of unfocused windows).
+    pub(crate) gray: bool,
 }
 
 impl Canvas {
@@ -160,6 +164,7 @@ impl Canvas {
             ph,
             s,
             data,
+            gray: false,
         }
     }
 
@@ -225,6 +230,7 @@ impl Canvas {
         let Some(i) = self.pidx(x, y) else {
             return;
         };
+        let color = if self.gray { color.luminance() } else { color };
         if color.a == 255 {
             self.data[i] = color.b;
             self.data[i + 1] = color.g;
@@ -494,9 +500,7 @@ impl Canvas {
     ) {
         let scale = Scale::uniform(size * self.s);
         let metrics = font.v_metrics(scale);
-        let glyphs: Vec<_> = font
-            .layout(
-                text,
+        let glyphs: Vec<_> = crate::japanese::layout(font, text,
                 scale,
                 point(x as f32 * self.s, y as f32 * self.s + metrics.ascent),
             )
@@ -545,7 +549,7 @@ impl Canvas {
 pub(crate) fn measure_text(font: &Font<'static>, text: &str, size: f32) -> i32 {
     let scale = Scale::uniform(size);
     let mut width = 0.0f32;
-    for glyph in font.layout(text, scale, point(0.0, 0.0)) {
+    for glyph in crate::japanese::layout(font, text, scale, point(0.0, 0.0)) {
         let advance = glyph.position().x + glyph.unpositioned().h_metrics().advance_width;
         width = width.max(advance);
     }

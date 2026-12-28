@@ -207,14 +207,28 @@ impl Aurora {
         // Blanking mode: the server paints the screen black when the timer
         // fires (no DPMS on apple-adbe); the backlight follows via
         // ScreensaverNotify. Cycle 0 = no periodic pattern change.
-        let secs = self.settings.sleep_after_secs;
+        // Periods past the protocol's limit are timed by the WM instead
+        // (sleep_after_long_idle), with the server timer off.
         let _ = self.conn.set_screen_saver(
-            if secs == 0 { 0 } else { secs.min(32767) as i16 },
+            i16::try_from(self.settings.sleep_after_secs).unwrap_or(0),
             0,
             Blanking::PREFERRED,
             Exposures::NOT_ALLOWED,
         );
         let _ = self.conn.flush();
+    }
+
+    /// Blanks the screen after a period longer than the X timer can hold.
+    pub(crate) fn sleep_after_long_idle(&self) {
+        let secs = self.settings.sleep_after_secs;
+        if self.screen_asleep || i16::try_from(secs).is_ok() {
+            return;
+        }
+        let idle = self.conn.screensaver_query_info(self.root).ok().and_then(|cookie| cookie.reply().ok());
+        if idle.is_some_and(|info| info.ms_since_user_input / 1000 >= secs) {
+            let _ = self.conn.force_screen_saver(ScreenSaver::ACTIVE);
+            let _ = self.conn.flush();
+        }
     }
 
     /// Native (physical) root size, independent of the UI scale.

@@ -26,16 +26,6 @@ fn duration_label(duration: Duration) -> String {
         .unwrap_or_else(|| format!("{} minutes", duration.as_secs() / 60))
 }
 
-/// Timer inside the square topbar button: MM:SS, then e.g. 2h05 past 99 minutes.
-fn topbar_elapsed_label(seconds: u64) -> String {
-    if seconds < 100 * 60 {
-        format!("{:02}:{:02}", seconds / 60, seconds % 60)
-    } else {
-        format!("{}h{:02}", seconds / 3600, seconds / 60 % 60)
-    }
-}
-
-#[allow(dead_code)]
 fn elapsed_label(seconds: u64) -> String {
     if seconds < 3600 {
         format!("{:02}:{:02}", seconds / 60, seconds % 60)
@@ -64,42 +54,48 @@ impl Aurora {
             .as_ref()
             .map(|state| state.label())
             .unwrap_or("Record screen with system audio and microphone");
+        let elapsed = self
+            .recording
+            .as_ref()
+            .and_then(|state| state.elapsed())
+            .map(|elapsed| format!(" · {}", elapsed_label(elapsed.as_secs())))
+            .unwrap_or_default();
         let limit = self
             .recording
             .as_ref()
             .and_then(|state| state.duration_limit())
             .unwrap_or(self.recording_max_duration);
         format!(
-            "{action} · Max {} · Hold for duration",
+            "{action}{elapsed} · Max {} · Hold for duration",
             duration_label(limit)
         )
     }
 
     pub(crate) fn draw_topbar_recording_icon(&self, c: &mut Canvas, controls: &TopbarControls) {
-        // A square tile the size of the display icon. Idle: light blue with a
-        // red record dot. Recording: green with the elapsed MM:SS inside;
-        // preparing/countdown/saving keep the blue tile with a short label.
+        // Idle: a video frame with a play triangle. Recording: green with pause
+        // bars; preparing/countdown/saving show a short label instead.
         let size = TOPBAR_RECORD_SIZE;
         let cx = controls.recording_x;
         let x = cx - size / 2;
         let y = 20 - size / 2;
         let Some(state) = self.recording.as_ref() else {
-            c.draw_round_rect(x, y, size, size, 5, BLUE_LIGHT);
-            c.draw_circle(cx, 20, 7, Color::rgb(236, 248, 255));
-            c.draw_circle(cx, 20, 5, RECORD_DOT_LIGHT);
+            draw_topbar_video_icon(c, cx, 20);
             return;
         };
-        let fill = if state.is_recording() { RECORD_GREEN } else { BLUE_LIGHT };
+        let recording = matches!(state, crate::screen_record::RecordingState::Running(_));
+        let fill = if recording { RECORD_GREEN } else { BLUE_LIGHT };
         c.draw_round_rect(x, y, size, size, 5, fill);
-        let label = state
-            .elapsed()
-            .map(|elapsed| topbar_elapsed_label(elapsed.as_secs()))
-            .unwrap_or_else(|| match state {
-                crate::screen_record::RecordingState::Countdown { shown, .. } => shown.to_string(),
-                _ => "…".to_string(),
-            });
+        if recording {
+            draw_topbar_pause_glyph(c, cx, 20);
+            return;
+        }
+        let label = match state {
+            crate::screen_record::RecordingState::Countdown { shown, .. } => shown.to_string(),
+            _ => "…".to_string(),
+        };
+        let label_cy = 20;
         // Largest size that keeps the label inside the tile with a 2 px margin.
-        let mut font_size = if label.chars().count() <= 2 { 14.0 } else { 9.5 };
+        let mut font_size = if label.chars().count() <= 2 { 14.0 } else { 8.5 };
         while font_size > 6.0 && measure_text(&self.bold, &label, font_size) > size - 4 {
             font_size -= 0.5;
         }
@@ -117,8 +113,8 @@ impl Aurora {
                 })
             });
         let label_y = bounds
-            .map(|(top, bottom)| 20 - (top + bottom) / 2)
-            .unwrap_or(14);
+            .map(|(top, bottom)| label_cy - (top + bottom) / 2)
+            .unwrap_or(label_cy - 6);
         c.draw_text_center(&self.bold, &label, cx, label_y, font_size, INK);
     }
 

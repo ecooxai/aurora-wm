@@ -34,6 +34,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
+use crate::touch_pan::PanTarget;
 use crate::*;
 use crate::system_apply::sleep_log;
 use crate::wm_extras::*;
@@ -131,6 +132,10 @@ impl Aurora {
                     self.handle_touch_keyboard_release(ev)?;
                 } else if self.settings.input.dragging.is_some() && ev.detail == 1 {
                     self.finish_input_drag(ev.root_x)?;
+                } else if self.settings.sleep_slider_dragging && ev.detail == 1 {
+                    self.update_sleep_slider(ev.root_x, false)?;
+                } else if self.touch_pan.is_some() && ev.detail == 1 {
+                    self.update_touch_pan(ev.root_y, false)?;
                 } else if self.settings.auto_power_saver_slider_dragging {
                     self.settings.auto_power_saver_slider_dragging = false;
                     self.pending_auto_power_saver_apply = None;
@@ -273,17 +278,23 @@ impl Aurora {
         if !self.clients.contains_key(&ev.window) {
             return Ok(());
         }
-        let relevant = ev.atom == AtomEnum::WM_NAME.into()
-            || ev.atom == AtomEnum::WM_CLASS.into()
-            || ev.atom == AtomEnum::WM_HINTS.into();
-        if !relevant {
+        let named = ev.atom == AtomEnum::WM_NAME.into() || ev.atom == self.atom(b"_NET_WM_NAME")?;
+        let iconic = ev.atom == AtomEnum::WM_CLASS.into() || ev.atom == self.atom(b"_NET_WM_ICON")?;
+        if named {
+            // Terminals and browsers rewrite an unchanged title constantly.
+            let old = self.client_props.borrow_mut().get_mut(&ev.window).and_then(|props| props.title.take());
+            if old.is_some_and(|old| old == self.window_title(ev.window)) {
+                return Ok(());
+            }
+        } else if iconic {
+            if let Some(props) = self.client_props.borrow_mut().get_mut(&ev.window) {
+                props.class = None;
+                props.icons.clear();
+            }
+        } else if ev.atom != AtomEnum::WM_HINTS.into() {
             return Ok(());
         }
 
-        let had_titlebar = self
-            .clients
-            .get(&ev.window)
-            .is_some_and(|info| info.titlebar);
         self.update_client_chrome(ev.window)?;
         if self
             .clients
@@ -292,7 +303,7 @@ impl Aurora {
         {
             self.redraw_frame_titlebar(ev.window)?;
         }
-        if had_titlebar || ev.atom == AtomEnum::WM_HINTS.into() {
+        if !named {
             self.redraw_dock()?;
         }
         Ok(())
@@ -317,7 +328,9 @@ impl Aurora {
             self.conn.flush()?;
             return Ok(());
         }
-        if ev.window == self.ui.startup_badge && self.startup_badge_until.is_some() {
+        if ev.window == self.ui.app_switcher && self.switcher_until.is_some() {
+            self.draw_app_switcher()?;
+        } else if ev.window == self.ui.startup_badge && self.startup_badge_until.is_some() {
             self.redraw_startup_badge()?;
         } else if ev.window == self.ui.welcome && self.welcome_visible {
             self.redraw_welcome()?;
@@ -486,7 +499,7 @@ impl Aurora {
             if rx >= i32::from(mx) && rx < i32::from(mx) + i32::from(mw)
                 && ry >= i32::from(my) && ry < i32::from(my) + i32::from(mh) {
                 if ev.event == self.root { self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?; }
-                self.handle_dock_more_menu_press(ev.detail, rx - i32::from(mx), ry - i32::from(my))?;
+                self.press_or_pan(PanTarget::DockMore, ev.detail, rx - i32::from(mx), ry - i32::from(my), ev.root_y)?;
                 self.conn.flush()?;
                 return Ok(());
             }
@@ -544,7 +557,7 @@ impl Aurora {
             if rx >= i32::from(mx) && rx < i32::from(mx) + i32::from(mw)
                 && ry >= i32::from(my) && ry < i32::from(my) + i32::from(mh) {
                 if ev.event == self.root { self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?; }
-                self.handle_app_menu_click(ev.detail, rx - i32::from(mx), ry - i32::from(my))?;
+                self.press_or_pan(PanTarget::AppMenu, ev.detail, rx - i32::from(mx), ry - i32::from(my), ev.root_y)?;
                 self.conn.flush()?;
                 return Ok(());
             }
@@ -604,7 +617,7 @@ impl Aurora {
             self.folder_front = false;
             self.media_front = false;
             self.raise_ui()?;
-            self.handle_settings_click(event_x, event_y)?;
+            self.press_or_pan(PanTarget::Settings, ev.detail, event_x, event_y, ev.root_y)?;
         } else if ev.event == self.ui.dock || pointer_target == self.ui.dock {
             let (dock_x, dock_y, _, _) = self.dock_geometry();
             let (event_x, event_y) = if ev.event == self.ui.dock {
@@ -693,7 +706,7 @@ impl Aurora {
             if ev.detail == 1 {
                 self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
             }
-            self.handle_app_menu_click(ev.detail, event_x, event_y)?;
+            self.press_or_pan(PanTarget::AppMenu, ev.detail, event_x, event_y, ev.root_y)?;
         } else if ev.event == self.ui.aurora_menu {
             self.handle_aurora_menu_click(i32::from(ev.event_x), i32::from(ev.event_y))?;
         } else if ev.event == self.ui.clipboard_menu {
@@ -703,7 +716,7 @@ impl Aurora {
                 i32::from(ev.event_y),
             )?;
         } else if ev.event == self.ui.dock_more_menu {
-            self.handle_dock_more_menu_press(ev.detail, i32::from(ev.event_x), i32::from(ev.event_y))?;
+            self.press_or_pan(PanTarget::DockMore, ev.detail, i32::from(ev.event_x), i32::from(ev.event_y), ev.root_y)?;
         } else if let Some(slot) = self.media_slot_for_window(ev.event) {
             if ev.detail == 4 || ev.detail == 5 {
                 self.handle_media_scroll(slot, ev.detail)?;
@@ -759,6 +772,14 @@ impl Aurora {
                 let (settings_x, _, _, _) = self.settings_geometry();
                 self.set_input_from_slider(i32::from(ev.root_x) - i32::from(settings_x))?;
             } else { self.finish_input_drag(ev.root_x)?; }
+            return Ok(true);
+        }
+        if self.settings.sleep_slider_dragging {
+            self.update_sleep_slider(ev.root_x, u16::from(ev.state) & u16::from(KeyButMask::BUTTON1) != 0)?;
+            return Ok(true);
+        }
+        if self.touch_pan.is_some() {
+            self.update_touch_pan(ev.root_y, u16::from(ev.state) & u16::from(KeyButMask::BUTTON1) != 0)?;
             return Ok(true);
         }
         if self.settings.auto_power_saver_slider_dragging {

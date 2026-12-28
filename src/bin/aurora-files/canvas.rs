@@ -390,9 +390,7 @@ impl Canvas {
     ) {
         let scale = Scale::uniform(size * self.s);
         let metrics = font.v_metrics(scale);
-        let glyphs: Vec<_> = font
-            .layout(
-                text,
+        let glyphs: Vec<_> = crate::japanese::layout(font, text,
                 scale,
                 point(x as f32 * self.s, y as f32 * self.s + metrics.ascent),
             )
@@ -449,7 +447,7 @@ impl Canvas {
 pub fn measure_text(font: &Font<'static>, text: &str, size: f32) -> i32 {
     let scale = Scale::uniform(size);
     let mut width = 0.0f32;
-    for glyph in font.layout(text, scale, point(0.0, 0.0)) {
+    for glyph in crate::japanese::layout(font, text, scale, point(0.0, 0.0)) {
         let advance = glyph.position().x + glyph.unpositioned().h_metrics().advance_width;
         width = width.max(advance);
     }

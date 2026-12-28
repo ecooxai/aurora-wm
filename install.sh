@@ -96,6 +96,17 @@ as_root install -Dm644 assets/aurora-files-terminal.desktop /usr/share/applicati
 if command -v update-desktop-database >/dev/null 2>&1; then
     as_root update-desktop-database /usr/share/applications || true
 fi
+# Japanese text in browsers and other apps; Aurora itself has the font built in.
+if [ -f fonts/NotoSansJP-Regular.otf ]; then
+    echo "Installing the Japanese font..."
+    for font_file in NotoSansJP-Regular.otf NotoSansJP-Bold.otf NotoSansJP-OFL.txt; do
+        as_root install -Dm644 "fonts/$font_file" "/usr/local/share/fonts/aurora/$font_file"
+    done
+    as_root install -Dm644 assets/64-aurora-japanese.conf /etc/fonts/conf.d/64-aurora-japanese.conf
+    if command -v fc-cache >/dev/null 2>&1; then
+        as_root fc-cache /usr/local/share/fonts/aurora || true
+    fi
+fi
 # Priority helper for the app long-press menu (High needs CAP_SYS_NICE).
 if [ -x "$renice_source" ]; then
     echo "Installing $PREFIX/libexec/aurora-renice..."

@@ -345,11 +345,44 @@ impl Aurora {
         if x <= SIDEBAR_WIDTH {
             return Ok(());
         }
-        if self.browse_list() { return self.scroll_settings_list(button == 5); }
-        if self.settings.tab == SettingsTab::Network
-            && self.handle_wifi_list_scroll(button, x, y)?
-        {
-            return Ok(());
+        let steps = if self.browse_list() || self.settings.tab == SettingsTab::Power {
+            2
+        } else if matches!(self.settings.tab, SettingsTab::Shortcuts | SettingsTab::About) {
+            36
+        } else {
+            1
+        };
+        self.scroll_settings_steps(if button == 4 { -steps } else { steps }, x, y)
+    }
+
+    /// Pixels per scroll step where a finger at (x, y) can drag the current
+    /// tab's content; `None` over controls and fixed areas.
+    pub(crate) fn settings_pan_unit(&self, x: i32, y: i32) -> Option<i32> {
+        let (_, _, w, _) = self.settings_geometry();
+        if x < SIDEBAR_WIDTH + 24 || x >= i32::from(w) - 24 - 17 {
+            return None;
+        }
+        if self.browse_list() {
+            let view = self.list_view();
+            return (y >= view.top).then_some(view.step);
+        }
+        match self.settings.tab {
+            SettingsTab::Wallpaper => (y >= 88).then_some(WALLPAPER_ROW_H),
+            SettingsTab::Power => (y >= self.power_view().top).then_some(self.power_view().step),
+            SettingsTab::Apps => (y >= 170).then_some(29),
+            SettingsTab::Shortcuts => (y >= crate::input_settings::CONTENT_TOP && !self.input_slider_at(x, y)).then_some(1),
+            SettingsTab::About => (y >= 88).then_some(1),
+            SettingsTab::Network if self.wifi_list_contains(x, y) => Some(self.wifi_layout().list.step),
+            SettingsTab::Network => (y >= 88).then_some(24),
+            _ => None,
+        }
+    }
+
+    /// Scrolls by whole steps (rows, or pixels on free-scrolling tabs).
+    pub(crate) fn scroll_settings_steps(&mut self, steps: i32, x: i32, y: i32) -> AnyResult<()> {
+        if self.browse_list() { return self.scroll_settings_list(steps); }
+        if self.settings.tab == SettingsTab::Network && self.wifi_list_contains(x, y) {
+            return self.scroll_wifi_list(steps);
         }
         let max_scroll = match self.settings.tab {
             SettingsTab::Network => {
@@ -365,7 +398,8 @@ impl Aurora {
             SettingsTab::About => 180,
             SettingsTab::Shortcuts => self.keyboard_scroll_max(),
             SettingsTab::Multitask => 0,
-            SettingsTab::Audio | SettingsTab::Wallpaper => 80,
+            SettingsTab::Audio => 0,
+            SettingsTab::Wallpaper => self.wallpaper_scroll_max(),
             SettingsTab::Apps => self
                 .available_apps(self.settings.app_kind)
                 .len()
@@ -373,23 +407,15 @@ impl Aurora {
                 .saturating_mul(29) as i32,
             SettingsTab::Display => 0,
             SettingsTab::Power => self.power_view().max_offset(self.power_rows().len()) as i32,
-            SettingsTab::Bluetooth => 40,
+            SettingsTab::Bluetooth => 0,
         };
         let old_scroll = self.settings.scroll;
-        let step = if self.settings.tab == SettingsTab::Power {
-            2
-        } else if self.settings.tab == SettingsTab::Apps {
-            29
-        } else if self.settings.tab == SettingsTab::Network {
-            24
-        } else {
-            36
+        let step = match self.settings.tab {
+            SettingsTab::Apps => 29,
+            SettingsTab::Network => 24,
+            _ => 1,
         };
-        if button == 4 {
-            self.settings.scroll = self.settings.scroll.saturating_sub(step).max(0);
-        } else {
-            self.settings.scroll = (self.settings.scroll + step).min(max_scroll);
-        }
+        self.settings.scroll = (self.settings.scroll + steps * step).clamp(0, max_scroll);
         if self.settings.scroll == old_scroll {
             return Ok(());
         }
@@ -398,27 +424,20 @@ impl Aurora {
         Ok(())
     }
 
-    pub(crate) fn handle_wifi_list_scroll(&mut self, button: u8, x: i32, y: i32) -> AnyResult<bool> {
-        if button != 4 && button != 5 {
-            return Ok(false);
-        }
+    fn wifi_list_contains(&self, x: i32, y: i32) -> bool {
         let sx = SIDEBAR_WIDTH + 24;
         let card_w = i32::from(self.settings_geometry().2) - sx - 24;
-        let g = self.wifi_layout();
-        if self.settings.wifi_disconnect_confirm || x < sx || x > sx + card_w || y < g.card_y {
-            return Ok(false);
-        }
-        let max_scroll = g.list.max_offset(self.settings.wifi_networks.len());
-        let old_scroll = self.settings.wifi_scroll;
-        if button == 4 {
-            self.settings.wifi_scroll = self.settings.wifi_scroll.saturating_sub(1);
-        } else {
-            self.settings.wifi_scroll = (self.settings.wifi_scroll + 1).min(max_scroll);
-        }
-        if self.settings.wifi_scroll != old_scroll {
+        !self.settings.wifi_disconnect_confirm && x >= sx && x <= sx + card_w && y >= self.wifi_layout().card_y
+    }
+
+    fn scroll_wifi_list(&mut self, rows: i32) -> AnyResult<()> {
+        let max_scroll = self.wifi_layout().list.max_offset(self.settings.wifi_networks.len());
+        let scroll = self.settings.wifi_scroll.saturating_add_signed(rows as isize).min(max_scroll);
+        if scroll != self.settings.wifi_scroll {
+            self.settings.wifi_scroll = scroll;
             self.redraw_settings()?;
         }
-        Ok(true)
+        Ok(())
     }
 
     fn open_display_choices(&mut self, kind: DisplaySelector) -> AnyResult<()> {
@@ -561,21 +580,45 @@ impl Aurora {
             self.redraw_settings()?;
             return Ok(());
         }
+        let (track_x, track_w) = l.sleep_slider();
+        if (l.sleep_slider_y - 14..=l.sleep_slider_y + 14).contains(&y)
+            && (track_x - 12..=track_x + track_w + 12).contains(&x)
+        {
+            self.settings.sleep_slider_dragging = true;
+            return self.set_sleep_from_slider(x);
+        }
         if (l.sleep_y - 2..=l.sleep_y + 30).contains(&y) {
-            if x >= l.minus_x - 4 && x <= l.minus_x + 32 {
-                self.settings.sleep_after_secs =
-                    self.settings.sleep_after_secs.saturating_sub(60).max(0);
-                self.apply_sleep_timeout();
-                save_app_commands(&self.settings)?;
-                self.redraw_settings()?;
-            } else if x >= l.plus_x - 4 && x <= l.plus_x + 32 {
-                self.settings.sleep_after_secs = (self.settings.sleep_after_secs + 60).min(7200);
-                self.apply_sleep_timeout();
-                save_app_commands(&self.settings)?;
-                self.redraw_settings()?;
-            }
+            let secs = self.settings.sleep_after_secs;
+            let next = if (l.minus_x - 4..=l.minus_x + 32).contains(&x) {
+                secs.saturating_sub(60)
+            } else if (l.plus_x - 4..=l.plus_x + 32).contains(&x) {
+                (secs + 60).min(SLEEP_AFTER_MAX_SECS)
+            } else {
+                return Ok(());
+            };
+            self.settings.sleep_after_secs = next;
+            self.apply_sleep_timeout();
+            save_app_commands(&self.settings)?;
+            self.redraw_settings()?;
         }
         Ok(())
+    }
+
+    fn set_sleep_from_slider(&mut self, x: i32) -> AnyResult<()> {
+        let (left, width) = DisplayLayout::new(i32::from(self.settings_geometry().2)).sleep_slider();
+        self.settings.sleep_after_secs = sleep_minutes_from_slider(x, left, width) * 60;
+        self.redraw_settings()
+    }
+
+    /// Follows the held "Sleep after" slider; releasing it saves and applies.
+    pub(crate) fn update_sleep_slider(&mut self, root_x: i16, down: bool) -> AnyResult<()> {
+        if down {
+            return self.set_sleep_from_slider(i32::from(root_x) - i32::from(self.settings_geometry().0));
+        }
+        self.settings.sleep_slider_dragging = false;
+        self.apply_sleep_timeout();
+        save_app_commands(&self.settings)?;
+        self.redraw_settings()
     }
 
     pub(crate) fn handle_audio_click(&mut self, x: i32, y: i32) -> AnyResult<()> {
@@ -828,19 +871,12 @@ impl Aurora {
     }
 
     pub(crate) fn handle_wallpaper_click(&mut self, y: i32) -> AnyResult<()> {
-        for idx in 0..WALLPAPERS.len() {
-            let row_y = 88 + idx as i32 * 116;
-            if y >= row_y && y <= row_y + 94 {
-                if idx == self.wallpaper_index {
-                    return Ok(());
-                }
-                self.show_wallpaper(idx)?;
-                self.settings.wallpaper_index = idx;
-                save_app_commands(&self.settings)?;
-                return Ok(());
-            }
-        }
-        Ok(())
+        let Some(idx) = self.wallpaper_at(y).filter(|&idx| idx != self.wallpaper_index) else {
+            return Ok(());
+        };
+        self.show_wallpaper(idx)?;
+        self.settings.wallpaper_index = idx;
+        save_app_commands(&self.settings)
     }
 
     /// Switches the desktop to `WALLPAPERS[idx]` and redraws.

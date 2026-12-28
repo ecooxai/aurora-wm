@@ -143,6 +143,7 @@ impl Aurora {
             welcome: conn.generate_id()?,
             startup_badge: conn.generate_id()?,
             tooltip: conn.generate_id()?,
+            app_switcher: conn.generate_id()?,
         };
         let mut sampler = SystemSampler::new();
         let metrics = sampler.sample();
@@ -287,7 +288,11 @@ impl Aurora {
             folder_press: None,
             xdnd_source: None,
             dock_last_click: None,
-            icon_cache: HashMap::new(),
+            atoms: Default::default(),
+            client_props: Default::default(),
+            touch_pan: None,
+            switcher_until: None,
+            wallpaper_previews_rx: None,
             last_clock_label: format_clock(false),
             clock_show_date: false,
             last_tick: Instant::now(),
@@ -445,8 +450,11 @@ impl Aurora {
                 || self.pending_titlebar.is_some()
                 || self.settings.input.dragging.is_some()
                 || self.settings.auto_power_saver_slider_dragging
+                || self.settings.sleep_slider_dragging
+                || self.touch_pan.is_some()
                 || self.drag.is_some()
                 || self.ui_resize.is_some()
+                || self.switcher_until.is_some()
                 || self.pending_screenshot_button.is_some();
             let now = Instant::now();
             let pointer = if needs_pointer_poll && now >= next_pointer_poll {
@@ -460,6 +468,8 @@ impl Aurora {
                     NON_COMPOSITED_MOVE_INTERVAL
                 } else if self.drag.is_some() {
                     COMPOSITED_MOVE_INTERVAL
+                } else if self.touch_pan.is_some() || self.settings.sleep_slider_dragging {
+                    Duration::from_millis(16)
                 } else {
                     Duration::from_millis(50)
                 };
@@ -524,6 +534,21 @@ impl Aurora {
                         self.set_input_from_slider(i32::from(pointer.root_x) - i32::from(settings_x))?;
                     } else { self.finish_input_drag(pointer.root_x)?; }
                     handled_event = true;
+                }
+            }
+            if let Some(pointer) = pointer.as_ref() {
+                let mask = u16::from(pointer.mask);
+                let down = mask & u16::from(KeyButMask::BUTTON1) != 0;
+                if self.settings.sleep_slider_dragging {
+                    self.update_sleep_slider(pointer.root_x, down)?;
+                    handled_event = true;
+                }
+                if self.touch_pan.is_some() {
+                    self.update_touch_pan(pointer.root_y, down)?;
+                    handled_event = true;
+                }
+                if self.switcher_until.is_some() {
+                    handled_event |= self.poll_app_switcher(mask & u16::from(KeyButMask::MOD1) != 0)?;
                 }
             }
             if self.settings.auto_power_saver_slider_dragging {
@@ -621,6 +646,7 @@ impl Aurora {
             {
                 self.conn.flush()?;
             }
+            if self.poll_wallpaper_previews()? { handled_event = true; }
             if self.poll_settings_data()? {
                 handled_event = true;
             }
@@ -644,6 +670,8 @@ impl Aurora {
                 || self.pending_titlebar.is_some()
                 || self.settings.input.dragging.is_some()
                 || self.settings.auto_power_saver_slider_dragging
+                || self.settings.sleep_slider_dragging
+                || self.touch_pan.is_some()
                 || self.pending_screenshot_button.is_some();
 
             if !interactive && self.last_tick.elapsed() >= IDLE_CHECK_INTERVAL {
@@ -674,6 +702,7 @@ impl Aurora {
                     idle_changed = true;
                 }
                 self.update_power_saver_controller();
+                self.sleep_after_long_idle();
                 if self.settings.auto_power_saver_enabled
                     && self.settings.auto_power_saver_minutes > 0
                 {
@@ -686,6 +715,10 @@ impl Aurora {
                         // activity through the shared not-idle marker.
                         self.mark_current_display_activity()?;
                     }
+                } else if power_saver_controller_pid(POWER_SAVER_CONTROLLER_LOCK).is_some() {
+                    // Settings are per display, the power profile is not:
+                    // working here must keep another display's saver off.
+                    self.mark_current_display_activity()?;
                 }
 
                 let status = read_topbar_status();
@@ -780,6 +813,8 @@ impl Aurora {
             || self.pending_client_drag.is_some()
             || self.pending_titlebar.is_some()
             || self.settings.auto_power_saver_slider_dragging
+            || self.settings.sleep_slider_dragging
+            || self.touch_pan.is_some()
             || self.pending_screenshot_button.is_some();
         let mut timeout = if handled_event {
             if interactive {
@@ -852,7 +887,7 @@ impl Aurora {
                 (self.last_media_tick + Duration::from_millis(250)).saturating_duration_since(now),
             );
         }
-        if self.settings_data_pending != 0 || self.brightness_writes.busy() || self.audio_queue.busy() {
+        if self.wallpaper_previews_rx.is_some() || self.settings_data_pending != 0 || self.brightness_writes.busy() || self.audio_queue.busy() {
             // Background settings loaders are running; wake soon so their
             // results are applied as they arrive.
             timeout = timeout.min(Duration::from_millis(60));

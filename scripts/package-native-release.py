@@ -80,6 +80,9 @@ def main():
         (stage / name).chmod(0o755)
     for name in ['assets', 'portal']:
         shutil.copytree(REPO / name, stage / name)
+    (stage / 'fonts').mkdir(mode=0o755)
+    for path in sorted((REPO / 'fonts').glob('NotoSansJP-*')):
+        shutil.copy2(path, stage / 'fonts' / path.name)
     for name in ['install.sh', 'PICKER_PROTOCOL.md']:
         shutil.copy2(REPO / name, stage / name)
     (stage / 'install.sh').chmod(0o755)
@@ -105,7 +108,7 @@ def main():
                 verification=receipts)
     (stage / 'BUILD_INFO.json').write_text(json.dumps(info, indent=2) + '\n')
     libraries = ', '.join(sorted({lib for item in audited for lib in item['needed_libraries']}))
-    runtime = ('This is the exact native build for the verified Ruby host. GNU ELF notes record Linux ABI 6.1.0; no ISA-needed property is declared. It is not advertised as compatible with older glibc systems.'
+    runtime = (f'This native build needs glibc {minimum} or newer.'
                if args.arch == 'x86_64' else
                'This AArch64 build was cross-compiled with cargo-zigbuild against glibc 2.30. ELF architecture, loader and symbol requirements were checked; this release task did not install it on an ARM64 device.')
     (stage / 'README.md').write_text(f'''# Aurora WM v{version} — Linux {args.arch}
@@ -121,8 +124,7 @@ def main():
 
 Aurora Files uses the system `ffmpeg` and `ffprobe` programs for embedded
 video. Install FFmpeg for this architecture with the desired media codecs,
-the fps and scale filters, and rawvideo output. FFmpeg 8.1.2 was tested
-directly. An available PulseAudio-compatible server or ALSA device enables
+the fps and scale filters, and rawvideo output. An available PulseAudio-compatible server or ALSA device enables
 audio when FFmpeg includes that output. If neither sink works, Files displays
 an audio status and continues showing video. File browsing and image viewing
 can run independently of FFmpeg. The viewer's menu includes **Open in external

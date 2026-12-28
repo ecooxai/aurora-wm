@@ -126,6 +126,8 @@ impl RecordingState {
     }
 }
 
+const MIN_RECORDER_RUN: Duration = Duration::from_secs(4);
+
 pub(crate) struct RecordingProcess {
     child: Option<Child>,
     path: PathBuf,
@@ -142,6 +144,15 @@ impl RecordingProcess {
         self.stopped_elapsed
             .unwrap_or_else(|| self.started.elapsed())
             .min(self.duration_limit)
+    }
+
+    /// Ends the recording, but lets FFmpeg run for `MIN_RECORDER_RUN` first:
+    /// starting the encoder and audio takes seconds, and a file ended before
+    /// that holds nothing. Called again until the recorder has been told.
+    fn stop_when_ready(&mut self) {
+        if self.started.elapsed() >= MIN_RECORDER_RUN {
+            self.stop();
+        }
     }
 
     fn stop(&mut self) {
@@ -518,6 +529,10 @@ fn recorder_command(plan: &RecordingPlan, display: &str, width: u16, height: u16
             .args([
                 "-f",
                 "pulse",
+                // 20 ms of audio at a time. The server's default holds back
+                // seconds, and a short recording would end without any.
+                "-fragment_size",
+                "3840",
                 "-sample_rate",
                 "48000",
                 "-channels",
@@ -724,7 +739,7 @@ impl Aurora {
                 drop(plan);
             }
             Some(RecordingState::Running(mut process)) => {
-                process.stop();
+                process.stop_when_ready();
                 self.recording = Some(RecordingState::Stopping {
                     process,
                     requested: Instant::now(),
@@ -857,7 +872,8 @@ impl Aurora {
                     self.finish_recording(process, status, true)
                 }
                 Ok(None) => {
-                    if !interrupted && requested.elapsed() >= Duration::from_secs(4) {
+                    process.stop_when_ready();
+                    if !interrupted && requested.elapsed() >= MIN_RECORDER_RUN + Duration::from_secs(4) {
                         process.interrupt();
                         interrupted = true;
                     }

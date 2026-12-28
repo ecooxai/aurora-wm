@@ -177,9 +177,9 @@ impl Aurora {
             next -= TOPBAR_ICON_SPACING;
             x
         };
+        let display_x = place(shown.display);
         let network_x = place(shown.wifi);
         let audio_x = place(shown.audio);
-        let display_x = place(shown.display);
         // Fixed square: starting a recording recolours it and shows the
         // timer inside, so the neighbouring icons never move. A running
         // recording keeps its icon so it can always be stopped.
@@ -295,22 +295,22 @@ impl Aurora {
             crate::touch_keyboard::draw_keyboard_icon(&mut c, controls.keyboard_x, 20, self.osk.visible);
         }
         if topbar_icon_shown(controls.clipboard_x) {
-            draw_clipboard_icon(&mut c, controls.clipboard_x, 20, MINT_LIGHT);
+            draw_topbar_clipboard_icon(&mut c, controls.clipboard_x, 20);
         }
         if topbar_icon_shown(controls.screenshot_x) {
-            draw_screenshot_icon(&mut c, controls.screenshot_x, 20, MINT_LIGHT);
+            draw_topbar_screenshot_icon(&mut c, controls.screenshot_x, 20);
         }
         if topbar_icon_shown(controls.recording_x) {
             self.draw_topbar_recording_icon(&mut c, &controls);
         }
         if topbar_icon_shown(controls.display_x) {
-            draw_sidebar_display_icon(&mut c, controls.display_x, 20, MINT_LIGHT);
+            draw_topbar_display_icon(&mut c, controls.display_x, 20);
         }
         if topbar_icon_shown(controls.audio_x) {
-            draw_sidebar_audio_icon(&mut c, controls.audio_x, 20, MINT_LIGHT);
+            draw_topbar_audio_icon(&mut c, controls.audio_x, 20);
         }
         if topbar_icon_shown(controls.network_x) {
-            draw_sidebar_network_icon(&mut c, controls.network_x, 20, MINT_LIGHT);
+            draw_topbar_wifi_icon(&mut c, controls.network_x, 20);
         }
         if self.settings_visible && self.settings.tab == SettingsTab::Power {
             c.draw_round_rect(
@@ -626,10 +626,7 @@ impl Aurora {
             if slot == limit && windows.len() > limit {
                 for offset in [9,16,23] { c.draw_circle(x + offset, 20, 2, MINT_LIGHT); }
             } else if let Some(window) = client {
-                if !self.paint_window_icon(c, window, x + 4, 8, 24) {
-                    draw_client_task_icon(c, &self.bold, x + 16, 20,
-                        self.clients.get(&window).is_some_and(|info| info.mapped), &self.window_title(window));
-                }
+                self.paint_task_icon(c, window, x + 4, 8, 24, active);
             }
         }
     }
@@ -712,31 +709,10 @@ impl Aurora {
                 .copied()
             {
                 let active = self.active_client == Some(client.window);
-                c.draw_round_rect(
-                    icon_x,
-                    icon_y,
-                    44,
-                    44,
-                    12,
-                    if active {
-                        Color::rgb(255, 255, 255)
-                    } else {
-                        Color::rgba(27, 38, 49, 245)
-                    },
-                );
-                let title = self.window_title(client.window);
-                if !self.paint_window_icon(&mut c, client.window, icon_x + 8, icon_y + 8, 28)
-                    && !self.paint_desktop_icon(&mut c, client.window, icon_x + 8, icon_y + 8, 28)
-                {
-                    draw_client_task_icon(
-                        &mut c,
-                        &self.bold,
-                        icon_x + 22,
-                        icon_y + 22,
-                        client.mapped,
-                        &title,
-                    );
+                if active {
+                    c.draw_round_rect(icon_x, icon_y, 44, 44, 12, Color::rgb(255, 255, 255));
                 }
+                self.paint_task_icon(&mut c, client.window, icon_x + 8, icon_y + 8, 28, active);
             }
         }
 
@@ -767,7 +743,7 @@ impl Aurora {
 
     pub(crate) fn redraw_settings(&mut self) -> AnyResult<()> {
         if self.settings.tab == SettingsTab::Wallpaper {
-            self.ensure_wallpaper_previews();
+            self.request_wallpaper_previews();
         }
         let (x, y, w, h) = self.settings_geometry();
         let mut c = Canvas::from_wallpaper_crop(
@@ -1253,7 +1229,8 @@ impl Aurora {
                 c.draw_round_rect(14, y, row_w, row_h, 9, Color::rgba(255, 255, 255, 120));
                 let cy = y + row_h / 2;
                 if app.action == AppAction::Recorder && self.recording.as_ref().is_some_and(|s| s.is_recording()) {
-                    draw_record_icon(&mut c, 34, cy, RED_LIGHT);
+                    draw_video_frame(&mut c, 34, cy, 26, 20, RECORD_GREEN);
+                    draw_pause_mark(&mut c, 34, cy, 10, Color::rgb(255, 255, 255));
                 } else {
                     draw_launcher_icon(&mut c, app.action, 34, cy);
                 }

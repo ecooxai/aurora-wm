@@ -26,7 +26,7 @@ impl Aurora {
                 control(&mut rows, "Display settings", "Refresh rate", self.display_modes.get(s.selected_mode).map(|m| m.label()).unwrap_or_default(), 354);
                 control(&mut rows, "Display settings", "Compositor", on(s.compositor_enabled), 354);
                 control(&mut rows, "Display settings", "Brightness", format!("{}%", s.brightness_percent), 89);
-                control(&mut rows, "Display settings", "Sleep after", format!("{} seconds", s.sleep_after_secs), 412);
+                control(&mut rows, "Display settings", "Sleep after", if s.sleep_after_secs == 0 { "never".into() } else { format!("{} minutes", s.sleep_after_secs / 60) }, 412);
                 for mode in &self.display_modes {
                     let id = format!("{}/{}", mode.output.as_deref().unwrap_or_default(), mode.randr_id);
                     rows.push(Entry::new("Resolution modes", id, mode.label(), "Resolution · refresh rate", String::new(), vec![], RowAction::Reveal(175)));
@@ -40,7 +40,7 @@ impl Aurora {
             }
             SettingsTab::Wallpaper => {
                 for (i, asset) in WALLPAPERS.iter().enumerate() {
-                    control(&mut rows, "Wallpapers", asset.name, if self.wallpaper_index == i { "Current wallpaper" } else { "Wallpaper" }, 131 + i as i32 * 116);
+                    control(&mut rows, "Wallpapers", asset.name, if self.wallpaper_index == i { "Current wallpaper" } else { "Wallpaper" }, 131);
                 }
             }
             SettingsTab::Audio => {

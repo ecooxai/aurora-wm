@@ -868,6 +868,18 @@ impl Aurora {
         Ok(changed)
     }
 
+    pub(crate) fn scroll_app_menu(&mut self, steps: i32) -> AnyResult<()> {
+        let rows = app_catalog_rows(&self.app_menu_query, &self.app_menu_expanded_categories);
+        let visible = ((i32::from(self.app_menu_geometry().3) - 100) / 30).max(1) as usize;
+        let max_scroll = rows.len().saturating_sub(visible);
+        let scroll = self.app_menu_scroll.saturating_add_signed(steps as isize).min(max_scroll);
+        if scroll != self.app_menu_scroll {
+            self.app_menu_scroll = scroll;
+            self.redraw_app_menu()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn handle_app_menu_click(&mut self, button: u8, x: i32, y: i32) -> AnyResult<()> {
         let (_, _, _w, h) = self.app_menu_geometry();
         if self.handle_app_menu_power_click(button, x, y)? {
@@ -879,20 +891,7 @@ impl Aurora {
             return Ok(());
         }
         if self.app_menu_more && (button == 4 || button == 5) {
-            let rows = app_catalog_rows(
-                &self.app_menu_query,
-                &self.app_menu_expanded_categories,
-            );
-            let visible = ((i32::from(h) - 100) / 30).max(1) as usize;
-            let max_scroll = rows.len().saturating_sub(visible);
-            let previous_scroll = self.app_menu_scroll;
-            if button == 4 {
-                self.app_menu_scroll = self.app_menu_scroll.saturating_sub(3);
-            } else {
-                self.app_menu_scroll = (self.app_menu_scroll + 3).min(max_scroll);
-            }
-            if self.app_menu_scroll != previous_scroll { self.redraw_app_menu()?; }
-            return Ok(());
+            return self.scroll_app_menu(if button == 4 { -3 } else { 3 });
         }
         if self.app_menu_more && x >= 264 && button == 1 && y >= 88 {
             let rows = app_catalog_rows(

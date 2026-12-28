@@ -1119,6 +1119,19 @@ impl Aurora {
             self.visual,
             &tooltip_aux,
         )?;
+        self.conn.create_window(
+            self.depth,
+            self.ui.app_switcher,
+            self.root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            self.visual,
+            &tooltip_aux,
+        )?;
         Ok(())
     }
 

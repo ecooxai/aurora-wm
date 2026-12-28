@@ -493,6 +493,9 @@ impl Aurora {
             (geom.x, geom.y.max(TOPBAR_HEIGHT as i16), geom.width, geom.height)
         } else if is_ffplay {
             self.ffplay_geometry()
+        } else if was_mapped {
+            // Already open, as after a restart: keep its size and place.
+            adopted_geometry((geom.x, geom.y, geom.width, geom.height), title_h, self.screen_width, self.screen_height)
         } else {
             let width = geom.width.min(max_w);
             let height = geom.height.min(max_h);
@@ -557,7 +560,10 @@ impl Aurora {
         self.conn.change_window_attributes(
             window,
             &ChangeWindowAttributesAux::new().event_mask(
-                EventMask::STRUCTURE_NOTIFY | EventMask::BUTTON_MOTION | EventMask::BUTTON_RELEASE,
+                EventMask::STRUCTURE_NOTIFY
+                    | EventMask::PROPERTY_CHANGE
+                    | EventMask::BUTTON_MOTION
+                    | EventMask::BUTTON_RELEASE,
             ),
         )?;
         self.conn.change_save_set(SetMode::INSERT, window)?;
@@ -617,6 +623,7 @@ impl Aurora {
         let Some(info) = self.clients.remove(&client) else {
             return Ok(());
         };
+        self.client_props.borrow_mut().remove(&client);
         let _ = self.conn.change_save_set(SetMode::DELETE, info.window);
         let _ = self
             .conn
@@ -964,7 +971,44 @@ impl Aurora {
         Ok(true)
     }
 
+    /// Reads a client property once; PropertyNotify drops the stored copy.
+    /// Other windows are always read from the server.
+    fn cached_prop(
+        &self,
+        window: Window,
+        slot: fn(&mut ClientProps) -> &mut Option<String>,
+        read: impl FnOnce() -> String,
+    ) -> String {
+        if !self.clients.contains_key(&window) {
+            return read();
+        }
+        if let Some(value) = slot(self.client_props.borrow_mut().entry(window).or_default()) {
+            return value.clone();
+        }
+        let value = read();
+        *slot(self.client_props.borrow_mut().entry(window).or_default()) = Some(value.clone());
+        value
+    }
+
     pub(crate) fn window_title(&self, window: Window) -> String {
+        self.cached_prop(window, |props| &mut props.title, || self.read_window_title(window))
+    }
+
+    pub(crate) fn window_class(&self, window: Window) -> String {
+        self.cached_prop(window, |props| &mut props.class, || self.read_window_class(window))
+    }
+
+    fn read_window_title(&self, window: Window) -> String {
+        if let (Ok(name), Ok(utf8)) = (self.atom(b"_NET_WM_NAME"), self.atom(b"UTF8_STRING")) {
+            let reply = self.conn.get_property(false, window, name, utf8, 0, 96);
+            if let Some(reply) = reply.ok().and_then(|cookie| cookie.reply().ok()) {
+                let title = String::from_utf8_lossy(&reply.value);
+                let title = title.trim_end_matches('\u{fffd}').trim();
+                if !title.is_empty() {
+                    return title.to_string();
+                }
+            }
+        }
         let Ok(cookie) =
             self.conn
                 .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 96)
@@ -982,7 +1026,7 @@ impl Aurora {
         }
     }
 
-    pub(crate) fn window_class(&self, window: Window) -> String {
+    fn read_window_class(&self, window: Window) -> String {
         let Ok(cookie) =
             self.conn
                 .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 128)
@@ -995,4 +1039,37 @@ impl Aurora {
         String::from_utf8_lossy(&reply.value).to_ascii_lowercase()
     }
 
+}
+
+/// Frame position and client size for a window that was open before the WM
+/// started. `geom` is the client itself, so the frame begins a title bar higher.
+fn adopted_geometry(
+    geom: (i16, i16, u16, u16),
+    title_h: u16,
+    screen_width: u16,
+    screen_height: u16,
+) -> (i16, i16, u16, u16) {
+    let (x, y, width, height) = geom;
+    (
+        x,
+        y.saturating_sub(title_h as i16).max(TOPBAR_HEIGHT as i16),
+        width.min(screen_width),
+        height.min(screen_height.saturating_sub(TOPBAR_HEIGHT + title_h).max(120)),
+    )
+}
+
+#[cfg(test)]
+mod adopted_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn restart_keeps_open_windows_where_they_were() {
+        assert_eq!(adopted_geometry((97, 97, 1000, 750), 34, 1200, 900), (97, 63, 1000, 750));
+        assert_eq!(adopted_geometry((-20, 131, 600, 500), 34, 1200, 900), (-20, 97, 600, 500));
+    }
+
+    #[test]
+    fn restart_keeps_the_title_bar_reachable() {
+        assert_eq!(adopted_geometry((0, 0, 1200, 900), 34, 1200, 900), (0, 40, 1200, 826));
+    }
 }

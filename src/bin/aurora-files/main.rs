@@ -28,7 +28,9 @@ mod x11_selection;
 mod terminal_clipboard;
 mod terminal_input;
 mod terminal_ui;
-use terminal_clipboard::ClipboardAction;
+mod touch_scroll;
+mod text_edit;
+use terminal_clipboard::{ClipboardAction, ClipboardTask, Completion};
 use terminal_ui::{
     PendingCopy, ScreenId, ShellTab, TerminalClipboard, TerminalGrid, TerminalSelection,
     system_cjk_font, term_cjk,
@@ -51,7 +53,8 @@ use places::{Place, places, open_place, set_visible};
 use terminal_input::{Modifiers, key_bytes, mouse_bytes};
 use imgwin::{ImgState, IMG_TOP_BAR};
 use rusttype::Font;
-use term::{Tab, TERM_BG};
+use text_edit::{Request, TextView};
+use term::{CursorShape, Tab, TERM_BG};
 use viewer::*;
 use x11rb::connection::Connection;
 use x11rb::image::{BitsPerPixel, Image, ImageOrder, ScanlinePad};
@@ -60,6 +63,9 @@ use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
+
+#[path = "../../japanese.rs"]
+mod japanese;
 
 const FONT_REGULAR: &[u8] = include_bytes!("../../../fonts/NotoSans-Regular.ttf");
 const FONT_BOLD: &[u8] = include_bytes!("../../../fonts/NotoSans-Bold.ttf");
@@ -72,7 +78,9 @@ const DIVIDER_H: i32 = 8;
 const TAB_BAR_H: i32 = 30;
 const ROW_H: i32 = 34;
 const CELL_W: i32 = 8;
-const CELL_H: i32 = 17;
+const CELL_H: i32 = 18;
+/// Line height of the terminal font; its letters then fill `CELL_W`.
+const TERM_FONT_SIZE: f32 = 18.0;
 const TERMINAL_COPY_DELAY: Duration = Duration::from_secs(2);
 /// Maximum number of folder tabs; opening more replaces the last one.
 const MAX_FOLDER_TABS: usize = 20;
@@ -80,10 +88,12 @@ const TERMINAL_NOTICE_DURATION: Duration = Duration::from_secs(3);
 /// How often the current folder is re-scanned for new/removed entries.
 const DIR_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 /// Height of the toolbar at the top of the text view/editor window.
+/// Narrower text windows leave undo, redo and find to the keyboard.
+const TXT_TOOLS_MIN_W: i32 = 440;
 const TXT_TOP_BAR: i32 = 40;
 /// Line height of the text view/editor window.
-const TXT_LINE_H: i32 = 18;
-const TEXT_FONT_SIZE: f32 = 13.0;
+
+
 
 /// Options in the image window's top-right dropdown menu.
 const IMG_MENU_ITEMS: [&str; 8] = [
@@ -274,7 +284,6 @@ struct TxtWin {
     height: u16,
     maximized: bool,
     compact: bool,
-    selecting: bool,
     text: TextView,
     dirty: bool,
 }
@@ -349,6 +358,14 @@ struct App {
     terminal_sync_suppress_until: Instant,
     terminal_selection: Option<TerminalSelection>,
     terminal_selecting: bool,
+    terminal_select_pointer: (i32, i32),
+    terminal_autoscroll_at: Instant,
+    terminal_last_click: Option<terminal_ui::LastClick>,
+    terminal_bell_at: Instant,
+    window_focused: bool,
+    finger: touch_scroll::Finger,
+    /// Clipboard text on its way to the editor of a file.
+    text_paste: Option<(ClipboardTask, PathBuf)>,
     pending_copy: Option<PendingCopy>,
     terminal_clipboard: Option<TerminalClipboard>,
     next_shell_id: u64,
@@ -437,49 +454,14 @@ mod media_geometry_tests {
     }
 }
 
-fn text_prefix_width(font: &Font<'static>, line: &str, col: usize) -> i32 {
-    let prefix: String = line.chars().take(col).collect();
-    measure_text(font, &prefix, TEXT_FONT_SIZE)
-}
-
-/// Return the character boundary nearest to a click position in rendered text.
-fn text_column_at_x(font: &Font<'static>, line: &str, x: i32) -> usize {
-    if x <= 0 {
-        return 0;
-    }
-    let mut prefix = String::new();
-    let mut previous = 0;
-    for (col, ch) in line.chars().enumerate() {
-        prefix.push(ch);
-        let next = measure_text(font, &prefix, TEXT_FONT_SIZE);
-        if x < previous + (next - previous) / 2 {
-            return col;
-        }
-        previous = next;
-    }
-    line.chars().count()
-}
-
-fn text_selection_columns(
-    selection: TextSelection,
-    line: usize,
-    char_count: usize,
-) -> Option<(usize, usize)> {
-    let (start, end) = if selection.start <= selection.end {
-        (selection.start, selection.end)
-    } else {
-        (selection.end, selection.start)
-    };
-    if start == end || line < start.0 || line > end.0 {
-        return None;
-    }
-    let first = if line == start.0 { start.1.min(char_count) } else { 0 };
-    let last = if line == end.0 { end.1.min(char_count) } else { char_count };
-    (last > first).then_some((first, last))
-}
-
 fn copy_text_to_system_clipboard(text: &str) -> bool {
     x11_selection::own("CLIPBOARD", x11_selection::text_offer(text))
+}
+
+/// Offer selected text for middle-click pasting, off the event loop.
+fn own_primary(text: &str) {
+    let offer = x11_selection::text_offer(text);
+    std::thread::spawn(move || x11_selection::own("PRIMARY", offer));
 }
 
 /// Copy an image file to the system clipboard under its own MIME type, so it can be
@@ -793,6 +775,13 @@ fn run(args: &[String]) -> AnyResult<()> {
         terminal_sync_suppress_until: Instant::now(),
         terminal_selection: None,
         terminal_selecting: false,
+        terminal_select_pointer: (0, 0),
+        terminal_autoscroll_at: Instant::now(),
+        terminal_last_click: None,
+        terminal_bell_at: Instant::now(),
+        window_focused: true,
+        finger: touch_scroll::Finger::default(),
+        text_paste: None,
         pending_copy: None,
         terminal_clipboard: None,
         next_shell_id: 0,
@@ -1542,6 +1531,7 @@ impl App {
 
     /// Open or replace an image while preserving the existing viewer surface.
     fn open_image_window(&mut self, path: &Path, compact: bool) {
+        if !self.text_window_may_close() { return; }
         let Ok((x, y, w, h)) = self.view_window_geometry(compact) else {
             self.status = "Could not position image window".into();
             return;
@@ -1552,6 +1542,7 @@ impl App {
         if let Some(win) = self.img_win.as_mut() {
             if win.state.path == path {
                 win.state.user_zoomed = false;
+                win.state.fitted = false;
                 win.state.zoom_feedback.clear();
                 win.state.gesture.clear();
                 win.state.resize(pixels);
@@ -2040,6 +2031,9 @@ impl App {
 
     /// Open or replace text while preserving the existing viewer surface.
     fn open_text_window(&mut self, text: TextView, compact: bool) {
+        if self.txt_win.as_ref().is_some_and(|win| win.text.path != text.path) && !self.text_window_may_close() {
+            return;
+        }
         let Ok((x, y, w, h)) = self.view_window_geometry(compact) else {
             self.status = "Could not position text window".into();
             return;
@@ -2050,7 +2044,6 @@ impl App {
             }
             win.maximized = false;
             win.compact = compact;
-            win.selecting = false;
             win.width = w;
             win.height = h;
             win.dirty = true;
@@ -2070,8 +2063,6 @@ impl App {
             return;
         }
         if let Some(old) = self.img_win.take() {
-            use x11rb::protocol::xinput::{self, ConnectionExt as _};
-            let _ = self.conn.xinput_xi_select_events(old.window,&[xinput::EventMask { deviceid: 1, mask: Vec::new() }]);
             let _ = self.conn.change_property8(
                 PropMode::REPLACE,
                 old.window,
@@ -2094,7 +2085,6 @@ impl App {
                 height: h,
                 maximized: false,
                 compact,
-                selecting: false,
                 text,
                 dirty: true,
             });
@@ -2171,6 +2161,7 @@ impl App {
         self.conn
             .create_gc(gc, window, &CreateGCAux::new().graphics_exposures(0))?;
         media_controls::viewer_hint(&*self.conn,window)?;
+        media_controls::select_touch(&*self.conn, window);
         self.conn.map_window(window)?;
         self.conn.flush()?;
         Ok(TxtWin {
@@ -2180,7 +2171,6 @@ impl App {
             height: h,
             maximized: false,
             compact,
-            selecting: false,
             text,
             dirty: true,
         })
@@ -2236,160 +2226,120 @@ impl App {
         Ok(())
     }
 
-    /// Number of text lines visible in the text window.
-    fn txt_visible_lines(height: u16) -> usize {
-        ((i32::from(height) - TXT_TOP_BAR - 16) / TXT_LINE_H).max(1) as usize
+    /// Whether the text window can go; if not it comes up asking.
+    fn text_window_may_close(&mut self) -> bool {
+        let Some(win) = self.txt_win.as_mut() else { return true; };
+        if win.text.may_close() { return true; }
+        win.dirty = true;
+        let window = win.window;
+        self.present_viewer_on_current_workspace(window, false);
+        self.status = "Save or discard the open text first".into();
+        false
     }
 
-    fn on_txt_click(&mut self, x: i32, y: i32, button: u8) {
-        let Some((w, editable)) = self
-            .txt_win
-            .as_ref()
-            .map(|win| (i32::from(win.width), win.text.editable))
-        else {
-            return;
+    fn txt_rect(win: &TxtWin) -> text_edit::Rect {
+        (0, TXT_TOP_BAR, i32::from(win.width), i32::from(win.height) - TXT_TOP_BAR)
+    }
+
+    /// Undo, redo and find buttons, left of Save when the window has room.
+    fn txt_tools(width: i32) -> [(i32, &'static str); 3] {
+        let x = width - 134;
+        [(x - 150, "Undo"), (x - 100, "Redo"), (x - 50, "Find")]
+    }
+
+    /// Carry out what an editor asked for; `window` is false for the viewer
+    /// inside the main window.
+    fn text_request(&mut self, request: Request, window: bool) {
+        let path = if window { self.txt_win.as_ref().map(|win| win.text.path.clone()) } else {
+            match &self.viewer { Some(Viewer::Text(text)) => Some(text.path.clone()), _ => None }
         };
-        // Toolbar buttons: [Save] [max] [close] at the top right.
-        if y < TXT_TOP_BAR {
-            if button != 1 {
-                return;
+        match request {
+            Request::None => {}
+            Request::Close if window => self.close_text_window(),
+            Request::Close => self.viewer_close(),
+            Request::Copy(text) => {
+                let status = if copy_text_to_system_clipboard(&text) { "Copied" } else { "Copy failed" };
+                if let Some(view) = self.text_view(window) { view.status = status.into(); }
             }
-            if x >= w - 36 && x < w - 8 {
-                self.close_text_window();
-            } else if x >= w - 70 && x < w - 42 {
-                let _ = self.toggle_txt_maximize();
-            } else if x >= w - 128 && x < w - 76 && editable {
-                if let Some(win) = self.txt_win.as_mut() {
-                    win.text.save();
-                    win.dirty = true;
+            Request::Paste | Request::PastePrimary => {
+                let action = if request == Request::Paste { ClipboardAction::Paste } else { ClipboardAction::PastePrimary };
+                if let (Ok(task), Some(path)) = (ClipboardTask::start(action), path) {
+                    self.text_paste = Some((task, path));
                 }
             }
-            return;
         }
-        let Some(win) = self.txt_win.as_mut() else {
-            return;
-        };
-        match button {
-            4 => win.text.scroll = win.text.scroll.saturating_sub(3),
-            5 => {
-                win.text.scroll =
-                    (win.text.scroll + 3).min(win.text.lines.len().saturating_sub(4));
+    }
+
+    fn text_view(&mut self, window: bool) -> Option<&mut TextView> {
+        if window { return self.txt_win.as_mut().map(|win| &mut win.text); }
+        match self.viewer.as_mut() { Some(Viewer::Text(text)) => Some(text), _ => None }
+    }
+
+    /// Deliver a finished paste. Returns whether the main window changed.
+    fn poll_text_paste(&mut self) -> bool {
+        let Some(result) = self.text_paste.as_ref().and_then(|(task, _)| task.poll()) else { return false; };
+        let Some((_, path)) = self.text_paste.take() else { return false; };
+        let rect = self.content_rect();
+        let window = self.txt_win.as_ref().is_some_and(|win| win.text.path == path);
+        let rect = self.txt_win.as_ref().filter(|_| window).map_or(rect, Self::txt_rect);
+        if let Some(view) = self.text_view(window).filter(|view| view.path == path) {
+            match result {
+                Ok(Completion::Paste(text)) => { view.insert_text(&text); view.show_cursor(rect); }
+                Ok(Completion::Copied) => {}
+                Err(error) => view.status = error.into(),
             }
-            1 => {
-                // Place the cursor under the pointer.
-                let line = (win.text.scroll as i32 + (y - TXT_TOP_BAR - 8) / TXT_LINE_H)
-                    .max(0) as usize;
-                if line < win.text.lines.len() {
-                    let col = text_column_at_x(&self.mono, &win.text.lines[line], x - 14);
-                    win.text.cursor = (line, col);
-                    win.text.selection = Some(TextSelection {
-                        start: (line, col),
-                        end: (line, col),
-                    });
-                    win.selecting = true;
-                }
-            }
-            _ => {}
         }
+        if let Some(win) = self.txt_win.as_mut().filter(|_| window) { win.dirty = true; }
+        !window
+    }
+
+    fn on_txt_click(&mut self, x: i32, y: i32, button: u8, shift: bool) {
+        let Some(win) = self.txt_win.as_mut() else { return; };
+        let w = i32::from(win.width);
+        let rect = Self::txt_rect(win);
         win.dirty = true;
+        if y < TXT_TOP_BAR {
+            if button != 1 { return; }
+            if (w - 36..w - 8).contains(&x) {
+                if self.text_window_may_close() { self.close_text_window(); }
+            } else if (w - 70..w - 42).contains(&x) {
+                let _ = self.toggle_txt_maximize();
+            } else if (w - 128..w - 76).contains(&x) && win.text.editable {
+                win.text.save();
+            } else if w >= TXT_TOOLS_MIN_W {
+                match Self::txt_tools(w).iter().position(|(left, _)| (*left..left + 46).contains(&x)) {
+                    Some(0) => win.text.undo(),
+                    Some(1) => win.text.redo(),
+                    Some(_) => win.text.open_bar(text_edit::Bar::Find),
+                    None => {}
+                }
+                win.text.show_cursor(rect);
+            }
+            return;
+        }
+        if matches!(button, 4 | 5) { return win.text.wheel(button == 5); }
+        let request = win.text.press(x, y, button, shift, rect, &self.mono);
+        self.text_request(request, true);
     }
 
     fn on_txt_motion(&mut self, x: i32, y: i32) {
-        let Some(win) = self.txt_win.as_mut() else {
-            return;
-        };
-        if !win.selecting || win.text.lines.is_empty() {
-            return;
-        }
-        let line = (win.text.scroll as i32 + (y - TXT_TOP_BAR - 8) / TXT_LINE_H)
-            .max(0) as usize;
-        let line = line.min(win.text.lines.len() - 1);
-        let col = text_column_at_x(&self.mono, &win.text.lines[line], x - 14);
-        if let Some(selection) = win.text.selection.as_mut() {
-            selection.end = (line, col);
-        }
-        win.text.cursor = (line, col);
-        win.dirty = true;
+        let Some(win) = self.txt_win.as_mut() else { return; };
+        let rect = Self::txt_rect(win);
+        win.dirty |= win.text.motion(x, y, rect, &self.mono);
     }
 
     fn on_txt_release(&mut self) {
-        let Some(win) = self.txt_win.as_mut() else {
-            return;
-        };
-        if !win.selecting {
-            return;
-        }
-        win.selecting = false;
-        if let Some(text) = win.text.selected_text().filter(|text| !text.is_empty()) {
-            win.text.status = if copy_text_to_system_clipboard(&text) {
-                "Selection copied".into()
-            } else {
-                "Copy failed".into()
-            };
-        }
-        win.dirty = true;
+        let Some(win) = self.txt_win.as_mut() else { return; };
+        if let Some(text) = win.text.release() { own_primary(&text); }
     }
 
     fn on_txt_key(&mut self, ev: KeyPressEvent) -> AnyResult<()> {
-        let mapping = self.conn.get_keyboard_mapping(ev.detail, 1)?.reply()?;
-        let state = u16::from(ev.state);
-        let shift = state & u16::from(KeyButMask::SHIFT) != 0;
-        let ctrl = state & u16::from(KeyButMask::CONTROL) != 0;
-        let column = usize::from(shift && mapping.keysyms_per_keycode > 1);
-        let keysym = mapping
-            .keysyms
-            .get(column)
-            .copied()
-            .filter(|&k| k != 0)
-            .or_else(|| mapping.keysyms.first().copied())
-            .unwrap_or(0);
-        let mut close = false;
-        if let Some(win) = self.txt_win.as_mut() {
-            let text = &mut win.text;
-            match keysym {
-                _ if ctrl && (keysym == 'c' as u32 || keysym == 'C' as u32) => {
-                    if let Some(selected) = text.selected_text().filter(|value| !value.is_empty()) {
-                        text.status = if copy_text_to_system_clipboard(&selected) {
-                            "Selection copied".into()
-                        } else {
-                            "Copy failed".into()
-                        };
-                    }
-                }
-                _ if ctrl && (keysym == 's' as u32 || keysym == 'S' as u32) => text.save(),
-                0xff0d => text.newline(),
-                0xff08 => text.backspace(),
-                0xff1b => close = true,
-                0xff51 => text.move_cursor(-1, 0),
-                0xff53 => text.move_cursor(1, 0),
-                0xff52 => text.move_cursor(0, -1),
-                0xff54 => text.move_cursor(0, 1),
-                0xff50 => text.cursor.1 = 0,
-                0xff57 => text.cursor.1 = text.lines[text.cursor.0].chars().count(),
-                0xff55 => text.scroll = text.scroll.saturating_sub(20),
-                0xff56 => {
-                    text.scroll = (text.scroll + 20).min(text.lines.len().saturating_sub(4));
-                }
-                0x20..=0x7e if !ctrl => {
-                    if let Some(ch) = char::from_u32(keysym) {
-                        text.insert_char(ch);
-                    }
-                }
-                _ => {}
-            }
-            // Keep the cursor on screen.
-            let visible = Self::txt_visible_lines(win.height);
-            let text = &mut win.text;
-            if text.cursor.0 < text.scroll {
-                text.scroll = text.cursor.0;
-            } else if text.cursor.0 >= text.scroll + visible {
-                text.scroll = text.cursor.0 + 1 - visible;
-            }
-            win.dirty = true;
-        }
-        if close {
-            self.close_text_window();
-        }
+        let (keysym, shift, ctrl) = self.decode_key(&ev)?;
+        let Some(win) = self.txt_win.as_mut() else { return Ok(()); };
+        let rect = Self::txt_rect(win);
+        win.dirty = true;
+        let request = win.text.key(keysym, shift, ctrl, rect);
+        self.text_request(request, true);
         Ok(())
     }
 
@@ -2398,49 +2348,11 @@ impl App {
             return Ok(());
         };
         let w = i32::from(win.width);
-        let h = i32::from(win.height);
         let mut c = Canvas::new(win.width, win.height, PAPER);
         let text = &win.text;
-        // Text content below the toolbar.
-        let visible = Self::txt_visible_lines(win.height);
-        let max_chars = ((w - 28) / 8).max(8) as usize;
-        for (row, line) in text.lines.iter().skip(text.scroll).take(visible).enumerate() {
-            let y = TXT_TOP_BAR + 8 + row as i32 * TXT_LINE_H;
-            let line_idx = text.scroll + row;
-            if let Some((first, last)) = text.selection.and_then(|selection| {
-                text_selection_columns(selection, line_idx, max_chars)
-            }) {
-                let first = first.min(max_chars);
-                let last = last.min(max_chars);
-                let x1 = 14 + text_prefix_width(&self.mono, line, first);
-                let x2 = 14 + text_prefix_width(&self.mono, line, last);
-                if last > first {
-                    c.draw_rect(
-                        x1,
-                        y - 2,
-                        (x2 - x1).max(2),
-                        17,
-                        Color::rgba(73, 156, 231, 105),
-                    );
-                }
-            }
-            if text.editable && line_idx == text.cursor.0 {
-                c.draw_rect(8, y - 2, w - 16, TXT_LINE_H, Color::rgba(116, 213, 198, 40));
-                if text.cursor.1 <= max_chars {
-                    let cursor_x = 14 + text_prefix_width(&self.mono, line, text.cursor.1);
-                    c.draw_rect(cursor_x, y - 2, 2, 17, MINT_DARK);
-                }
-            }
-            c.draw_text(
-                &self.mono,
-                &compact(line, max_chars),
-                14,
-                y,
-                TEXT_FONT_SIZE,
-                INK,
-            );
-        }
+        text.draw(&mut c, Self::txt_rect(win), &self.mono, &self.bold, true);
         // Toolbar
+        let tools = w >= TXT_TOOLS_MIN_W;
         c.draw_rect(0, 0, w, TXT_TOP_BAR, Color::rgb(236, 245, 250));
         c.draw_rect(0, TXT_TOP_BAR - 1, w, 1, Color::rgba(176, 198, 210, 120));
         let name = text
@@ -2457,12 +2369,19 @@ impl App {
         );
         c.draw_text(
             &self.bold,
-            &compact(&label, ((w - 150) / 7).max(8) as usize),
+            &compact(&label, ((w - if tools { 300 } else { 150 }) / 7).max(8) as usize),
             14,
             11,
             13.0,
             INK,
         );
+        if tools {
+            for (x, label) in Self::txt_tools(w) {
+                if !text.editable && label != "Find" { continue; }
+                c.draw_round_rect(x, 6, 46, 28, 9, CARD);
+                c.draw_text_center(&self.bold, label, x + 23, 13, 12.0, MINT_DARK);
+            }
+        }
         // Save button
         if text.editable {
             c.draw_round_rect(w - 128, 6, 52, 28, 9, Color::rgba(116, 213, 198, 150));
@@ -2478,12 +2397,6 @@ impl App {
         c.draw_round_rect(w - 36, 6, 28, 28, 14, Color::rgba(226, 92, 101, 220));
         c.draw_line(w - 27, 15, w - 17, 25, 2, Color::rgb(255, 255, 255));
         c.draw_line(w - 17, 15, w - 27, 25, 2, Color::rgb(255, 255, 255));
-        // Status chip at the bottom left.
-        if !text.status.is_empty() {
-            let chip_w = measure_text(&self.regular, &text.status, 11.0) + 22;
-            c.draw_round_rect(10, h - 34, chip_w, 24, 8, Color::rgba(250, 254, 255, 225));
-            c.draw_text(&self.regular, &text.status, 21, h - 30, 11.0, INK);
-        }
         let xi = Image::new(
             c.pw, c.ph, ScanlinePad::Pad32, self.depth, BitsPerPixel::B32,
             ImageOrder::LsbFirst, Cow::Borrowed(&c.data),
@@ -2569,6 +2482,9 @@ impl App {
         let mut background_cursor = 0;
         let mut last_background_poll = Instant::now();
         let mut last_label_check = Instant::now();
+        // Pointer events made from a tap or a held finger, handled next.
+        let mut from_touch = std::collections::VecDeque::new();
+        media_controls::select_touch(&*self.conn, self.window);
         loop {
             if self.picker_done { return Ok(()); }
             if self.startup_until.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -2583,12 +2499,23 @@ impl App {
             // Give PTYs a turn even during an uninterrupted stream of X events.
             let mut event_count = 0;
             while event_count < 64 {
-                let Some(raw) = self.conn.0.poll_for_event()? else { break; };
-                let event = self.files_event(raw);
+                let synthetic = from_touch.pop_front();
+                let is_synthetic = synthetic.is_some();
+                let event = match synthetic {
+                    Some(event) => event,
+                    None => {
+                        let Some(raw) = self.conn.0.poll_for_event()? else { break; };
+                        self.files_event(raw)
+                    }
+                };
                 event_count += 1;
                 let img_window = self.img_win.as_ref().map(|w| w.window);
                 let txt_window = self.txt_win.as_ref().map(|w| w.window);
                 if self.handle_viewer_move(&event)? || self.handle_video_event(&event)? || self.handle_image_touch(&event) { continue; }
+                if !is_synthetic && self.handle_touch(&event, &mut from_touch) {
+                    needs_draw = true;
+                    continue;
+                }
                 match event {
                     Event::Expose(ev) if ev.count == 0 => {
                         if Some(ev.window) == img_window {
@@ -2600,6 +2527,14 @@ impl App {
                                 win.dirty = true;
                             }
                         } else {
+                            needs_draw = true;
+                        }
+                    }
+                    Event::FocusIn(ev) | Event::FocusOut(ev) if ev.event == self.window => {
+                        // Grabs by the WM and focus under the pointer are not real changes.
+                        if matches!(ev.mode, NotifyMode::NORMAL | NotifyMode::WHILE_GRABBED)
+                            && ev.detail != NotifyDetail::POINTER {
+                            self.terminal_focus_changed(matches!(event, Event::FocusIn(_)));
                             needs_draw = true;
                         }
                     }
@@ -2648,6 +2583,7 @@ impl App {
                                 i32::from(ev.event_x),
                                 i32::from(ev.event_y),
                                 ev.detail,
+                                u16::from(ev.state) & u16::from(KeyButMask::SHIFT) != 0,
                             );
                         } else {
                             self.on_click(
@@ -2666,6 +2602,9 @@ impl App {
                     Event::ButtonRelease(ev) => {
                         if Some(ev.event) == txt_window {
                             self.on_txt_release();
+                        }
+                        if let Some(Viewer::Text(text)) = self.viewer.as_mut() {
+                            if let Some(text) = text.release() { own_primary(&text); }
                         }
                         let drag_started =
                             self.file_drag.as_ref().is_some_and(|drag| drag.started);
@@ -2723,6 +2662,10 @@ impl App {
                             ) {
                                 needs_draw = true;
                             }
+                            let rect = self.content_rect();
+                            if let Some(Viewer::Text(text)) = self.viewer.as_mut() {
+                                needs_draw |= text.motion(i32::from(ev.event_x), i32::from(ev.event_y), rect, &self.mono);
+                            }
                             if let Some(Viewer::Model(model)) = self.viewer.as_mut() {
                                 if let Some((sx, sy)) = model.dragging {
                                     model.yaw += f32::from(ev.event_x - sx) * 0.01;
@@ -2764,10 +2707,15 @@ impl App {
                             if Some(ev.window) == img_window {
                                 self.close_image_window();
                             } else if Some(ev.window) == txt_window {
-                                self.close_text_window();
+                                if self.text_window_may_close() { self.close_text_window(); }
                             } else if self.picker.is_some() {
                                 self.finish_picker(None);
                             } else {
+                                if !self.text_window_may_close() { continue; }
+                                if let Some(Viewer::Text(text)) = self.viewer.as_mut() {
+                                    needs_draw = true;
+                                    if !text.may_close() { continue; }
+                                }
                                 self.viewer_close();
                                 if !self.picker_service { return Ok(()); }
                             }
@@ -2791,9 +2739,12 @@ impl App {
                 continue;
             }
             self.poll_video()?;
+            needs_draw |= self.poll_text_paste();
             let visible = self.terminal_mode != TerminalMode::Hidden;
             if visible {
                 if let Some(tab) = self.tabs.get_mut(self.active_tab) { terminal_dirty |= tab.poll(); }
+                self.handle_terminal_requests();
+                needs_draw |= self.autoscroll_terminal_selection();
             }
             self.validate_terminal_owner();
             if last_background_poll.elapsed() >= Duration::from_millis(32) {
@@ -2835,7 +2786,8 @@ impl App {
                 needs_draw = true;
             }
             if (needs_draw && last_draw.elapsed() >= Duration::from_millis(16))
-                || (visible && terminal_dirty && last_draw.elapsed() >= Duration::from_millis(33))
+                || (visible && terminal_dirty && last_draw.elapsed() >= Duration::from_millis(25)
+                    && !self.tabs.get(self.active_tab).is_some_and(|tab| tab.synchronizing()))
             {
                 self.draw()?;
                 self.conn.flush()?;
@@ -2861,16 +2813,23 @@ impl App {
                 }
             }
             if event_count < 64 {
-                let timeout = if visible || needs_draw { 9 } else { 25 };
-                let mut fd = libc::pollfd { fd: self.conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                unsafe { libc::poll(&mut fd, 1, timeout); }
+                let timeout = if terminal_dirty || needs_draw { 9 } else { 25 };
+                let mut fds = [libc::pollfd { fd: self.conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 }; 2];
+                // Wake for terminal output at once. Poll skips negative descriptors.
+                let pty = self.tabs.get(self.active_tab).filter(|_| visible).and_then(|tab| tab.poll_fd());
+                (fds[1].fd, fds[1].events) = match pty {
+                    Some((fd, true)) => (fd, libc::POLLIN | libc::POLLOUT),
+                    Some((fd, false)) => (fd, libc::POLLIN),
+                    None => (-1, 0),
+                };
+                unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout); }
             }
         }
     }
 
     // ------------------------------------------------------------ input
 
-    fn on_click(&mut self, x: i32, y: i32, button: u8, _state: u16) {
+    fn on_click(&mut self, x: i32, y: i32, button: u8, state: u16) {
         if self.edit_prompt.is_some() {
             let center = i32::from(self.width) / 2;
             let button_y = i32::from(self.height) / 2 + 42;
@@ -2880,7 +2839,7 @@ impl App {
             }
             return;
         }
-        if self.picker.is_some() && self.picker_click(x, y, button, _state) { return; }
+        if self.picker.is_some() && self.picker_click(x, y, button, state) { return; }
         if self.folder_tabs_open {
             let menu_x = 132;
             let menu_y = 54;
@@ -2975,7 +2934,7 @@ impl App {
             return;
         }
         if th > 0 && y >= ty {
-            self.terminal_click(x, y, button, _state);
+            self.terminal_click(x, y, button, state);
             return;
         }
         if x < SIDEBAR_W {
@@ -3010,7 +2969,7 @@ impl App {
                 if handled { return; }
             }
         }
-        let (cx, cy, cw, _ch) = self.content_rect();
+        let (cx, cy, cw, ch) = self.content_rect();
         // Viewer close (X) button.
         if self.viewer.is_some() && button == 1 {
             let (bx, by, bw, bh) = self.viewer_close_button_rect();
@@ -3064,12 +3023,10 @@ impl App {
                 }
                 Viewer::Text(text) => {
                     self.focus = Focus::Editor;
-                    let line = (text.scroll as i32 + (y - cy - 44) / 18).max(0) as usize;
-                    if line < text.lines.len() {
-                        let col =
-                            text_column_at_x(&self.mono, &text.lines[line], x - cx - 18);
-                        text.cursor = (line, col);
-                    }
+                    if matches!(button, 4 | 5) { return text.wheel(button == 5); }
+                    let shift = state & u16::from(KeyButMask::SHIFT) != 0;
+                    let request = text.press(x, y, button, shift, (cx, cy, cw, ch), &self.mono);
+                    return self.text_request(request, false);
                 }
                 Viewer::Media(media) => {
                     if y < cy + 40 && x >= cx + cw - 110 {
@@ -3081,14 +3038,6 @@ impl App {
             // Scroll wheel in viewers
             if button == 4 || button == 5 {
                 match viewer {
-                    Viewer::Text(text) => {
-                        if button == 4 {
-                            text.scroll = text.scroll.saturating_sub(3);
-                        } else {
-                            text.scroll =
-                                (text.scroll + 3).min(text.lines.len().saturating_sub(4));
-                        }
-                    }
                     Viewer::Pdf(pdf) => {
                         let (w, h) = ((cw - 40).max(50) as u32, 600);
                         if button == 4 && pdf.page > 1 {
@@ -3134,20 +3083,9 @@ impl App {
                 }
                 let same_entry = self.selected == Some(idx);
                 let is_directory = self.entries[idx].kind == FileKind::Directory;
-                let path = &self.entries[idx].path;
-                let current_view_is_normal = self
-                    .img_win
-                    .as_ref()
-                    .is_some_and(|win| win.state.path == *path && !win.compact)
-                    || self
-                        .txt_win
-                        .as_ref()
-                        .is_some_and(|win| win.text.path == *path && !win.compact);
                 // First click selects and (for text/images) shows a compact
-                // preview. Repeated clicks toggle compact and normal sizes.
-                self.pending_open = Some(if same_entry && current_view_is_normal {
-                    PendingOpen::Preview(idx)
-                } else if same_entry {
+                // preview. Another click opens it, or brings its window to the top.
+                self.pending_open = Some(if same_entry {
                     PendingOpen::Open(idx)
                 } else if is_directory {
                     // Directories have no preview; the first click only selects.
@@ -3177,13 +3115,13 @@ impl App {
         }
     }
 
-    /// Returns Ok(true) to quit.
-    fn on_key(&mut self, ev: KeyPressEvent) -> AnyResult<bool> {
+    /// Keysym with layout group, shift, caps and num lock applied, then
+    /// whether Shift and Ctrl are down.
+    fn decode_key(&self, ev: &KeyPressEvent) -> AnyResult<(u32, bool, bool)> {
         let mapping = self.conn.get_keyboard_mapping(ev.detail, 1)?.reply()?;
         let state = u16::from(ev.state);
         let shift = state & u16::from(KeyButMask::SHIFT) != 0;
         let ctrl = state & u16::from(KeyButMask::CONTROL) != 0;
-        let super_key = state & u16::from(KeyButMask::MOD4) != 0;
         let group = if state & u16::from(KeyButMask::MOD5) != 0 && mapping.keysyms.get(2).is_some_and(|k| *k != 0) { 2 } else { 0 };
         let base = mapping.keysyms.get(group).copied().unwrap_or(0);
         let alternate = mapping.keysyms.get(group + 1).copied().filter(|k| *k != 0);
@@ -3194,6 +3132,14 @@ impl App {
         let keysym = if level { alternate.unwrap_or_else(|| {
             if letter { char::from_u32(base).and_then(|c| c.to_uppercase().next()).map_or(base, u32::from) } else { base }
         }) } else { base };
+        Ok((keysym, shift, ctrl))
+    }
+
+    /// Returns Ok(true) to quit.
+    fn on_key(&mut self, ev: KeyPressEvent) -> AnyResult<bool> {
+        let (keysym, shift, ctrl) = self.decode_key(&ev)?;
+        let state = u16::from(ev.state);
+        let super_key = state & u16::from(KeyButMask::MOD4) != 0;
 
         if self.edit_prompt.is_some() { self.edit_prompt_key(keysym, ctrl); return Ok(false); }
         if self.picker.is_some() { self.picker_key(keysym, ctrl, shift); return Ok(false); }
@@ -3231,6 +3177,16 @@ impl App {
                         self.copy_terminal_selection_now();
                         return Ok(false);
                     }
+                    if shift && !ctrl && matches!(keysym, 0xff63 | 0xff9e) {
+                        self.start_terminal_clipboard(ClipboardAction::PastePrimary);
+                        return Ok(false);
+                    }
+                    if shift && !ctrl && matches!(keysym, 0xff50 | 0xff57)
+                        && !self.tabs[self.active_tab].alternate_screen {
+                        let to = if keysym == 0xff50 { i32::MAX } else { i32::MIN };
+                        self.tabs[self.active_tab].scroll_view(to);
+                        return Ok(false);
+                    }
                     if shift && keysym == 0xff55 {
                         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                             let page = tab.rows.saturating_sub(1).max(1) as i32;
@@ -3257,39 +3213,10 @@ impl App {
                 }
             }
             Focus::Editor => {
+                let rect = self.content_rect();
                 if let Some(Viewer::Text(text)) = self.viewer.as_mut() {
-                    match keysym {
-                        _ if ctrl && (keysym == 's' as u32 || keysym == 'S' as u32) => {
-                            text.save();
-                        }
-                        0xff0d => text.newline(),
-                        0xff08 => text.backspace(),
-                        0xff1b => self.viewer_close(),
-                        0xff51 => text.move_cursor(-1, 0),
-                        0xff53 => text.move_cursor(1, 0),
-                        0xff52 => text.move_cursor(0, -1),
-                        0xff54 => text.move_cursor(0, 1),
-                        0xff55 => text.scroll = text.scroll.saturating_sub(20),
-                        0xff56 => {
-                            text.scroll =
-                                (text.scroll + 20).min(text.lines.len().saturating_sub(4));
-                        }
-                        0x20..=0x7e if !ctrl => {
-                            if let Some(ch) = char::from_u32(keysym) {
-                                text.insert_char(ch);
-                            }
-                        }
-                        _ => {}
-                    }
-                    // Keep the cursor on screen.
-                    if let Some(Viewer::Text(text)) = self.viewer.as_mut() {
-                        let visible = 24usize;
-                        if text.cursor.0 < text.scroll {
-                            text.scroll = text.cursor.0;
-                        } else if text.cursor.0 >= text.scroll + visible {
-                            text.scroll = text.cursor.0 - visible + 1;
-                        }
-                    }
+                    let request = text.key(keysym, shift, ctrl, rect);
+                    self.text_request(request, false);
                 }
             }
             Focus::Files => match keysym {
@@ -3879,40 +3806,7 @@ impl App {
         };
         match viewer {
             Viewer::Text(text) => {
-                let bar = format!(
-                    "{}{}  -  {} lines{}",
-                    if text.dirty { "* " } else { "" },
-                    text.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-                    text.lines.len(),
-                    if text.editable { "  -  Ctrl+S saves, Esc closes" } else { "  (read-only preview)" },
-                );
-                c.draw_text(&self.bold, &compact(&bar, 78), cx + 18, cy + 10, 12.0, SOFT_INK);
-                if !text.status.is_empty() {
-                    c.draw_text(&self.regular, &text.status, cx + cw - 130, cy + 10, 11.0, MINT_DARK);
-                }
-                let visible = ((ch - 56) / 18).max(1) as usize;
-                let max_chars = ((cw - 40) / 8).max(1) as usize;
-                for (row, line) in text.lines.iter().skip(text.scroll).take(visible).enumerate() {
-                    let y = cy + 44 + row as i32 * 18;
-                    let line_idx = text.scroll + row;
-                    if text.editable && line_idx == text.cursor.0 && self.focus == Focus::Editor {
-                        c.draw_rect(cx + 12, y - 2, cw - 26, 18, Color::rgba(116, 213, 198, 40));
-                        if text.cursor.1 <= max_chars {
-                            let cursor_x = cx
-                                + 18
-                                + text_prefix_width(&self.mono, line, text.cursor.1);
-                            c.draw_rect(cursor_x, y - 2, 2, 17, MINT_DARK);
-                        }
-                    }
-                    c.draw_text(
-                        &self.mono,
-                        &compact(line, max_chars),
-                        cx + 18,
-                        y,
-                        TEXT_FONT_SIZE,
-                        INK,
-                    );
-                }
+                text.draw(c, (cx, cy, cw, ch), &self.mono, &self.bold, self.focus == Focus::Editor);
             }
             Viewer::Image(img) => {
                 if let Some(err) = &img.error {
@@ -4534,14 +4428,19 @@ impl App {
             for (col, cell) in cells.iter().take(grid.cols).enumerate() {
                 let x = grid.x + col as i32 * CELL_W;
                 let fg = if cell.inverse { cell.bg } else { cell.fg };
+                let fg = if cell.dim { Color::rgba(fg.r, fg.g, fg.b, 140) } else { fg };
+                if cell.hidden { continue; }
+                if cell.strike { c.draw_rect(x,y+CELL_H/2,CELL_W,1,fg); }
                 if cell.underline { c.draw_rect(x,y+CELL_H-2,CELL_W,1,fg); }
                 if cell.continuation || cell.ch == ' ' { continue; }
                 let mono = if cell.bold { &self.mono_bold } else { &self.mono };
-                let font = if mono.glyph(cell.ch).id().0 == 0 && term_cjk(cell.ch) {
+                let font = if mono.glyph(cell.ch).id().0 == 0 && term_cjk(cell.ch)
+                    && japanese::font().glyph(cell.ch).id().0 == 0 {
+                    // Outside the bundled Japanese font: Korean, rarer Chinese.
                     self.cjk_font.get_or_init(system_cjk_font).as_ref().unwrap_or(mono)
                 } else { mono };
                 for glyph in cell.chars() {
-                    c.draw_text(font, glyph.encode_utf8(&mut [0;4]), x, y, 13.0, fg);
+                    c.draw_text(font, glyph.encode_utf8(&mut [0;4]), x, y, TERM_FONT_SIZE, fg);
                 }
             }
         }
@@ -4585,21 +4484,30 @@ impl App {
             );
         }
         // Cursor
-        if !tab.dead && tab.cursor_visible && self.focus == Focus::Terminal && tab.scrollback == 0
+        if !tab.dead && tab.cursor_visible && tab.scrollback == 0
             && tab.cur_x < grid.cols && tab.cur_y < grid.rows {
             let cx = grid.x + tab.cur_x as i32 * CELL_W;
             let cy = origin_y + tab.cur_y as i32 * CELL_H;
-            c.draw_rect(cx, cy + 1, CELL_W, CELL_H - 2, Color::rgba(29, 145, 137, 145));
+            let color = Color::rgba(29, 145, 137, 145);
+            let (top, height) = (cy + 1, CELL_H - 2);
+            if !(self.window_focused && self.focus == Focus::Terminal) {
+                // Keys go elsewhere: outline only.
+                c.draw_rect(cx, top, CELL_W, 1, color);
+                c.draw_rect(cx, top + height - 1, CELL_W, 1, color);
+                c.draw_rect(cx, top + 1, 1, height - 2, color);
+                c.draw_rect(cx + CELL_W - 1, top + 1, 1, height - 2, color);
+            } else {
+                match tab.cursor_shape {
+                    CursorShape::Block => c.draw_rect(cx, top, CELL_W, height, color),
+                    CursorShape::Underline => c.draw_rect(cx, top + height - 2, CELL_W, 2, MINT_DARK),
+                    CursorShape::Bar => c.draw_rect(cx, top, 2, height, MINT_DARK),
+                }
+            }
         }
         if tab.dead {
-            c.draw_text(
-                &self.regular,
-                "Shell exited - click + for a new tab",
-                14,
-                origin_y + 4,
-                12.0,
-                Color::rgb(200, 150, 150),
-            );
+            let y = ty + th - 32;
+            c.draw_round_rect(12, y, 252, 24, 7, Color::rgb(250, 226, 226));
+            c.draw_text(&self.regular, "Shell exited - click + for a new tab", 22, y + 4, 12.0, Color::rgb(150, 72, 72));
         }
     }
 

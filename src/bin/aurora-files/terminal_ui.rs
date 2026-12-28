@@ -66,12 +66,62 @@ impl TerminalGrid {
     }
 }
 
+type Point = (u64, usize);
+
+/// What a drag extends by: characters, words after a double click, lines
+/// after a triple click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SelectUnit { Cell, Word, Line }
+
+/// The previous press in the terminal, to recognise double and triple clicks.
+pub(super) struct LastClick { at: Instant, point: Point, count: u8 }
+
+const MULTI_CLICK: Duration = Duration::from_millis(400);
+const AUTOSCROLL_STEP: Duration = Duration::from_millis(50);
+
+fn word_char(cell: &Cell) -> bool {
+    !cell.is_padding() && !cell.ch.is_whitespace()
+        && !matches!(cell.ch, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '|' | ';' | ',' | '│')
+}
+
+/// Bounds of the word or line around `point`, following soft-wrapped rows.
+fn unit_bounds(tab: &Tab, unit: SelectUnit, point: Point) -> (Point, Point) {
+    if unit == SelectUnit::Cell { return (point, point); }
+    let accepts = |(line, col): Point| match unit {
+        SelectUnit::Word => tab.line_at(line).and_then(|(cells, _)| cells.get(col)).is_some_and(word_char),
+        _ => true,
+    };
+    if !accepts(point) { return (point, point); }
+    let wrap = |line: u64| tab.line_at(line).and_then(|(_, wrap)| wrap);
+    let (mut start, mut end) = (point, point);
+    loop {
+        let previous = if start.1 > 0 { (start.0, start.1 - 1) } else {
+            let Some(line) = start.0.checked_sub(1) else { break; };
+            match wrap(line) { Some(width) if width > 0 => (line, width - 1), _ => break }
+        };
+        if !accepts(previous) { break; }
+        start = previous;
+    }
+    loop {
+        let wrapped = wrap(end.0);
+        let width = wrapped.unwrap_or(tab.cols);
+        let next = if end.1 + 1 < width { (end.0, end.1 + 1) }
+            else if wrapped.is_some() { (end.0 + 1, 0) } else { break };
+        if !accepts(next) { break; }
+        end = next;
+    }
+    (start, end)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct TerminalSelection {
     pub(super) owner: ScreenId,
     pub(super) generation: u64,
-    start: (u64, usize),
-    end: (u64, usize),
+    start: Point,
+    end: Point,
+    unit: SelectUnit,
+    /// The word or line first clicked, always part of the selection.
+    anchor: (Point, Point),
 }
 
 impl TerminalSelection {
@@ -126,6 +176,13 @@ pub(super) struct TerminalClipboard {
     task: ClipboardTask,
     pasting: bool,
     following_input: Vec<u8>,
+}
+
+/// A tab nobody is looking at may not ring or take over the clipboard.
+fn poll_unseen(tab: &mut Tab) {
+    tab.poll();
+    tab.take_bell();
+    tab.take_clipboard();
 }
 
 impl App {
@@ -200,13 +257,59 @@ impl App {
 
     pub(super) fn update_terminal_selection(&mut self, x:i32, y:i32) -> bool {
         if !self.terminal_selecting { return false; }
-        let Some((row,col)) = self.terminal_cell_at(x,y) else { return false; };
-        let tab = &self.tabs[self.active_tab];
-        let point = (tab.viewport_line() + row as u64,col);
+        self.terminal_select_pointer = (x, y);
+        let grid = self.terminal_grid();
+        let Some(tab) = self.tabs.get(self.active_tab) else { return false; };
+        // A pointer outside the text selects up to the nearest edge.
+        let last_row = grid.rows.min(tab.rows).saturating_sub(1) as i32;
+        let last_col = grid.cols.min(tab.cols).saturating_sub(1) as i32;
+        let row = (y - grid.y).div_euclid(CELL_H).clamp(0, last_row);
+        let col = (x - grid.x).div_euclid(CELL_W).clamp(0, last_col);
+        let point = (tab.viewport_line() + row as u64, col as usize);
         let Some(s) = self.terminal_selection.as_mut() else { return false; };
-        if s.owner != tab.owner() || s.generation != tab.screen_generation() || s.end == point { return false; }
-        s.end = point;
+        if s.owner != tab.owner() || s.generation != tab.screen_generation() { return false; }
+        let (start, end) = if s.unit == SelectUnit::Cell { (s.start, point) } else {
+            let (first, last) = unit_bounds(&tab.shell, s.unit, point);
+            (first.min(s.anchor.0), last.max(s.anchor.1))
+        };
+        if (s.start, s.end) == (start, end) { return false; }
+        (s.start, s.end) = (start, end);
         true
+    }
+
+    /// While a selection drag is held above or below the text, keep scrolling.
+    pub(super) fn autoscroll_terminal_selection(&mut self) -> bool {
+        if !self.terminal_selecting || self.terminal_autoscroll_at.elapsed() < AUTOSCROLL_STEP { return false; }
+        let (x, y) = self.terminal_select_pointer;
+        let grid = self.terminal_grid();
+        let below = y - (grid.y + grid.rows as i32 * CELL_H);
+        let lines = if y < grid.y { 1 + (grid.y - y) / CELL_H } else if below > 0 { -1 - below / CELL_H } else { return false };
+        self.terminal_autoscroll_at = Instant::now();
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else { return false; };
+        let before = tab.scrollback;
+        tab.scroll_view(lines);
+        let moved = tab.scrollback != before;
+        self.update_terminal_selection(x, y) || moved
+    }
+
+    /// Tell the program in the active tab that the window gained or lost focus.
+    pub(super) fn terminal_focus_changed(&mut self, focused: bool) {
+        self.window_focused = focused;
+        if self.focus != Focus::Terminal || self.terminal_owner().is_none() { return; }
+        if self.tabs.get(self.active_tab).is_some_and(|tab| tab.focus_events) {
+            self.send_terminal_input(if focused { b"\x1b[I" } else { b"\x1b[O" });
+        }
+    }
+
+    /// Bell and clipboard requests made by the program in the active tab.
+    pub(super) fn handle_terminal_requests(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else { return; };
+        let (bell, clipboard) = (tab.take_bell(), tab.take_clipboard());
+        if bell && self.terminal_bell_at.elapsed() >= Duration::from_millis(250) {
+            self.terminal_bell_at = Instant::now();
+            let _ = self.conn.bell(0);
+        }
+        if let Some(text) = clipboard { self.start_terminal_clipboard(ClipboardAction::Copy(text.into())); }
     }
 
     pub(super) fn finish_terminal_selection(&mut self) {
@@ -216,6 +319,10 @@ impl App {
         let Some(tab) = self.tabs.get(self.active_tab).filter(|t| t.owner() == s.owner && t.screen_generation() == s.generation) else { return; };
         match s.collect(|line| tab.line_at(line)) {
             Ok(text) => {
+                if s.unit != SelectUnit::Cell || s.start != s.end {
+                    // Middle click pastes this in any program.
+                    own_primary(&text);
+                }
                 let due = (text.chars().nth(2).is_some()).then(|| Instant::now() + TERMINAL_COPY_DELAY);
                 self.pending_copy = Some(PendingCopy { owner:s.owner, text:text.into(), due });
             }
@@ -238,7 +345,7 @@ impl App {
             self.notice("Clipboard busy");
             return;
         }
-        let pasting = matches!(action, ClipboardAction::Paste);
+        let pasting = matches!(action, ClipboardAction::Paste | ClipboardAction::PastePrimary);
         if pasting {
             self.clear_terminal_selection();
             self.tabs[self.active_tab].scroll_to_bottom();
@@ -300,11 +407,11 @@ impl App {
             let idx = *cursor % total;
             *cursor = idx + 1;
             if idx < local {
-                if !visible || idx != self.active_tab { self.tabs[idx].poll(); }
+                if !visible || idx != self.active_tab { poll_unseen(&mut self.tabs[idx]); }
             } else {
                 let mut slot = idx - local;
                 for group in self.terminal_groups.values_mut() {
-                    if let Some(tab) = group.tabs.get_mut(slot) { tab.poll(); break; }
+                    if let Some(tab) = group.tabs.get_mut(slot) { poll_unseen(tab); break; }
                     slot -= group.tabs.len();
                 }
             }
@@ -358,31 +465,55 @@ impl App {
             }
             return;
         }
+        if matches!(button, 4 | 5) { return self.terminal_wheel(x, y, button, 3, state); }
         let Some((row,col)) = self.terminal_cell_at(x,y) else { return; };
         let m = Self::modifiers(state);
         let tab = &self.tabs[self.active_tab];
         let owner = tab.owner();
         if tab.mouse_enabled && !m.shift {
-            let code = match button { 1..=3 => button - 1, 4 => 64, 5 => 65, _ => return };
+            let code = match button { 1..=3 => button - 1, _ => return };
             let bytes = mouse_bytes(code, row, col, true, tab.sgr_mouse, m);
             self.send_terminal_input(&bytes);
-            if button <= 3 { self.terminal_mouse_button = Some((owner, code, row, col)); }
+            self.terminal_mouse_button = Some((owner, code, row, col));
             self.last_mouse_cell = Some((owner,row,col));
             self.clear_terminal_selection();
-        } else if matches!(button,4|5) {
-            if tab.alternate_screen && !m.shift {
-                let key = if button == 4 { 0xff52 } else { 0xff54 };
-                let bytes = key_bytes(key, Modifiers::default(), tab.application_cursor, tab.application_keypad);
-                self.send_terminal_input(&bytes.repeat(3));
-            } else {
-                self.tabs[self.active_tab].scroll_view(if button == 4 { 3 } else { -3 });
-            }
+        } else if button == 2 {
+            self.start_terminal_clipboard(ClipboardAction::PastePrimary);
         } else if button == 1 {
             let point = (tab.viewport_line() + row as u64, col);
-            self.terminal_selection = Some(TerminalSelection { owner, generation:tab.screen_generation(), start: point, end: point });
+            let count = self.terminal_last_click.as_ref()
+                .filter(|last| last.at.elapsed() < MULTI_CLICK && last.point == point)
+                .map_or(1, |last| last.count % 3 + 1);
+            self.terminal_last_click = Some(LastClick { at: Instant::now(), point, count });
+            let unit = match count { 1 => SelectUnit::Cell, 2 => SelectUnit::Word, _ => SelectUnit::Line };
+            let (start, end) = unit_bounds(&tab.shell, unit, point);
+            self.terminal_selection = Some(TerminalSelection {
+                owner, generation: tab.screen_generation(), start, end, unit, anchor: (start, end),
+            });
+            self.terminal_select_pointer = (x, y);
             self.terminal_selecting = true;
             self.pending_copy = None;
             self.terminal_notice = None;
+        }
+    }
+
+    /// One wheel click: reported to the program, sent as `lines` arrow keys on
+    /// the alternate screen, or scrolling `lines` through the history.
+    pub(super) fn terminal_wheel(&mut self, x: i32, y: i32, button: u8, lines: i32, state: u16) {
+        let Some((row, col)) = self.terminal_cell_at(x, y) else { return; };
+        let m = Self::modifiers(state);
+        let tab = &mut self.tabs[self.active_tab];
+        if tab.mouse_enabled && !m.shift {
+            if tab.mouse_tracking == 9 { return; } // X10 mode reports no wheel
+            let bytes = mouse_bytes(60 + button, row, col, true, tab.sgr_mouse, m);
+            self.send_terminal_input(&bytes);
+            self.clear_terminal_selection();
+        } else if tab.alternate_screen && tab.alternate_scroll && !m.shift {
+            let key = if button == 4 { 0xff52 } else { 0xff54 };
+            let bytes = key_bytes(key, Modifiers::default(), tab.application_cursor, tab.application_keypad);
+            self.send_terminal_input(&bytes.repeat(lines as usize));
+        } else {
+            tab.scroll_view(if button == 4 { lines } else { -lines });
         }
     }
 
@@ -451,7 +582,19 @@ mod layout_tests {
         TerminalSelection {
             owner: ScreenId { tab: 1, instance:tab.screen_instance() },
             generation: tab.screen_generation(), start, end,
+            unit: SelectUnit::Cell, anchor: (start, end),
         }
+    }
+
+    #[test]
+    fn double_click_takes_a_wrapped_word_and_triple_click_the_whole_line() {
+        let tab = Tab::from_output(8, 4, b"see /usr/share/x (ok)\r\nnext");
+        let word = unit_bounds(&tab, SelectUnit::Word, (0, 5));
+        assert_eq!(word, ((0, 4), (1, 7)));
+        assert_eq!(unit_bounds(&tab, SelectUnit::Word, (2, 2)), ((2, 2), (2, 3)));
+        assert_eq!(unit_bounds(&tab, SelectUnit::Word, (0, 3)), ((0, 3), (0, 3)));
+        let line = unit_bounds(&tab, SelectUnit::Line, (1, 1));
+        assert_eq!(selection(&tab, line.0, line.1).collect(|l| tab.line_at(l)).unwrap(), "see /usr/share/x (ok)");
     }
 
     #[test]
@@ -492,9 +635,9 @@ mod layout_tests {
     #[test]
     fn painted_cells_are_the_pty_size_and_only_complete_cells_accept_hits() {
         for (width, height, expected) in [
-            (640, 646, (77, 35)),
-            (400, 286, (47, 14)),
-            (640, 78, (77, 2)),
+            (640, 646, (77, 33)),
+            (400, 286, (47, 13)),
+            (640, TAB_BAR_H + CELL_H * 2 + 14, (77, 2)),
             (8, TAB_BAR_H + CELL_H, (1, 1)),
             (7, TAB_BAR_H + CELL_H, (0, 1)),
             (8, TAB_BAR_H + CELL_H - 1, (1, 0)),

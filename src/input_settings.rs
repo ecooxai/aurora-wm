@@ -861,6 +861,13 @@ impl Aurora {
             );
         }
     }
+    pub(crate) fn input_slider_at(&self, x: i32, y: i32) -> bool {
+        let sy = y + self.settings.scroll;
+        let (left, width) = self.input_slider_bounds();
+        (left - 12..=left + width + 12).contains(&x)
+            && [POINTER_Y, SCROLL_Y].iter().any(|cy| (cy - 14..=cy + 14).contains(&sy))
+    }
+
     pub(crate) fn handle_keyboard_click(&mut self, x: i32, y: i32) -> AnyResult<()> {
         if y < CONTENT_TOP || y >= i32::from(self.settings_geometry().3) - 16 {
             return Ok(());

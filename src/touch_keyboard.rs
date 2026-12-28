@@ -174,10 +174,22 @@ fn repeats(act: Act) -> bool {
     )
 }
 
+/// At least 540 px wide, or the whole screen when that is narrower.
+fn keyboard_width(screen: i32) -> i32 {
+    (screen - 16).clamp(540, 780).min(screen)
+}
+
+#[cfg(test)]
+#[test]
+fn keyboard_is_540_wide_or_fills_a_narrower_screen() {
+    let widths = [320, 540, 548, 700, 1920].map(keyboard_width);
+    assert_eq!(widths, [320, 540, 540, 684, 780]);
+}
+
 impl Aurora {
     fn osk_size(&self) -> (u16, u16) {
         let sw = i32::from(self.screen_width);
-        let w = (sw - 16).clamp(300, 780);
+        let w = keyboard_width(sw);
         // Keys about as tall as they are wide, but never huge on wide screens.
         let unit = (w - 2 * PAD) * 4 / COLS_Q;
         let row_h = unit.clamp(38, 52) + GAP;
@@ -785,17 +797,10 @@ fn char_keysym(ch: char) -> u32 {
 /// The topbar's keyboard toggle icon.
 pub(crate) fn draw_keyboard_icon(c: &mut Canvas, cx: i32, cy: i32, active: bool) {
     let body = if active { MINT_LIGHT } else { Color::rgb(175, 218, 245) };
-    let keys = Color::rgba(23, 34, 42, 150);
     let s = TOPBAR_ICON_SIZE;
     if active {
         c.draw_round_rect(cx - s / 2 - 4, cy - s / 2 - 4, s + 8, s + 8, 8, Color::rgba(160, 238, 220, 60));
     }
-    // Square tile like the other topbar icons: two rows of keys + space bar.
     c.draw_round_rect(cx - s / 2, cy - s / 2, s, s, 5, body);
-    for row in 0..2 {
-        for col in 0..4 {
-            c.draw_rect(cx - 9 + col * 5, cy - 6 + row * 5, 3, 3, keys);
-        }
-    }
-    c.draw_rect(cx - 6, cy + 4, 12, 3, keys);
+    crate::draw_helpers::draw_topbar_keyboard_glyph(c, cx, cy);
 }

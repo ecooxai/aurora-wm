@@ -79,6 +79,8 @@ const FOLDER_OTHER_ENTRY_LIMIT: usize = 64;
 const AUTO_POWER_SAVER_MIN_MINUTES: u32 = 1;
 const AUTO_POWER_SAVER_MAX_MINUTES: u32 = 1000;
 const AUTO_POWER_SAVER_STEP_MINUTES: u32 = 50;
+const SLEEP_AFTER_MAX_MINUTES: u32 = 1000;
+const SLEEP_AFTER_MAX_SECS: u32 = SLEEP_AFTER_MAX_MINUTES * 60;
 const TERMINAL_FALLBACKS: [&str; 5] = [
     "xfce4-terminal",
     "lxterminal",
@@ -137,6 +139,9 @@ mod scale;
 mod session_actions;
 mod app_control;
 mod hold_menu;
+mod touch_pan;
+mod app_switcher;
+mod japanese;
 use canvas::*;
 use wm_extras::*;
 use model::*;

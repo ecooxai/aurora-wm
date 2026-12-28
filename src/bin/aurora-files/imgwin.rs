@@ -29,6 +29,8 @@ pub struct ImgState {
     pub origin: (f32, f32),
     /// True once the user zoomed manually (disables auto-refit on resize).
     pub user_zoomed: bool,
+    /// True after an explicit Fit: resizing keeps filling the window.
+    pub fitted: bool,
     pub menu_open: bool,
     pub controls: bool,
     pub press: Option<(i32, i32)>,
@@ -71,6 +73,7 @@ impl ImgState {
             zoom_stops: Default::default(),
             origin: (0.0, 0.0),
             user_zoomed: false,
+            fitted: false,
             menu_open: false,
             controls: true,
             press: None,
@@ -103,7 +106,7 @@ impl ImgState {
         let format = self.format.map(|f| format!("{f:?}").to_ascii_uppercase())
             .unwrap_or_else(|| "Unknown format".into());
         let geometry = DisplayGeometry::at_scale(self.img.dimensions(), f64::from(self.zoom));
-        let zoom = if self.error.is_some() { "Fit".into() } else { geometry.zoom_label(self.user_zoomed) };
+        let zoom = if self.error.is_some() { "Fit".into() } else { geometry.zoom_label(!self.fitted) };
         let summary = file_summary(&zoom, &format, self.file_size, &self.path);
         draw_detail(canvas, font, &summary, 10, top + 4, fg);
         let dimensions = geometry.dimensions(self.source, canvas.width);
@@ -123,10 +126,27 @@ impl ImgState {
         if self.user_zoomed {
             self.zoom_stops.clear();
             self.gesture.rebase_pinch(self.zoom);
-        } else {
+        } else if self.fitted {
             self.fit(i32::from(units.0), i32::from(units.1));
+        } else {
+            self.default_view(i32::from(units.0), i32::from(units.1));
         }
         units
+    }
+
+    /// Show the image at 100% when it fits the window, else at 50% or 20%, and
+    /// fitted when even that is too big.
+    pub fn default_view(&mut self, win_w: i32, win_h: i32) {
+        self.fit(win_w, win_h);
+        if let Some(zoom) = [1., 0.5, 0.2].into_iter().find(|zoom| *zoom <= self.zoom) {
+            // `fit` centred it: scale about that centre.
+            let half = |pixels: u32| pixels as f32 / 4. * (self.zoom - zoom);
+            self.origin.0 += half(self.img.width());
+            self.origin.1 += half(self.img.height());
+            self.zoom = zoom;
+            self.gesture.rebase_pinch(zoom);
+            self.fitted = false;
+        }
     }
 
     /// Fit and center the image using the entire physical window, behind its overlays.
@@ -141,6 +161,7 @@ impl ImgState {
         let sh = ih * self.zoom / 2.;
         self.origin = ((vw - sw) / 2.0, (vh - sh) / 2.0);
         self.user_zoomed = false;
+        self.fitted = true;
     }
 
     /// Explicit Fit/Reset shares zoom feedback; initial fit and resize stay quiet.
@@ -177,6 +198,7 @@ impl ImgState {
         self.origin.1 = my as f32 - (my as f32 - self.origin.1) * ratio;
         self.zoom = new_zoom;
         self.user_zoomed = true;
+        self.fitted = false;
     }
 
     pub fn pan(&mut self, dx: i32, dy: i32) {
@@ -193,7 +215,7 @@ impl ImgState {
 
     pub fn rotate90(&mut self, win_w: i32, win_h: i32) {
         self.img = image::imageops::rotate90(&self.img);
-        self.fit(win_w, win_h);
+        self.default_view(win_w, win_h);
         self.status = "Rotated 90".into();
     }
 
@@ -228,7 +250,7 @@ impl ImgState {
         }
         self.img =
             image::imageops::crop_imm(&self.img, sx0, sy0, sx1 - sx0, sy1 - sy0).to_image();
-        self.fit(win_w, win_h);
+        self.default_view(win_w, win_h);
         self.status = format!("Cropped to {} x {} px", sx1 - sx0, sy1 - sy0);
     }
 
@@ -281,6 +303,7 @@ mod tests {
         image::RgbaImage::new(100, 40).save(&path).unwrap();
         let mut state = ImgState::open(&path);
         state.resize((95, 80));
+        state.fit_from_input(48, 40);
         assert_eq!(state.zoom, 0.95);
         state.step_at(12, 9, 1);
         assert_eq!(state.zoom, 1.);
@@ -303,6 +326,21 @@ mod tests {
         reopened.resize((100, 80));
         reopened.step_at(12, 9, 1);
         assert_eq!(reopened.zoom, 1.1);
+    }
+
+    #[test]
+    fn opens_at_full_half_or_a_fifth_and_centred() {
+        let path = std::env::temp_dir().join(format!("aurora-default-{}.png", std::process::id()));
+        image::RgbaImage::new(1000, 400).save(&path).unwrap();
+        let mut state = ImgState::open(&path);
+        std::fs::remove_file(path).unwrap();
+        for (width, zoom) in [(1200, 1.), (1000, 1.), (999, 0.5), (499, 0.2), (150, 0.15)] {
+            state.fitted = false;
+            state.resize((width, 900));
+            assert_eq!(state.zoom, zoom);
+            let centre = state.origin.0 + 1000. * zoom / 4.;
+            assert!((centre - f32::from(width) / 4.).abs() < 0.01);
+        }
     }
 
     #[test]
@@ -343,7 +381,8 @@ mod tests {
         state.zoom_feedback.clear();
         state.fit_from_input(40, 53);
         assert!(!state.zoom_feedback.visible(Instant::now()));
-        state.resize((160, 160));
+        state.resize((160, 160)); // an explicit Fit stays fitted
+        assert_eq!(state.zoom, 1.6);
         assert!(!state.zoom_feedback.visible(Instant::now()));
         state.pixels = (0, 0);
         state.fit(100, 100);

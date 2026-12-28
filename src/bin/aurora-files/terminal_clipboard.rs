@@ -10,6 +10,8 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) enum ClipboardAction {
     Paste,
+    /// Paste the text most recently selected in any program.
+    PastePrimary,
     Copy(Arc<str>),
 }
 
@@ -68,8 +70,9 @@ fn transfer(action: ClipboardAction, cancel: &AtomicBool) -> TransferResult {
                 Err("Clipboard unavailable")
             }
         }
-        ClipboardAction::Paste => {
-            match x11_selection::read_text("CLIPBOARD", MAX_PENDING_INPUT, TIMEOUT, Some(cancel)) {
+        ClipboardAction::Paste | ClipboardAction::PastePrimary => {
+            let selection = if matches!(action, ClipboardAction::Paste) { "CLIPBOARD" } else { "PRIMARY" };
+            match x11_selection::read_text(selection, MAX_PENDING_INPUT, TIMEOUT, Some(cancel)) {
                 Ok(text) => Ok(Completion::Paste(text)),
                 Err(error) => Err(read_error_message(error)),
             }

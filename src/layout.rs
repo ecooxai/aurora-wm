@@ -269,6 +269,9 @@ impl Aurora {
         if self.startup_badge_until.is_some() && self.shape_supported && !self.screen_asleep {
             self.conn.configure_window(self.ui.startup_badge, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
         }
+        if self.switcher_until.is_some() {
+            self.conn.configure_window(self.ui.app_switcher, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+        }
         let fullscreen = self.front_fullscreen();
         for (window, above) in [(self.ui.dock, fullscreen.is_none()), (self.ui.topbar, self.topbar_revealed())] {
             let stack = if let Some((_, frame)) = fullscreen.filter(|_| !above) {
@@ -376,100 +379,77 @@ impl Aurora {
     }
 
     pub(crate) fn atom(&self, name: &[u8]) -> AnyResult<Atom> {
-        Ok(self.conn.intern_atom(false, name)?.reply()?.atom)
+        if let Some(&atom) = self.atoms.borrow().get(name) {
+            return Ok(atom);
+        }
+        let atom = self.conn.intern_atom(false, name)?.reply()?.atom;
+        self.atoms.borrow_mut().insert(name.to_vec(), atom);
+        Ok(atom)
     }
 
-    pub(crate) fn paint_window_icon(
-        &self,
-        canvas: &mut Canvas,
-        window: Window,
-        x: i32,
-        y: i32,
-        size: i32,
-    ) -> bool {
-        if self.is_files_client(window) {
-            draw_folder_icon(canvas, x + size / 2, y + size / 2, BLUE_LIGHT);
-            return true;
+    /// The client's own icon, or its desktop entry's, scaled to `size`.
+    fn client_icon_pixels(&self, window: Window, size: i32) -> Option<std::rc::Rc<Vec<u8>>> {
+        if let Some(icon) = self.client_props.borrow().get(&window).and_then(|props| props.icons.get(&size)) {
+            return icon.clone();
         }
-        let Ok(cookie) = self.conn.intern_atom(false, b"_NET_WM_ICON") else {
-            return false;
-        };
-        let Ok(atom) = cookie.reply() else {
-            return false;
-        };
-        let Ok(cookie) =
-            self.conn
-                .get_property(false, window, atom.atom, AtomEnum::CARDINAL, 0, 262_144)
-        else {
-            return false;
-        };
-        let Ok(reply) = cookie.reply() else {
-            return false;
-        };
-        let Some(values) = reply.value32() else {
-            return false;
-        };
-        let data = values.collect::<Vec<_>>();
-        let mut pos = 0usize;
-        let mut best: Option<(usize, usize, usize)> = None;
-        while pos + 2 <= data.len() {
-            let w = data[pos] as usize;
-            let h = data[pos + 1] as usize;
-            pos += 2;
-            let count = w.saturating_mul(h);
-            if w == 0 || h == 0 || pos + count > data.len() {
-                break;
-            }
-            let target = crate::scale::px(size);
-            let score = (w as i32 - target).abs() + (h as i32 - target).abs();
-            let replace = best
-                .map(|(_, bw, bh)| score < (bw as i32 - target).abs() + (bh as i32 - target).abs())
-                .unwrap_or(true);
-            if replace {
-                best = Some((pos, w, h));
-            }
-            pos += count;
-        }
-        let Some((start, w, h)) = best else {
-            return false;
-        };
-        let rgba: Vec<u8> = data[start..start + w * h]
-            .iter()
-            .flat_map(|&argb| {
-                [
-                    ((argb >> 16) & 0xff) as u8,
-                    ((argb >> 8) & 0xff) as u8,
-                    (argb & 0xff) as u8,
-                    ((argb >> 24) & 0xff) as u8,
-                ]
+        let icon = self
+            .read_window_icon(window, size)
+            .or_else(|| {
+                let title = self.window_title(window).to_ascii_lowercase();
+                resolve_window_icon(&self.window_class(window), &title)
+                    .and_then(|path| fs::read(path).ok())
+                    .and_then(|bytes| decode_icon_pixels(&bytes, size).ok())
             })
-            .collect();
-        canvas.paint_rgba_image(&rgba, w as u32, h as u32, x, y, size, size, false);
-        true
+            .map(std::rc::Rc::new);
+        if self.clients.contains_key(&window) {
+            self.client_props.borrow_mut().entry(window).or_default().icons.insert(size, icon.clone());
+        }
+        icon
     }
 
-    pub(crate) fn paint_desktop_icon(
-        &mut self,
-        canvas: &mut Canvas,
-        window: Window,
-        x: i32,
-        y: i32,
-        size: i32,
-    ) -> bool {
-        let class = self.window_class(window);
-        let title = self.window_title(window).to_ascii_lowercase();
-        let key = format!("{class}|{title}");
-        if !self.icon_cache.contains_key(&key) {
-            let icon = resolve_window_icon(&class, &title)
-                .and_then(|path| fs::read(path).ok())
-                .and_then(|bytes| decode_icon_pixels(&bytes, size).ok());
-            self.icon_cache.insert(key.clone(), icon);
+    /// Best `_NET_WM_ICON` image, scaled to the physical size of `size`.
+    fn read_window_icon(&self, window: Window, size: i32) -> Option<Vec<u8>> {
+        let atom = self.atom(b"_NET_WM_ICON").ok()?;
+        let reply = self
+            .conn
+            .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1 << 20)
+            .ok()?
+            .reply()
+            .ok()?;
+        let data = reply.value32()?.collect::<Vec<_>>();
+        let target = crate::scale::px_len(size.max(1) as u32);
+        let (start, w, h) = best_icon(&data, target)?;
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for &argb in &data[start..start + w * h] {
+            let [a, r, g, b] = argb.to_be_bytes();
+            rgba.extend([r, g, b, a]);
         }
-        let Some(Some(pixels)) = self.icon_cache.get(&key) else {
-            return false;
-        };
-        paint_rgba_pixels(canvas, pixels, x, y, size, size);
-        true
+        let image = image::RgbaImage::from_raw(w as u32, h as u32, rgba)?;
+        Some(image::imageops::resize(&image, target, target, FilterType::Triangle).into_raw())
+    }
+
+    /// Paints a client's icon in a `size` square; in grey when the window is
+    /// not focused.
+    pub(crate) fn paint_task_icon(&self, c: &mut Canvas, window: Window, x: i32, y: i32, size: i32, focused: bool) {
+        c.gray = !focused;
+        if self.is_files_client(window) {
+            draw_folder_icon_sized(c, x + size / 2, y + size / 2, size);
+        } else if let Some(pixels) = self.client_icon_pixels(window, size) {
+            let target = crate::scale::px_len(size.max(1) as u32);
+            c.paint_rgba_image(&pixels, target, target, x, y, size, size, false);
+        } else {
+            let mapped = self.clients.get(&window).is_some_and(|info| info.mapped);
+            let title = self.window_title(window);
+            if size <= 32 {
+                draw_client_task_icon(c, &self.bold, x + size / 2, y + size / 2, mapped, &title);
+            } else {
+                c.draw_round_rect(x, y, size, size, size / 5, BLUE_LIGHT);
+                let initials = title.chars().filter(|ch| ch.is_alphanumeric()).take(2).collect::<String>();
+                let text = size as f32 * 0.42;
+                c.draw_text_center(&self.bold, &initials, x + size / 2, y + size / 2 - (text * 0.6) as i32, text, INK);
+            }
+        }
+        c.gray = false;
     }
 
     pub(crate) fn dock_geometry(&self) -> (i16, i16, u16, u16) {
@@ -605,7 +585,7 @@ impl Aurora {
     }
 
     pub(crate) fn dock_pinned_count(&self) -> usize {
-        if self.dock_is_merged() { 0 } else { 3 }
+        if self.dock_is_merged() { 0 } else { 2 }
     }
 
     pub(crate) fn topbar_tasks_x(&self) -> i32 {
@@ -756,6 +736,7 @@ impl Aurora {
             || window == self.ui.title_menu
             || window == self.ui.hold_menu
             || window == self.ui.startup_badge
+            || window == self.ui.app_switcher
             || window == self.ui.welcome
             || window == self.ui.confirm_dialog
             || window == self.ui.tooltip
@@ -768,6 +749,48 @@ impl Aurora {
     }
 }
 
+
+/// Offset and size of the `_NET_WM_ICON` image to scale to `target` pixels:
+/// the smallest that is large enough, else the largest.
+fn best_icon(data: &[u32], target: u32) -> Option<(usize, usize, usize)> {
+    let mut pos = 0usize;
+    let mut best: Option<(usize, usize, usize)> = None;
+    while pos + 2 <= data.len() {
+        let (w, h) = (data[pos] as usize, data[pos + 1] as usize);
+        pos += 2;
+        let count = w.saturating_mul(h);
+        if count == 0 || count > data.len() - pos {
+            break;
+        }
+        let (side, enough) = (w.min(h), w.min(h) >= target as usize);
+        if best.is_none_or(|(_, bw, bh)| {
+            let best_side = bw.min(bh);
+            if enough { best_side < target as usize || side < best_side } else { side > best_side }
+        }) {
+            best = Some((pos, w, h));
+        }
+        pos += count;
+    }
+    best
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::best_icon;
+
+    #[test]
+    fn icon_choice_prefers_the_smallest_large_enough_image() {
+        let mut data = Vec::new();
+        for side in [16u32, 64, 32, 128] {
+            data.extend([side, side]);
+            data.extend(vec![0; (side * side) as usize]);
+        }
+        let side = |target| best_icon(&data, target).unwrap().1;
+        assert_eq!((side(24), side(48), side(96), side(256)), (32, 64, 128, 128));
+        assert_eq!(best_icon(&[u32::MAX, u32::MAX, 0], 24), None);
+        assert_eq!(best_icon(&[], 24), None);
+    }
+}
 
 fn dock_slot_capacity(available_width: i32, stride: i32) -> usize {
     (available_width.max(0) / stride.max(1)) as usize

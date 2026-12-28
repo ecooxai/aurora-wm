@@ -15,9 +15,17 @@ pub const TERM_BG: Color = Color::rgb(247, 252, 255);
 pub const MAX_HISTORY_LINES: usize = 50_000;
 // Limit actual cell storage as well as lines on very wide terminals.
 const MAX_HISTORY_CELLS: usize = 1_000_000;
-const READ_BUDGET: usize = 16 * 1024;
+const READ_BUDGET: usize = 128 * 1024;
+const READ_TIME: Duration = Duration::from_millis(4);
+/// A program that never ends its synchronized update cannot freeze the view.
+const SYNC_LIMIT: Duration = Duration::from_millis(150);
+const MAX_OSC: usize = 4096;
+/// Largest base64 clipboard text a program may set through OSC 52.
+const MAX_OSC_CLIPBOARD: usize = 1024 * 1024;
 const WRITE_BUDGET: usize = 64 * 1024;
 pub const MAX_PENDING_INPUT: usize = 4 * 1024 * 1024;
+/// VT220 with colour, as other xterm-compatible terminals answer.
+const PRIMARY_ATTRIBUTES: &[u8] = b"\x1b[?62;22c";
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
@@ -46,6 +54,9 @@ pub struct Cell {
     pub bold: bool,
     pub underline: bool,
     pub inverse: bool,
+    pub dim: bool,
+    pub strike: bool,
+    pub hidden: bool,
     pub continuation: bool,
     wide: bool,
     printed: bool,
@@ -61,6 +72,9 @@ impl Default for Cell {
             bold: false,
             underline: false,
             inverse: false,
+            dim: false,
+            strike: false,
+            hidden: false,
             continuation: false,
             wide: false,
             printed: false,
@@ -85,6 +99,13 @@ impl Cell {
     pub fn text(&self) -> String {
         self.chars().collect()
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Underline,
+    Bar,
 }
 
 #[derive(Clone, Default)]
@@ -301,6 +322,15 @@ pub struct Tab {
     pub mouse_enabled: bool,
     pub mouse_tracking: u16,
     pub sgr_mouse: bool,
+    pub cursor_shape: CursorShape,
+    /// Report focus changes to the program (mode 1004).
+    pub focus_events: bool,
+    /// The wheel sends arrow keys on the alternate screen (mode 1007).
+    pub alternate_scroll: bool,
+    sync_since: Option<Instant>,
+    tab_stops: Vec<bool>,
+    bell: bool,
+    clipboard: Option<String>,
     autowrap: bool,
     insert: bool,
     parse: Parse,
@@ -445,7 +475,12 @@ fn spawn_pty(cwd: &Path, cols: usize, rows: usize) -> Option<(RawFd, libc::pid_t
     let cwd = CString::new(cwd.as_os_str().as_bytes()).ok()?;
     // Construct argv and envp before fork; the child only calls libc.
     let mut env: Vec<CString> = std::env::vars_os()
-        .filter(|(k, _)| k != "TERM" && k != "COLORTERM" && k != "PWD")
+        .filter(|(k, _)| {
+            // Identity of a terminal Files itself was started from.
+            !["TERM", "COLORTERM", "PWD", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "VTE_VERSION"]
+                .iter()
+                .any(|name| k == name)
+        })
         .filter_map(|(k, v)| {
             let mut entry = k.as_bytes().to_vec();
             entry.push(b'=');
@@ -455,6 +490,7 @@ fn spawn_pty(cwd: &Path, cols: usize, rows: usize) -> Option<(RawFd, libc::pid_t
         .collect();
     env.push(c"TERM=xterm-256color".to_owned());
     env.push(c"COLORTERM=truecolor".to_owned());
+    env.push(c"TERM_PROGRAM=aurora-files".to_owned());
     let mut envp: Vec<_> = env.iter().map(|e| e.as_ptr()).collect();
     envp.push(std::ptr::null());
     let argv = [shell.as_ptr(), c"-i".as_ptr(), std::ptr::null()];
@@ -644,6 +680,13 @@ impl Tab {
             mouse_enabled: false,
             mouse_tracking: 0,
             sgr_mouse: false,
+            cursor_shape: CursorShape::Block,
+            focus_events: false,
+            alternate_scroll: true,
+            sync_since: None,
+            tab_stops: default_tab_stops(cols),
+            bell: false,
+            clipboard: None,
             autowrap: true,
             insert: false,
             parse: Parse::Text,
@@ -746,8 +789,8 @@ impl Tab {
         self.flush_pending();
         let start = Instant::now();
         let mut read = 0;
-        let mut buf = [0; 1024];
-        while read < READ_BUDGET && (read == 0 || start.elapsed() < Duration::from_millis(2)) {
+        let mut buf = [0; 16 * 1024];
+        while read < READ_BUDGET && (read == 0 || start.elapsed() < READ_TIME) {
             let n = unsafe { libc::read(self.pty, buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
                 self.feed_bytes(&buf[..n as usize]);
@@ -773,12 +816,35 @@ impl Tab {
         read > 0 || self.dead
     }
 
+    /// PTY descriptor to wait on, and whether queued input still has to go out.
+    pub fn poll_fd(&self) -> Option<(RawFd, bool)> {
+        (!self.dead && self.pty >= 0).then_some((self.pty, !self.pending.is_empty()))
+    }
+
+    /// The program is between "begin" and "end synchronized update": keep the
+    /// previous frame on screen until it finishes or takes too long.
+    pub fn synchronizing(&self) -> bool {
+        self.sync_since.is_some_and(|since| since.elapsed() < SYNC_LIMIT)
+    }
+
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.bell)
+    }
+
+    /// Text the program asked to put on the clipboard with OSC 52.
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.clipboard.take()
+    }
+
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let (cols, rows) = dimensions(cols, rows);
         if (cols, rows) == (self.cols, self.rows) {
             return;
         }
         self.screen_generation += 1;
+        for x in self.tab_stops.len()..cols {
+            self.tab_stops.push(x % 8 == 0);
+        }
         if self.pty >= 0 {
             unsafe {
                 libc::ioctl(self.pty, libc::TIOCSWINSZ, &winsize(cols, rows));
@@ -1087,7 +1153,9 @@ impl Tab {
             } else {
                 self.osc(&contents);
             }
-            self.sequence = contents;
+            if contents.capacity() <= MAX_OSC * 2 {
+                self.sequence = contents;
+            }
         }
         self.sequence.clear();
     }
@@ -1109,7 +1177,8 @@ impl Tab {
                         self.parse = Parse::Text;
                     }
                 } else if osc && !ch.is_control() {
-                    self.append(ch, 4096);
+                    let clipboard = self.sequence.starts_with("52;");
+                    self.append(ch, if clipboard { MAX_OSC_CLIPBOARD } else { MAX_OSC });
                 }
                 return;
             }
@@ -1137,7 +1206,7 @@ impl Tab {
                 return;
             }
             '\t' => {
-                self.screen.cur_x = ((self.cur_x / 8 + 1) * 8).min(self.cols - 1);
+                self.screen.cur_x = self.next_tab(self.cur_x);
                 self.screen.wrap = false;
                 return;
             }
@@ -1152,6 +1221,10 @@ impl Tab {
             }
             '\x0e' | '\x0f' => {
                 self.screen.charset = usize::from(ch == '\x0e');
+                return;
+            }
+            '\x07' => {
+                self.bell = true;
                 return;
             }
             ch if ch.is_control() => return,
@@ -1172,13 +1245,17 @@ impl Tab {
                         self.screen.cur_x = 0;
                         self.index(true, None);
                     }
+                    'H' => {
+                        let x = self.cur_x;
+                        self.tab_stops[x] = true;
+                    }
                     '7' => self.screen.saved = self.cursor(),
                     '8' => {
                         let c = self.saved.clone();
                         self.screen.restore(c);
                     }
                     '=' | '>' => self.application_keypad = ch == '=',
-                    'Z' => self.reply(b"\x1b[?1;2c"),
+                    'Z' => self.reply(PRIMARY_ATTRIBUTES),
                     'c' => self.reset(),
                     _ => {}
                 }
@@ -1186,6 +1263,8 @@ impl Tab {
             Parse::Designate(bank) => {
                 if matches!(bank, '(' | ')') {
                     self.screen.graphics[usize::from(bank == ')')] = ch == '0';
+                } else if bank == '#' && ch == '8' {
+                    self.alignment_test();
                 }
                 self.parse = Parse::Text;
             }
@@ -1202,6 +1281,62 @@ impl Tab {
         }
     }
 
+    fn next_tab(&self, x: usize) -> usize {
+        (x + 1..self.cols)
+            .find(|&at| self.tab_stops[at])
+            .unwrap_or(self.cols - 1)
+    }
+
+    fn previous_tab(&self, x: usize) -> usize {
+        (0..x).rev().find(|&at| self.tab_stops[at]).unwrap_or(0)
+    }
+
+    /// DECALN: fill the screen with E and drop the margins.
+    fn alignment_test(&mut self) {
+        self.screen_generation += 1;
+        let s = &mut self.screen;
+        (s.top, s.bottom, s.origin) = (0, s.rows - 1, false);
+        let cell = Cell { ch: 'E', printed: true, ..Cell::default() };
+        for row in &mut s.grid {
+            row.erase(&cell);
+        }
+        s.home();
+    }
+
+    /// DECSTR: back to default modes without touching the text on screen.
+    fn soft_reset(&mut self) {
+        let s = &mut self.screen;
+        (s.top, s.bottom, s.origin, s.wrap) = (0, s.rows - 1, false, false);
+        s.pen = Cell::default();
+        s.saved = Cursor::default();
+        s.graphics = [false; 2];
+        s.charset = 0;
+        self.cursor_visible = true;
+        self.cursor_shape = CursorShape::Block;
+        self.application_cursor = false;
+        self.application_keypad = false;
+        self.autowrap = true;
+        self.insert = false;
+    }
+
+    /// Current value of a private mode, or None for modes not implemented.
+    fn mode_state(&self, mode: usize) -> Option<bool> {
+        Some(match mode {
+            1 => self.application_cursor,
+            6 => self.origin,
+            7 => self.autowrap,
+            25 => self.cursor_visible,
+            47 | 1047 | 1049 => self.alternate_screen,
+            9 | 1000 | 1002 | 1003 => usize::from(self.mouse_tracking) == mode,
+            1004 => self.focus_events,
+            1006 => self.sgr_mouse,
+            1007 => self.alternate_scroll,
+            2004 => self.bracketed_paste,
+            2026 => self.sync_since.is_some(),
+            _ => return None,
+        })
+    }
+
     fn reset(&mut self) {
         self.screen_instance += 1;
         self.screen_generation += 1;
@@ -1216,6 +1351,11 @@ impl Tab {
         self.mouse_enabled = false;
         self.mouse_tracking = 0;
         self.sgr_mouse = false;
+        self.cursor_shape = CursorShape::Block;
+        self.focus_events = false;
+        self.alternate_scroll = true;
+        self.sync_since = None;
+        self.tab_stops = default_tab_stops(self.cols);
         self.cursor_visible = true;
         self.autowrap = true;
         self.insert = false;
@@ -1226,6 +1366,10 @@ impl Tab {
         if bytes.len() <= WRITE_BUDGET.saturating_sub(self.pending.len()) {
             self.pending.extend(bytes);
         }
+    }
+    fn reply_color(&mut self, op: &str, c: Color) {
+        let (r, g, b) = (u16::from(c.r) * 257, u16::from(c.g) * 257, u16::from(c.b) * 257);
+        self.reply(format!("\x1b]{op};rgb:{r:04x}/{g:04x}/{b:04x}\x1b\\").as_bytes());
     }
     fn osc(&mut self, body: &str) {
         let Some((op, value)) = body.split_once(';') else {
@@ -1238,17 +1382,25 @@ impl Tab {
                     self.cwd = path;
                 }
             }
-            "10" | "11" if value == "?" => {
-                let c = if op == "10" { TERM_FG } else { TERM_BG };
-                self.reply(
-                    format!(
-                        "\x1b]{op};rgb:{:04x}/{:04x}/{:04x}\x1b\\",
-                        u16::from(c.r) * 257,
-                        u16::from(c.g) * 257,
-                        u16::from(c.b) * 257
-                    )
-                    .as_bytes(),
-                );
+            "10" | "11" | "12" if value == "?" => {
+                self.reply_color(op, if op == "11" { TERM_BG } else { TERM_FG });
+            }
+            "4" => {
+                // Pairs of palette index and colour; only queries are answered.
+                let mut parts = value.split(';');
+                while let (Some(index), Some(spec)) = (parts.next(), parts.next()) {
+                    if let (Ok(i), "?") = (index.parse::<u8>(), spec) {
+                        self.reply_color(&format!("4;{i}"), color_256(usize::from(i)));
+                    }
+                }
+            }
+            "52" => {
+                // Programs may set the clipboard. Reading it back is refused.
+                let data = value.split_once(';').map_or("", |(_, data)| data);
+                let text = base64(data).and_then(|bytes| String::from_utf8(bytes).ok());
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    self.clipboard = Some(text);
+                }
             }
             _ => {}
         }
@@ -1258,6 +1410,27 @@ impl Tab {
         if action == 'm' && !body.starts_with(['?', '>']) {
             self.sgr(body);
             return;
+        }
+        match (action, body) {
+            ('p', "!") => return self.soft_reset(),
+            ('p', _) => {
+                let query = body.strip_prefix('?').and_then(|b| b.strip_suffix('$'));
+                if let Some(mode) = query.and_then(|b| b.parse::<usize>().ok()) {
+                    let state = self.mode_state(mode).map_or(0, |on| if on { 1 } else { 2 });
+                    self.reply(format!("\x1b[?{mode};{state}$y").as_bytes());
+                }
+                return;
+            }
+            ('q', _) => {
+                self.cursor_shape = match body.strip_suffix(' ') {
+                    Some("" | "0" | "1" | "2") => CursorShape::Block,
+                    Some("3" | "4") => CursorShape::Underline,
+                    Some("5" | "6") => CursorShape::Bar,
+                    _ => return,
+                };
+                return;
+            }
+            _ => {}
         }
         let (private, body) = if let Some(rest) = body.strip_prefix('?') {
             ('?', rest)
@@ -1280,7 +1453,7 @@ impl Tab {
         }
         match (private, action, p) {
             (' ', 'c', 0) => {
-                self.reply(b"\x1b[?1;2c");
+                self.reply(PRIMARY_ATTRIBUTES);
                 return;
             }
             ('>', 'c', 0) => {
@@ -1319,12 +1492,23 @@ impl Tab {
             }
             'C' | 'a' => self.screen.cur_x = x.saturating_add(n).min(self.cols - 1),
             'D' => self.screen.cur_x = x.saturating_sub(n),
-            'I' => {
-                self.screen.cur_x = (x / 8 + n.min(self.cols))
-                    .saturating_mul(8)
-                    .min(self.cols - 1)
+            'I' | 'Z' => {
+                for _ in 0..n.min(self.cols) {
+                    self.screen.cur_x = if action == 'I' {
+                        self.next_tab(self.cur_x)
+                    } else {
+                        self.previous_tab(self.cur_x)
+                    };
+                }
             }
-            'Z' => self.screen.cur_x = (x.saturating_sub(1) / 8).saturating_sub(n - 1) * 8,
+            'g' => {
+                match p {
+                    0 => self.tab_stops[x] = false,
+                    3 => self.tab_stops.fill(false),
+                    _ => {}
+                }
+                return;
+            }
             'G' | '`' => self.screen.cur_x = n.min(self.cols) - 1,
             'd' => self.screen.set_y(p),
             'H' | 'f' => {
@@ -1454,7 +1638,10 @@ impl Tab {
                 }
                 self.mouse_enabled = self.mouse_tracking != 0;
             }
+            ('?', 1004) => self.focus_events = on,
             ('?', 1006) => self.sgr_mouse = on,
+            ('?', 1007) => self.alternate_scroll = on,
+            ('?', 2026) => self.sync_since = on.then(Instant::now),
             ('?', 2004) => self.bracketed_paste = on,
             _ => {}
         }
@@ -1476,7 +1663,13 @@ impl Tab {
             match code {
                 0 => *pen = Cell::default(),
                 1 => pen.bold = true,
-                22 => pen.bold = false,
+                2 => pen.dim = true,
+                22 => (pen.bold, pen.dim) = (false, false),
+                8 => pen.hidden = true,
+                28 => pen.hidden = false,
+                9 => pen.strike = true,
+                29 => pen.strike = false,
+                21 => pen.underline = true,
                 4 => pen.underline = parts.next() != Some("0"),
                 24 => pen.underline = false,
                 7 => pen.inverse = true,
@@ -1538,8 +1731,156 @@ fn extended_color<'a>(
     }
 }
 
+fn default_tab_stops(cols: usize) -> Vec<bool> {
+    (0..cols).map(|x| x % 8 == 0).collect()
+}
+
+fn base64(data: &str) -> Option<Vec<u8>> {
+    let data = data.trim_end_matches('=');
+    let mut out = Vec::with_capacity(data.len() * 3 / 4);
+    let (mut bits, mut count) = (0u32, 0);
+    for b in data.bytes() {
+        let value = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Re-wrap the main screen and its history to a new width, so narrowing the
+/// window loses no text and widening it joins wrapped lines again.
+fn reflow(s: &mut Screen, history: &mut History, cols: usize, rows: usize) {
+    let blank = Cell::default();
+    let blank_cell = |c: &Cell| c.is_padding() && c.bg == TERM_BG;
+    let grid_top = history.lines.len();
+    let first_line = history.first_line;
+    let cursor_row = grid_top + s.cur_y;
+    let saved_row = grid_top + s.saved.y;
+    let mut old: Vec<Row> = std::mem::take(history).lines.into();
+    old.append(&mut s.grid);
+    let used = old
+        .iter()
+        .rposition(|row| row.wrap_end.is_some() || !row.cells.iter().all(blank_cell))
+        .map_or(0, |last| last + 1)
+        .max(cursor_row + 1);
+    let was_full = used == old.len();
+    old.truncate(used);
+
+    // Marks to carry over: top of the old screen, cursor, saved cursor.
+    let marks = [
+        (grid_top, 0),
+        (cursor_row, s.cur_x + usize::from(s.wrap)),
+        (saved_row, s.saved.x + usize::from(s.saved.wrap)),
+    ];
+    let mut moved = [(0, 0); 3];
+    let mut out: Vec<Row> = Vec::with_capacity(old.len());
+    let mut line: Vec<Cell> = Vec::new();
+    let mut offsets = [None; 3];
+    for (index, mut row) in old.into_iter().enumerate() {
+        for (mark, offset) in marks.iter().zip(&mut offsets) {
+            if mark.0 == index {
+                *offset = Some(line.len() + mark.1);
+            }
+        }
+        let end = row.wrap_end.unwrap_or_else(|| {
+            row.cells.iter().rposition(|c| !blank_cell(c)).map_or(0, |last| last + 1)
+        });
+        row.cells.truncate(end);
+        line.append(&mut row.cells);
+        if row.wrap_end.is_some() && index + 1 < used {
+            continue;
+        }
+        // The cursor may stand beyond the text of its line.
+        let wanted = offsets.iter().flatten().max().map_or(0, |&at| at.min(line.len() + cols));
+        if wanted > line.len() {
+            line.resize(wanted, blank.clone());
+        }
+        if cols == 1 {
+            line.retain(|c| !c.continuation);
+            for c in line.iter_mut().filter(|c| c.wide) {
+                (c.ch, c.wide) = ('\u{fffd}', false);
+            }
+        }
+        let total = line.len();
+        let mut start = 0;
+        let mut cells = std::mem::take(&mut line).into_iter();
+        loop {
+            let mut end = (start + cols).min(total);
+            if end < total && cells.as_slice()[end - start].continuation {
+                end -= 1;
+            }
+            let last = end == total;
+            for (slot, offset) in offsets.iter_mut().enumerate() {
+                if let Some(at) = *offset {
+                    if at < end || last {
+                        moved[slot] = (out.len(), at.saturating_sub(start));
+                        *offset = None;
+                    }
+                }
+            }
+            let mut row: Vec<Cell> = Vec::with_capacity(cols);
+            row.extend(cells.by_ref().take(end - start));
+            row.resize(cols, blank.clone());
+            out.push(Row { cells: row, wrap_end: (!last).then_some(end - start) });
+            start = end;
+            if last {
+                break;
+            }
+        }
+    }
+
+    let (top, cursor, saved) = (moved[0].0, moved[1], moved[2]);
+    let bottom = out.len().saturating_sub(rows);
+    let start = if was_full {
+        bottom
+    } else {
+        top.saturating_sub(rows.saturating_sub(s.rows)).max(bottom)
+    }
+    .min(cursor.0);
+    s.grid = out.split_off(start);
+    if s.grid.len() > rows {
+        s.grid.truncate(rows);
+        s.grid[rows - 1].wrap_end = None;
+    }
+    s.grid.resize_with(rows, || Row::new(cols, &blank));
+    history.first_line = first_line;
+    for row in out {
+        history.push(row);
+    }
+    s.scrollback = s.scrollback.min(history.lines.len());
+    (s.cur_y, s.cur_x, s.wrap) = (cursor.0 - start, cursor.1.min(cols - 1), cursor.1 >= cols);
+    s.saved.y = saved.0.saturating_sub(start).min(rows - 1);
+    (s.saved.x, s.saved.wrap) = (saved.1.min(cols - 1), saved.1 >= cols);
+    set_size(s, cols, rows);
+}
+
+/// Full-screen margins follow the new geometry. Keep custom margins when
+/// both ends still exist; full-screen apps can then respond to SIGWINCH.
+fn set_size(s: &mut Screen, cols: usize, rows: usize) {
+    if s.top == 0 && s.bottom + 1 == s.rows || s.bottom >= rows {
+        s.top = 0;
+        s.bottom = rows - 1;
+    }
+    s.cols = cols;
+    s.rows = rows;
+}
+
 fn resize_screen(s: &mut Screen, cols: usize, rows: usize, mut history: Option<&mut History>) {
     let old_cols = s.cols;
+    if let Some(h) = history.as_mut().filter(|_| cols != old_cols) {
+        return reflow(s, h, cols, rows);
+    }
     let removed = (s.cur_y + 1).saturating_sub(rows);
     if removed > 0 {
         for row in s.grid.drain(..removed) {
@@ -1582,14 +1923,7 @@ fn resize_screen(s: &mut Screen, cols: usize, rows: usize, mut history: Option<&
     s.saved.y = s.saved.y.min(rows - 1);
     s.wrap &= old_cols == cols;
     s.saved.wrap &= old_cols == cols;
-    s.cols = cols;
-    // Full-screen margins follow the new geometry. Keep custom margins when
-    // both ends still exist; full-screen apps can then respond to SIGWINCH.
-    if s.top == 0 && s.bottom + 1 == s.rows || s.bottom >= rows {
-        s.top = 0;
-        s.bottom = rows - 1;
-    }
-    s.rows = rows;
+    set_size(s, cols, rows);
 }
 
 fn osc_directory(value: &str) -> Option<PathBuf> {
@@ -1789,7 +2123,7 @@ mod tests {
         t.feed_bytes(b"\x1b[2;4r\x1b[?6h\x1b[2;3H\x1b[?6n\x1b[5n\x1b[c\x1b[>c\x1b[18t");
         assert_eq!(
             t.pending.make_contiguous(),
-            b"\x1b[1;4R\x1b[?2;3R\x1b[0n\x1b[?1;2c\x1b[>0;1;0c\x1b[8;4;4t"
+            b"\x1b[1;4R\x1b[?2;3R\x1b[0n\x1b[?62;22c\x1b[>0;1;0c\x1b[8;4;4t"
         );
         t.feed_bytes(b"\x1b7\x1b[1;1H\x1b8!");
         assert_eq!(t.grid[2].cells[2].ch, '!');
@@ -1863,9 +2197,9 @@ mod tests {
         assert_eq!(t.display_row_wrap_end(0), Some(4));
         t.feed_bytes(b"\x1b[?1049l");
         assert!(t.screen_generation() > alt_gen);
-        assert_eq!(t.display_row_wrap_end(0), Some(4));
-        assert_eq!(line(&t, 0), "ab");
-        assert_eq!(line(&t, 1), "x");
+        // The wider main screen joined the wrapped line, the narrower one splits it.
+        assert_eq!(t.display_row_wrap_end(0), None);
+        assert_eq!(line(&t, 0), "ab  x");
         t.resize(3, 4);
         assert_eq!(t.display_row_wrap_end(0), Some(3));
         let generation = t.screen_generation();
@@ -1896,6 +2230,7 @@ mod tests {
     #[test]
     fn wide_overwrite_erase_delete_and_resize_leave_no_orphans() {
         let mut t = tab(6, 3);
+        t.feed_bytes(b"\x1b[?1049h"); // full-screen programs repaint instead of reflowing
         t.feed_bytes("ab界e\u{301}X".as_bytes());
         assert_eq!(t.grid[0].cells[4].text(), "e\u{301}");
         t.feed_bytes(b"\x1b[1;4H!");
@@ -2062,25 +2397,91 @@ mod tests {
     #[test]
     fn busy_producer_is_bounded_and_tail_drains_after_exit() {
         let (mut t, mut writer) = socket_tab();
-        let payload = [b'X'; READ_BUDGET * 3];
-        writer.write_all(&payload).unwrap();
-        writer.write_all(b"\r\nfinal").unwrap();
-        drop(writer);
-        assert!(t.poll());
-        assert!(!t.dead);
-        let mut remaining: libc::c_int = 0;
-        assert_eq!(
-            unsafe { libc::ioctl(t.pty, libc::FIONREAD, &mut remaining) },
-            0
-        );
-        assert!(remaining as usize >= payload.len() - READ_BUDGET);
-        for _ in 0..1000 {
-            t.poll();
-            if t.dead {
-                break;
-            }
+        let producer = std::thread::spawn(move || {
+            writer.write_all(&vec![b'X'; READ_BUDGET * 3]).unwrap();
+            writer.write_all(b"\r\nfinal").unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut turns = 0;
+        while !t.dead {
+            turns += usize::from(t.poll());
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
         }
+        producer.join().unwrap();
+        assert!(turns > 3, "one turn must not drain an endless producer");
         assert!(t.dead);
         assert_eq!(line(&t, t.cur_y), "final");
+    }
+
+    #[test]
+    fn narrowing_and_widening_rewraps_text_and_keeps_the_cursor_on_it() {
+        let mut t = tab(10, 4);
+        t.feed_bytes(b"0123456789abcdef\r\nshort\r\n$ ");
+        assert_eq!((t.cur_x, t.cur_y), (2, 3));
+        t.resize(4, 4);
+        assert_eq!((0..4).map(|y| line(&t, y)).collect::<Vec<_>>(), ["cdef", "shor", "t", "$"]);
+        assert_eq!((t.cur_x, t.cur_y), (2, 3));
+        assert_eq!(t.history.lines.len(), 3);
+        t.resize(20, 4);
+        t.scroll_view(9);
+        assert_eq!(line(&t, 0), "0123456789abcdef");
+        t.scroll_to_bottom();
+        t.feed_bytes(b"ls");
+        assert!((0..4).any(|y| line(&t, y) == "$ ls"));
+        // A wide character that no longer fits moves to the next row whole.
+        let mut t = tab(6, 3);
+        t.feed_bytes("ab界c".as_bytes());
+        t.resize(3, 3);
+        assert_eq!((line(&t, 0), line(&t, 1)), ("ab".into(), "界c".into()));
+        t.resize(1, 3);
+        t.resize(8, 3);
+        assert_eq!(t.cols, 8);
+    }
+
+    #[test]
+    fn a_cleared_screen_stays_at_the_top_when_the_width_changes() {
+        let mut t = tab(8, 3);
+        t.feed_bytes(b"1\r\n2\r\n3\r\n4\r\n5\x1b[H\x1b[2J$ ");
+        t.resize(6, 3);
+        assert_eq!((line(&t, 0), t.cur_x, t.cur_y), ("$".into(), 2, 0));
+        assert_eq!(t.history.lines.len(), 2);
+    }
+
+    #[test]
+    fn custom_tab_stops_cursor_shapes_and_soft_reset() {
+        let mut t = tab(20, 2);
+        t.feed_bytes(b"\x1b[3g\x1b[1;5H\x1bH\r\t");
+        assert_eq!(t.cur_x, 4);
+        t.feed_bytes(b"\t");
+        assert_eq!(t.cur_x, 19);
+        t.feed_bytes(b"\x1b[Z");
+        assert_eq!(t.cur_x, 4);
+        t.feed_bytes(b"\x1b[6 q\x1b[?25l\x1b[2;9m");
+        assert_eq!(t.cursor_shape, CursorShape::Bar);
+        assert!(t.pen.dim && t.pen.strike);
+        t.feed_bytes(b"\x1b[!p");
+        assert!(t.cursor_visible && t.cursor_shape == CursorShape::Block && !t.pen.dim);
+        t.feed_bytes(b"\x1b#8");
+        assert_eq!(line(&t, 1), "E".repeat(20));
+    }
+
+    #[test]
+    fn mode_queries_clipboard_bell_and_synchronized_updates() {
+        let mut t = tab(20, 2);
+        t.feed_bytes(b"\x1b[?2026$p\x1b[?2026h\x1b[?2026$p\x1b[?7777$p\x1b]4;1;?\x07");
+        assert!(t.synchronizing());
+        t.feed_bytes(b"\x1b[?2026l");
+        assert!(!t.synchronizing());
+        assert_eq!(
+            t.pending.iter().copied().collect::<Vec<_>>(),
+            b"\x1b[?2026;2$y\x1b[?2026;1$y\x1b[?7777;0$y\x1b]4;1;rgb:bebe/3a3a/4242\x1b\\"
+        );
+        assert!(!t.take_bell()); // BEL that ends an OSC is not a bell
+        t.feed_bytes(b"\x07\x1b]52;c;5pel5pys\x07");
+        assert!(t.take_bell() && !t.take_bell());
+        assert_eq!(t.take_clipboard().as_deref(), Some("日本"));
+        t.feed_bytes(b"\x1b]52;c;?\x07");
+        assert_eq!(t.take_clipboard(), None);
     }
 }

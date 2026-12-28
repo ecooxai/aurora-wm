@@ -323,7 +323,7 @@ impl Aurora {
             return Ok(());
         }
         if mapping.keysyms.contains(&0xffe9) || mapping.keysyms.contains(&0xffea) {
-            self.reset_alt_tab_sequence();
+            self.poll_app_switcher(false)?;
         }
         Ok(())
     }
@@ -501,6 +501,10 @@ impl Aurora {
     pub(crate) fn reset_alt_tab_sequence(&mut self) {
         self.alt_tab_index = 0;
         self.alt_tab_windows.clear();
+        if self.switcher_until.is_some() {
+            // Another key ends the switch at once; releasing Alt is polled.
+            self.hide_app_switcher();
+        }
     }
 
     pub(crate) fn alt_tab_start_window(
@@ -580,6 +584,7 @@ impl Aurora {
         };
         self.focus_window(next)?;
         self.redraw_dock()?;
+        self.show_app_switcher()?;
         self.conn.flush()?;
         Ok(())
     }

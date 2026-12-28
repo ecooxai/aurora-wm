@@ -500,10 +500,7 @@ pub(crate) fn fast_text_width_cols(
             if ch == '\t' {
                 space * 4.0
             } else {
-                font.glyph(ch)
-                    .scaled(scale)
-                    .h_metrics()
-                    .advance_width
+                crate::japanese::advance(font, ch, scale)
                     .max(space)
             }
         })
@@ -528,10 +525,7 @@ pub(crate) fn cursor_col_for_x(font: &Font<'static>, line: &str, x: i32, size: f
         let advance = if ch == '\t' {
             space * 4.0
         } else {
-            font.glyph(ch)
-                .scaled(scale)
-                .h_metrics()
-                .advance_width
+            crate::japanese::advance(font, ch, scale)
                 .max(space)
         };
         let next = width + advance;

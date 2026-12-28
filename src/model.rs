@@ -75,6 +75,22 @@ pub(crate) static WALLPAPERS: &[WallpaperAsset] = &[
         name: "Violet rooftop",
         bytes: include_bytes!("../wallpaper/0e8ff753-7bc4-4ee2-a7f2-ce67a2d41677.png"),
     },
+    WallpaperAsset {
+        name: "Summer hill",
+        bytes: include_bytes!("../wallpaper/summer-hill.png"),
+    },
+    WallpaperAsset {
+        name: "Sunset stop",
+        bytes: include_bytes!("../wallpaper/sunset-stop.png"),
+    },
+    WallpaperAsset {
+        name: "Blossom river",
+        bytes: include_bytes!("../wallpaper/blossom-river.png"),
+    },
+    WallpaperAsset {
+        name: "Moonlit town",
+        bytes: include_bytes!("../wallpaper/moonlit-town.png"),
+    },
 ];
 
 /// Violet rooftop, the third wallpaper, is the default.
@@ -297,6 +313,7 @@ pub(crate) struct SettingsState {
     pub(crate) auto_power_saver_input: String,
     pub(crate) auto_power_saver_editing: bool,
     pub(crate) auto_power_saver_slider_dragging: bool,
+    pub(crate) sleep_slider_dragging: bool,
     /// Saved wallpaper choice, an index into `WALLPAPERS`.
     pub(crate) wallpaper_index: usize,
     pub(crate) selected_mode: usize,
@@ -354,7 +371,7 @@ impl Default for SettingsState {
             tab: SettingsTab::Display,
             startup_scope: Default::default(),
             list: Default::default(),
-            sleep_after_secs: read_u32_setting("sleep_after_secs", 600).min(7200),
+            sleep_after_secs: crate::system::saved_sleep_after_secs(),
             brightness_percent: read_u32_setting("brightness_percent", 100).clamp(10, 100) as u8,
             gdk_scale: saved_gdk_scale(),
             compositor_enabled: read_bool_setting("compositor_enabled", false),
@@ -362,7 +379,7 @@ impl Default for SettingsState {
             display_selector: Default::default(),
             display_cursor: 0,
             display_key_focus: false,
-            dock_in_topbar: read_bool_setting("dock_in_topbar", false),
+            dock_in_topbar: read_bool_setting("dock_in_topbar", true),
             topbar_icons: TopbarIcons {
                 keyboard: read_bool_setting("topbar_keyboard", true),
                 clipboard: read_bool_setting("topbar_clipboard", true),
@@ -378,6 +395,7 @@ impl Default for SettingsState {
             auto_power_saver_input: auto_power_saver_minutes.to_string(),
             auto_power_saver_editing: false,
             auto_power_saver_slider_dragging: false,
+            sleep_slider_dragging: false,
             wallpaper_index: saved_wallpaper_index(),
             selected_mode: 0,
             scroll: 0,
@@ -593,6 +611,14 @@ impl SystemSampler {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ClientProps {
+    pub(crate) class: Option<String>,
+    pub(crate) title: Option<String>,
+    /// Icon pixels by logical size; `None` when the client has no icon.
+    pub(crate) icons: HashMap<i32, Option<std::rc::Rc<Vec<u8>>>>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct UiWindows {
     pub(crate) topbar: Window,
@@ -613,6 +639,7 @@ pub(crate) struct UiWindows {
     pub(crate) confirm_dialog: Window,
     pub(crate) welcome: Window,
     pub(crate) startup_badge: Window,
+    pub(crate) app_switcher: Window,
     pub(crate) tooltip: Window,
 }
 
@@ -1360,7 +1387,13 @@ pub(crate) struct Aurora {
     pub(crate) folder_press: Option<FolderPress>,
     pub(crate) xdnd_source: Option<Window>,
     pub(crate) dock_last_click: Option<DockClickState>,
-    pub(crate) icon_cache: HashMap<String, Option<Vec<u8>>>,
+    pub(crate) atoms: std::cell::RefCell<HashMap<Vec<u8>, Atom>>,
+    /// Properties and icons of managed clients, dropped on PropertyNotify.
+    pub(crate) client_props: std::cell::RefCell<HashMap<Window, ClientProps>>,
+    pub(crate) touch_pan: Option<crate::touch_pan::TouchPan>,
+    /// While the Alt+Tab overlay is shown: the earliest time it may close.
+    pub(crate) switcher_until: Option<Instant>,
+    pub(crate) wallpaper_previews_rx: Option<Receiver<(usize, Vec<u8>)>>,
     pub(crate) last_clock_label: String,
     /// Topbar clock shows the full date only after a click; time-only by default.
     pub(crate) clock_show_date: bool,

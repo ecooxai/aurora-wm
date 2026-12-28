@@ -136,6 +136,31 @@ pub(crate) fn auto_power_saver_slider_x(minutes: u32, left: i32, width: i32) -> 
         / i64::from(AUTO_POWER_SAVER_MAX_MINUTES - AUTO_POWER_SAVER_MIN_MINUTES)) as i32
 }
 
+/// Minutes for a position on the "Sleep after" slider: single minutes up to
+/// 10, then steps of 5 up to an hour and 10 beyond. 0 is never.
+pub(crate) fn sleep_minutes_from_slider(x: i32, left: i32, width: i32) -> u32 {
+    let raw = (x - left).clamp(0, width.max(1)) as u32 * SLEEP_AFTER_MAX_MINUTES / width.max(1) as u32;
+    let step = match raw { 0..=10 => 1, 11..=60 => 5, _ => 10 };
+    ((raw + step / 2) / step * step).min(SLEEP_AFTER_MAX_MINUTES)
+}
+
+pub(crate) fn sleep_slider_x(secs: u32, left: i32, width: i32) -> i32 {
+    left + (i64::from(secs.min(SLEEP_AFTER_MAX_SECS)) * i64::from(width) / i64::from(SLEEP_AFTER_MAX_SECS)) as i32
+}
+
+#[cfg(test)]
+#[test]
+fn sleep_slider_covers_never_to_a_thousand_minutes() {
+    assert_eq!(sleep_minutes_from_slider(-50, 10, 400), 0);
+    assert_eq!(sleep_minutes_from_slider(10, 10, 400), 0);
+    assert_eq!(sleep_minutes_from_slider(410, 10, 400), 1000);
+    assert_eq!(sleep_minutes_from_slider(9999, 10, 400), 1000);
+    for minutes in [0, 5, 60, 100, 500, 1000] {
+        let x = sleep_slider_x(minutes * 60, 10, 1000);
+        assert_eq!(sleep_minutes_from_slider(x, 10, 1000), minutes);
+    }
+}
+
 pub(crate) fn draw_info_row(c: &mut Canvas, font: &Font<'static>, x: i32, y: i32, key: &str, value: &str) {
     c.draw_text(font, key, x, y, 12.0, MUTED);
     c.draw_text(font, value, x + 62, y, 12.0, INK);
@@ -823,8 +848,7 @@ pub(crate) fn draw_sidebar_about_icon(c: &mut Canvas, cx: i32, cy: i32, color: C
 pub(crate) fn draw_dock_icon(c: &mut Canvas, idx: usize, cx: i32, cy: i32) {
     match idx {
         0 => draw_apps_icon(c, cx, cy, BLUE),
-        1 => draw_folder_icon(c, cx, cy, MINT_DARK),
-        _ => draw_gear_icon(c, cx, cy, SOFT_INK),
+        _ => draw_folder_icon(c, cx, cy, MINT_DARK),
     }
 }
 
@@ -963,18 +987,36 @@ pub(crate) fn draw_camera_icon(c: &mut Canvas, cx: i32, cy: i32, color: Color) {
 }
 
 pub(crate) fn draw_record_icon(c: &mut Canvas, cx: i32, cy: i32, color: Color) {
-    draw_record_camera(c, cx - 12, cy, 18, color);
+    draw_video_frame(c, cx, cy, 26, 20, color);
+    draw_play_mark(c, cx, cy, 10, TOPBAR_GLYPH);
 }
 
-pub(crate) fn draw_record_camera(c: &mut Canvas, x: i32, cy: i32, width: i32, color: Color) {
-    // Preserve the idle camera's 16-pixel body height as the timer widens it.
-    c.draw_round_rect(x, cy - RECORD_CAMERA_HEIGHT / 2, width, RECORD_CAMERA_HEIGHT, 4, color);
-    for dx in 0..6 {
-        let half_height = 3 + dx / 2;
-        c.draw_rect(x + width + 1 + dx, cy - half_height, 1, half_height * 2 + 1, color);
+/// A video picture frame with film perforations along both sides.
+pub(crate) fn draw_video_frame(c: &mut Canvas, cx: i32, cy: i32, w: i32, h: i32, color: Color) {
+    let (x, y) = (cx - w / 2, cy - h / 2);
+    c.draw_round_rect(x, y, w, h, 5, color);
+    for row in 0..3 {
+        let hole_y = y + h * (2 * row + 1) / 6 - 1;
+        for hole_x in [x + 2, x + w - 4] {
+            c.draw_rect(hole_x, hole_y, 2, 2, TOPBAR_GLYPH);
+        }
     }
-    let highlight = if color == RED_LIGHT { Color::rgb(255, 219, 224) } else { Color::rgb(220, 240, 253) };
-    c.draw_line(x + 3, cy - 5, x + width - 4, cy - 5, 1, highlight);
+}
+
+/// Right-pointing triangle centred on its visual weight.
+pub(crate) fn draw_play_mark(c: &mut Canvas, cx: i32, cy: i32, size: i32, color: Color) {
+    let half = size / 2;
+    for dx in 0..size {
+        let reach = half * (size - dx) / size;
+        c.draw_rect(cx - half + 1 + dx, cy - reach, 1, reach * 2 + 1, color);
+    }
+}
+
+/// Two upright bars.
+pub(crate) fn draw_pause_mark(c: &mut Canvas, cx: i32, cy: i32, size: i32, color: Color) {
+    let bar = (size * 3 / 10).max(2);
+    c.draw_round_rect(cx - size / 2, cy - size / 2, bar, size, 1, color);
+    c.draw_round_rect(cx + size / 2 - bar, cy - size / 2, bar, size, 1, color);
 }
 
 pub(crate) fn draw_folder_icon(c: &mut Canvas, cx: i32, cy: i32, _color: Color) {
@@ -982,6 +1024,18 @@ pub(crate) fn draw_folder_icon(c: &mut Canvas, cx: i32, cy: i32, _color: Color) 
     c.draw_round_rect(cx - 13, cy - 6, 26, 18, 4, Color::rgb(137, 199, 238));
     c.draw_round_rect(cx - 13, cy - 3, 26, 15, 4, BLUE_LIGHT);
     c.draw_line(cx - 9, cy, cx + 8, cy, 1, Color::rgb(220, 240, 253));
+}
+
+/// The Files folder drawn to fill a `size` square; 28 or less is the normal icon.
+pub(crate) fn draw_folder_icon_sized(c: &mut Canvas, cx: i32, cy: i32, size: i32) {
+    if size <= 32 {
+        return draw_folder_icon(c, cx, cy, BLUE_LIGHT);
+    }
+    let v = |n: i32| n * size / 28;
+    c.draw_round_rect(cx - v(12), cy - v(10), v(12), v(7), v(3), Color::rgb(112, 179, 222));
+    c.draw_round_rect(cx - v(13), cy - v(6), v(26), v(18), v(4), Color::rgb(137, 199, 238));
+    c.draw_round_rect(cx - v(13), cy - v(3), v(26), v(15), v(4), BLUE_LIGHT);
+    c.draw_line(cx - v(9), cy, cx + v(8), cy, v(1), Color::rgb(220, 240, 253));
 }
 
 pub(crate) fn draw_home_icon(c: &mut Canvas, cx: i32, cy: i32, color: Color) {
@@ -1016,21 +1070,109 @@ pub(crate) fn draw_terminal_icon(c: &mut Canvas, cx: i32, cy: i32, color: Color)
     c.draw_line(cx + 1, cy + 5, cx + 8, cy + 5, 2, color);
 }
 
-pub(crate) fn draw_screenshot_icon(c: &mut Canvas, cx: i32, cy: i32, color: Color) {
-    let fill = if color == MINT_LIGHT {
-        Color::rgb(175, 218, 245)
-    } else {
-        color
-    };
-    let (x, y, w, h, lens) = if color == MINT_LIGHT {
-        let s = TOPBAR_ICON_SIZE;
-        (cx - s / 2, cy - s / 2, s, s, 6)
-    } else {
-        (cx - 10, cy - 8, 20, 16, 4)
-    };
-    c.draw_round_rect(x, y, w, h, 5, fill);
-    c.draw_circle(cx, cy, lens, Color::rgba(255, 255, 255, 210));
-    c.draw_circle(cx, cy, (lens - 2).max(2), fill);
+/// Glyph colour on the topbar tiles: a deeper shade of the tile's blue.
+pub(crate) const TOPBAR_GLYPH: Color = Color::rgb(88, 140, 182);
+
+/// The filled square every topbar icon sits on.
+pub(crate) fn draw_topbar_tile(c: &mut Canvas, cx: i32, cy: i32) {
+    let size = TOPBAR_ICON_SIZE;
+    c.draw_round_rect(cx - size / 2, cy - size / 2, size, size, 5, BLUE_LIGHT);
+}
+
+/// Fills the points `inside` accepts, measured from the tile's centre in
+/// logical pixels, with smooth edges at every scale.
+fn fill_glyph(c: &mut Canvas, cx: i32, cy: i32, inside: impl Fn(f32, f32) -> bool) {
+    const SAMPLES: i32 = 4;
+    let half = TOPBAR_ICON_SIZE as f32 / 2.0;
+    let left = ((cx as f32 - half) * c.s).floor() as i32;
+    let top = ((cy as f32 - half) * c.s).floor() as i32;
+    let side = (TOPBAR_ICON_SIZE as f32 * c.s).ceil() as i32;
+    for py in top..top + side {
+        for px in left..left + side {
+            let mut hits = 0;
+            for sample in 0..SAMPLES * SAMPLES {
+                let part = |n: i32| (n as f32 + 0.5) / SAMPLES as f32;
+                let x = (px as f32 + part(sample % SAMPLES)) / c.s - cx as f32;
+                let y = (py as f32 + part(sample / SAMPLES)) / c.s - cy as f32;
+                hits += i32::from(inside(x, y));
+            }
+            if hits > 0 {
+                let a = (hits * 255 / (SAMPLES * SAMPLES)) as u8;
+                c.blend_phys(px, py, Color { a, ..TOPBAR_GLYPH });
+            }
+        }
+    }
+}
+
+/// Whether a point lies in the rounded rectangle from (`l`, `t`) to (`r`, `b`).
+fn in_round(x: f32, y: f32, (l, t, r, b): (f32, f32, f32, f32), radius: f32) -> bool {
+    let dx = (l + radius - x).max(x - (r - radius)).max(0.0);
+    let dy = (t + radius - y).max(y - (b - radius)).max(0.0);
+    dx * dx + dy * dy <= radius * radius
+}
+
+/// A solid square with three keys and the space bar cut out.
+pub(crate) fn draw_topbar_keyboard_glyph(c: &mut Canvas, cx: i32, cy: i32) {
+    fill_glyph(c, cx, cy, |x, y| {
+        in_round(x, y, (-6.0, -6.0, 6.0, 6.0), 2.0)
+            && !((-3.0..-1.0).contains(&y) && (x.abs() < 1.0 || (3.0..5.0).contains(&x.abs())))
+            && !((1.0..3.0).contains(&y) && x.abs() < 3.0)
+    });
+}
+
+/// A solid board with the clip cut out.
+pub(crate) fn draw_topbar_clipboard_icon(c: &mut Canvas, cx: i32, cy: i32) {
+    draw_topbar_tile(c, cx, cy);
+    fill_glyph(c, cx, cy, |x, y| {
+        in_round(x, y, (-5.0, -6.0, 5.0, 6.0), 2.0) && !(x.abs() < 2.0 && (-4.0..-2.0).contains(&y))
+    });
+}
+
+/// The four corners of a selected area.
+pub(crate) fn draw_topbar_screenshot_icon(c: &mut Canvas, cx: i32, cy: i32) {
+    draw_topbar_tile(c, cx, cy);
+    fill_glyph(c, cx, cy, |x, y| {
+        in_round(x, y, (-6.0, -6.0, 6.0, 6.0), 1.0)
+            && (x.abs() > 4.0 || y.abs() > 4.0) && x.abs() > 2.0 && y.abs() > 2.0
+    });
+}
+
+/// A solid play triangle; the tile is the video frame.
+pub(crate) fn draw_topbar_video_icon(c: &mut Canvas, cx: i32, cy: i32) {
+    draw_topbar_tile(c, cx, cy);
+    fill_glyph(c, cx, cy, |x, y| (-4.0..=6.0).contains(&x) && y.abs() <= (6.0 - x) * 0.6);
+}
+
+/// Two solid pause bars, on the recording tile.
+pub(crate) fn draw_topbar_pause_glyph(c: &mut Canvas, cx: i32, cy: i32) {
+    fill_glyph(c, cx, cy, |x, y| (1.0..5.0).contains(&x.abs()) && y.abs() < 6.0);
+}
+
+/// A solid screen over its foot.
+pub(crate) fn draw_topbar_display_icon(c: &mut Canvas, cx: i32, cy: i32) {
+    draw_topbar_tile(c, cx, cy);
+    fill_glyph(c, cx, cy, |x, y| {
+        in_round(x, y, (-7.0, -6.0, 7.0, 3.0), 1.0) || x.abs() < 3.0 && (4.0..6.0).contains(&y)
+    });
+}
+
+/// A solid speaker with one bar of sound.
+pub(crate) fn draw_topbar_audio_icon(c: &mut Canvas, cx: i32, cy: i32) {
+    draw_topbar_tile(c, cx, cy);
+    fill_glyph(c, cx, cy, |x, y| {
+        (-6.0..2.0).contains(&x) && y.abs() < (x + 5.0).clamp(2.0, 6.0)
+            || (4.0..6.0).contains(&x) && y.abs() < 3.0
+    });
+}
+
+/// A solid radio fan in two parts.
+pub(crate) fn draw_topbar_wifi_icon(c: &mut Canvas, cx: i32, cy: i32) {
+    draw_topbar_tile(c, cx, cy);
+    fill_glyph(c, cx, cy, |x, y| {
+        let up = 5.5 - y;
+        let r = (x * x + up * up).sqrt();
+        up >= x.abs() && (r <= 5.0 || (7.5..=10.5).contains(&r))
+    });
 }
 
 /// Select all: four balanced selection corners around two selected text lines.

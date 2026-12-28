@@ -108,17 +108,6 @@ impl Aurora {
         match slot {
             0 => { self.dock_last_click = None; self.hide_dock_more_menu()?; self.toggle_app_menu()?; }
             1 => { self.dock_last_click = None; self.launch_files_from_dock()?; }
-            2 => {
-                self.dock_last_click = None;
-                self.hide_app_menu()?;
-                self.hide_dock_more_menu()?;
-                if self.settings_visible {
-                    self.settings_visible = false;
-                    self.settings_hidden_at = Some(Instant::now());
-                    self.conn.unmap_window(self.ui.settings)?;
-                    self.redraw_topbar()?;
-                } else { self.open_settings_tab(self.settings.tab)?; }
-            }
             _ => self.handle_dock_task_slot(slot - self.dock_pinned_count())?,
         }
         Ok(())
@@ -259,44 +248,16 @@ impl Aurora {
             for (idx, &window) in hidden_apps.iter().skip(self.dock_more_scroll).take(visible).enumerate() {
                 let row_y = 8 + idx as i32 * 40;
                 let active = self.active_client == Some(window);
-                c.draw_round_rect(
-                    8,
-                    row_y,
-                    i32::from(w) - 16,
-                    32,
-                    8,
-                    if active {
-                        Color::rgb(255,255,255)
-                    } else {
-                        Color::rgba(27,38,49,245)
-                    },
-                );
-
-                let icon_x = 16;
-                let icon_y = row_y + 2;
-                let title = self.window_title(window);
-                if !self.paint_window_icon(&mut c, window, icon_x, icon_y, 28)
-                    && !self.paint_desktop_icon(&mut c, window, icon_x, icon_y, 28)
-                {
-                    let mapped = self
-                        .clients
-                        .get(&window)
-                        .map(|info| info.mapped)
-                        .unwrap_or(true);
-                    draw_client_task_icon(
-                        &mut c,
-                        &self.bold,
-                        icon_x + 14,
-                        icon_y + 14,
-                        mapped,
-                        &title,
-                    );
+                if active {
+                    c.draw_round_rect(8, row_y, i32::from(w) - 16, 32, 8, Color::rgb(255, 255, 255));
                 }
+                let title = self.window_title(window);
+                self.paint_task_icon(&mut c, window, 16, row_y + 2, 28, active);
 
                 let text_x = 52;
                 let text_y = row_y + 8;
                 let display_title = compact(&title, 20);
-                c.draw_text(&self.bold, &display_title, text_x, text_y, 12.0, if active { INK } else { MINT_LIGHT });
+                c.draw_text(&self.bold, &display_title, text_x, text_y, 12.0, if active { INK } else { SOFT_INK });
             }
         }
 
@@ -342,6 +303,13 @@ impl Aurora {
         Ok(())
     }
 
+    pub(crate) fn scroll_dock_more(&mut self, rows: i32) -> AnyResult<()> {
+        let hidden = self.task_client_windows().len().saturating_sub(self.dock_task_limit());
+        let max_scroll = hidden.saturating_sub(self.dock_more_visible_rows());
+        self.dock_more_scroll = self.dock_more_scroll.saturating_add_signed(rows as isize).min(max_scroll);
+        self.redraw_dock_more_menu()
+    }
+
     pub(crate) fn handle_dock_more_menu_press(&mut self, button: u8, x: i32, y: i32) -> AnyResult<()> {
         let tasks = self.task_client_windows();
         let limit = self.dock_task_limit();
@@ -350,9 +318,7 @@ impl Aurora {
         let max_scroll = hidden.saturating_sub(visible);
         self.dock_more_scroll = self.dock_more_scroll.min(max_scroll);
         if matches!(button, 4 | 5) {
-            self.dock_more_scroll = if button == 4 { self.dock_more_scroll.saturating_sub(3) }
-                else { self.dock_more_scroll.saturating_add(3).min(max_scroll) };
-            self.redraw_dock_more_menu()?;
+            self.scroll_dock_more(if button == 4 { -3 } else { 3 })?;
         } else if button == 1 && x >= 8 && y >= 8 && (y - 8) / 40 < visible as i32 {
             let index = limit + self.dock_more_scroll + ((y - 8) / 40) as usize;
             if let Some(&client) = tasks.get(index) {

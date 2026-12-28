@@ -366,6 +366,12 @@ impl Aurora {
         c.draw_text_center(&self.bold, &sleep, (l.minus_x + 28 + l.plus_x) / 2, l.sleep_y + 5, 14.0, INK);
         c.draw_round_rect(l.plus_x, l.sleep_y, 28, 28, 9, Color::rgba(234, 244, 248, 220));
         c.draw_text_center(&self.bold, "+", l.plus_x + 14, l.sleep_y + 2, 18.0, MINT_DARK);
+        let (track_x, track_w) = l.sleep_slider();
+        c.draw_round_rect(track_x, l.sleep_slider_y - 4, track_w, 8, 4, Color::rgba(211, 225, 232, 200));
+        let knob = sleep_slider_x(self.settings.sleep_after_secs, track_x, track_w);
+        c.draw_round_rect(track_x, l.sleep_slider_y - 4, (knob - track_x).max(1), 8, 4, Color::rgba(116, 213, 198, 220));
+        c.draw_circle(knob, l.sleep_slider_y, if self.settings.sleep_slider_dragging { 10 } else { 8 }, MINT_DARK);
+        c.draw_circle(knob, l.sleep_slider_y, 4, Color::rgb(255, 255, 255));
 
         if let Some(status) = self.settings.display_status.as_deref() {
             let mut line = String::new();
@@ -645,88 +651,97 @@ impl Aurora {
         rows
     }
 
+    fn wallpaper_view(&self) -> crate::settings_list::Viewport {
+        crate::settings_list::Viewport::new(88, i32::from(self.settings_geometry().3) - 8, WALLPAPER_ROW_H)
+    }
+
+    pub(crate) fn wallpaper_scroll_max(&self) -> i32 {
+        self.wallpaper_view().max_offset(WALLPAPERS.len()) as i32
+    }
+
+    /// The wallpaper whose card covers `y`, allowing for scrolling.
+    pub(crate) fn wallpaper_at(&self, y: i32) -> Option<usize> {
+        let first = self.settings.scroll.clamp(0, self.wallpaper_scroll_max()) as usize;
+        self.wallpaper_view().hit(first, WALLPAPERS.len(), y)
+    }
+
+    /// `settings.scroll` counts whole cards on this tab.
     pub(crate) fn draw_wallpaper_tab(&self, c: &mut Canvas) {
         let sx = SIDEBAR_WIDTH + 24;
+        let right = i32::from(c.width) - 24;
         c.draw_text(&self.bold, "Wallpaper", sx, 22, 24.0, INK);
-        c.draw_text(
-            &self.regular,
-            "Select one of the embedded wallpapers.",
-            sx,
-            54,
-            13.0,
-            MUTED,
-        );
-        for (idx, asset) in WALLPAPERS.iter().enumerate() {
-            let y = 88 + idx as i32 * 116;
-            draw_card(c, sx, y, i32::from(c.width) - sx - 24, 94);
-            let preview_x = sx + 14;
-            let preview_y = y + 14;
-            if let Some(preview) = self
-                .wallpaper_previews
-                .get(idx)
-                .and_then(|preview| preview.as_ref())
-            {
-                paint_bgr_pixels(c, preview, preview_x, preview_y, 92, 56);
+        c.draw_text(&self.regular, "Used on this display only.", sx, 54, 13.0, MUTED);
+        let view = self.wallpaper_view();
+        let max = self.wallpaper_scroll_max();
+        let first = self.settings.scroll.clamp(0, max) as usize;
+        for (slot, (idx, asset)) in WALLPAPERS.iter().enumerate().skip(first).take(view.rows).enumerate() {
+            let y = view.top + slot as i32 * WALLPAPER_ROW_H;
+            let current = idx == self.wallpaper_index;
+            if slot > 0 {
+                draw_card(c, sx, y, right - sx - 12, 0);
             }
-            c.draw_round_rect(
-                preview_x,
-                preview_y,
-                92,
-                56,
-                10,
-                Color::rgba(255, 255, 255, 28),
-            );
-            c.draw_text(&self.bold, asset.name, sx + 122, y + 20, 14.0, INK);
-            c.draw_text(
-                &self.regular,
-                if idx == self.wallpaper_index {
-                    "Current wallpaper"
-                } else {
-                    "Click to apply"
-                },
-                sx + 122,
-                y + 46,
-                12.0,
-                if idx == self.wallpaper_index {
-                    MINT_DARK
-                } else {
-                    MUTED
-                },
-            );
-            if idx == self.wallpaper_index {
-                c.draw_circle(
-                    i32::from(c.width) - 44,
-                    y + 44,
-                    12,
-                    Color::rgba(116, 213, 198, 180),
-                );
-                c.draw_line(
-                    i32::from(c.width) - 50,
-                    y + 44,
-                    i32::from(c.width) - 45,
-                    y + 49,
-                    2,
-                    Color::rgb(255, 255, 255),
-                );
-                c.draw_line(
-                    i32::from(c.width) - 45,
-                    y + 49,
-                    i32::from(c.width) - 37,
-                    y + 39,
-                    2,
-                    Color::rgb(255, 255, 255),
-                );
+            let (px, py) = (sx + 6, y + 9);
+            if current {
+                c.draw_round_rect(px - 3, py - 3, WALLPAPER_PREVIEW.0 + 6, WALLPAPER_PREVIEW.1 + 6, 6, MINT_DARK);
             }
+            if let Some(preview) = self.wallpaper_previews.get(idx).and_then(Option::as_ref) {
+                paint_bgr_pixels(c, preview, px, py, WALLPAPER_PREVIEW.0, WALLPAPER_PREVIEW.1);
+            } else {
+                c.draw_round_rect(px, py, WALLPAPER_PREVIEW.0, WALLPAPER_PREVIEW.1, 6, Color::rgba(211, 225, 232, 170));
+            }
+            let text_x = px + WALLPAPER_PREVIEW.0 + 18;
+            c.draw_text(&self.bold, asset.name, text_x, y + 22, 15.0, INK);
+            let (label, color) = if current { ("Current wallpaper", MINT_DARK) } else { ("Tap to apply", MUTED) };
+            c.draw_text(&self.regular, label, text_x, y + 46, 12.0, color);
+        }
+        if max > 0 {
+            let track = view.rows as i32 * WALLPAPER_ROW_H;
+            let thumb = track * view.rows as i32 / WALLPAPERS.len() as i32;
+            c.draw_round_rect(right - 6, view.top, 4, track, 2, Color::rgba(77, 99, 111, 50));
+            c.draw_round_rect(right - 6, view.top + (track - thumb) * first as i32 / max, 4, thumb, 2, MINT_DARK);
         }
     }
 
-    pub(crate) fn ensure_wallpaper_previews(&mut self) {
-        for (idx, asset) in WALLPAPERS.iter().enumerate() {
-            if self.wallpaper_previews[idx].is_none() {
-                self.wallpaper_previews[idx] =
-                    render_asset_preview_pixels(asset.bytes, 92, 56).ok();
+    /// Decodes missing previews on a worker thread, so opening the tab never
+    /// waits for full-size images.
+    pub(crate) fn request_wallpaper_previews(&mut self) {
+        if self.wallpaper_previews_rx.is_some() || self.wallpaper_previews.iter().all(Option::is_some) {
+            return;
+        }
+        let missing: Vec<usize> = (0..WALLPAPERS.len()).filter(|&i| self.wallpaper_previews[i].is_none()).collect();
+        let (tx, rx) = mpsc::channel();
+        self.wallpaper_previews_rx = Some(rx);
+        thread::spawn(move || {
+            for idx in missing {
+                let (w, h) = WALLPAPER_PREVIEW;
+                let pixels = render_asset_preview_pixels(WALLPAPERS[idx].bytes, w as _, h as _).unwrap_or_default();
+                if tx.send((idx, pixels)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn poll_wallpaper_previews(&mut self) -> AnyResult<bool> {
+        let Some(rx) = self.wallpaper_previews_rx.as_ref() else { return Ok(false) };
+        let mut changed = false;
+        loop {
+            match rx.try_recv() {
+                Ok((idx, pixels)) => {
+                    self.wallpaper_previews[idx] = Some(pixels);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.wallpaper_previews_rx = None;
+                    break;
+                }
             }
         }
+        if changed && self.settings_visible && self.settings.tab == SettingsTab::Wallpaper {
+            self.redraw_settings()?;
+        }
+        Ok(changed)
     }
 
     pub(crate) fn draw_audio_tab(&self, c: &mut Canvas) {
@@ -1402,6 +1417,9 @@ impl Aurora {
 /// Row height of the open resolution dropdown.
 pub(crate) const DISPLAY_LIST_ROW_H: i32 = 38;
 
+pub(crate) const WALLPAPER_ROW_H: i32 = 98;
+pub(crate) const WALLPAPER_PREVIEW: (i32, i32) = (128, 80);
+
 /// Multitask tab: the topbar icon grid (two columns, four rows).
 pub(crate) const MULTITASK_ICONS_CARD_Y: i32 = 232;
 pub(crate) const MULTITASK_ROW_Y: i32 = MULTITASK_ICONS_CARD_Y + 60;
@@ -1476,6 +1494,7 @@ pub(crate) struct DisplayLayout {
     pub(crate) sleep_y: i32,
     pub(crate) minus_x: i32,
     pub(crate) plus_x: i32,
+    pub(crate) sleep_slider_y: i32,
     pub(crate) status_y: i32,
 }
 
@@ -1491,8 +1510,14 @@ impl DisplayLayout {
             bright_card_y: 54, bright_y: 64, bar_x: sx + 63, bar_y: 89,
             bar_w: (right - 45 - (sx + 63)).max(1), bright_plus_x: right - 34,
             sleep_card_y: 387, sleep_y: 398, minus_x: right - 130,
-            plus_x: right - 28, status_y: 437,
+            plus_x: right - 28, sleep_slider_y: 444, status_y: 470,
         }
+    }
+
+    /// Left edge and width of the "Sleep after" slider track.
+    pub(crate) fn sleep_slider(&self) -> (i32, i32) {
+        let left = SIDEBAR_WIDTH + 24 + 26;
+        (left, (self.plus_x + 18 - left).max(1))
     }
 
     pub(crate) fn output_w(&self) -> i32 { (self.card_w - 145).max(1) }
@@ -1545,6 +1570,7 @@ mod power_column_tests {
         let ph = 24 * scale;
         let mut c = Canvas {
             width, height: 24, pw, ph, s: f32::from(scale), data: vec![255; usize::from(pw) * usize::from(ph) * 4],
+            gray: false,
         };
         PowerColumns::new(i32::from(width), &bold).draw(&mut c, &regular, &bold, row, 2);
         c
