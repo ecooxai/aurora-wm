@@ -239,7 +239,8 @@ fn fallback_distance(baseline: i32, percent: u16) -> i32 {
 }
 impl Controller {
     fn init<C: Connection>(&mut self, conn: &C, root: Window) -> AnyResult<()> {
-        conn.xinput_xi_query_version(2, 0)?.reply()?;
+        // 2.2, for the touch events of the keyboard: a later call cannot raise it
+        conn.xinput_xi_query_version(2, 2)?.reply()?;
         self.atoms = Some(Atoms::new(conn)?);
         conn.xinput_xi_select_events(
             root,

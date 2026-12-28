@@ -879,7 +879,7 @@ impl Aurora {
         if let Some(at) = self.pending_auto_power_saver_apply {
             timeout = timeout.min(at.saturating_duration_since(now));
         }
-        if let Some(at) = self.osk.repeat_at {
+        if let Some(at) = self.osk.deadline() {
             timeout = timeout.min(at.saturating_duration_since(now));
         }
         if self.has_playing_internal_media() {

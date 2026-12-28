@@ -119,6 +119,9 @@ impl Aurora {
             Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_) => {
                 self.refresh_outputs_at = Some(Instant::now() + Duration::from_millis(100));
             }
+            Event::XinputTouchBegin(ev) if self.osk.is_window(ev.event) => self.handle_touch_keyboard_touch(0, &ev)?,
+            Event::XinputTouchUpdate(ev) if self.osk.is_window(ev.event) => self.handle_touch_keyboard_touch(1, &ev)?,
+            Event::XinputTouchEnd(ev) if self.osk.is_window(ev.event) => self.handle_touch_keyboard_touch(2, &ev)?,
             Event::Expose(ev) => self.handle_expose(ev)?,
             Event::ScreensaverNotify(ev) => {
                 sleep_log(&format!("ScreensaverNotify state={:?} forced={}", ev.state, ev.forced));

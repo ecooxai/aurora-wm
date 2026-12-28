@@ -225,6 +225,27 @@ fn visible_load(slots: HashSet<String>) -> HashMap<String, f32> {
     loads
 }
 
+/// Qualcomm's own driver, on Android phones, has no DRM node. Android shows apps
+/// the model but not the load or the clock.
+fn adreno(dir: &Path, temp: Option<f32>) -> Option<GpuUsage> {
+    let mut name = adreno_name(&field(dir, "gpu_model").filter(|m| !m.is_empty())?);
+    if let Some(temp) = temp { name.push_str(&format!(" · {temp:.0} °C")); }
+    let load = field(dir, "gpu_busy_percentage").and_then(|s| percent(s.trim_end_matches('%')));
+    Some(GpuUsage {
+        name,
+        clock_mhz: clock_mhz(&dir.join("gpuclk"), 1_000_000).filter(|&mhz| mhz > 0).map(ClockRate::Selected),
+        load: load.map_or(GpuLoad::Unavailable, GpuLoad::Percent),
+    })
+}
+
+/// "Adreno710v1" is the Adreno 710 in its first version.
+fn adreno_name(model: &str) -> String {
+    match model.strip_prefix("Adreno") {
+        Some(rest) => format!("Qualcomm Adreno {}", rest.trim_start().split('v').next().unwrap_or_default()),
+        None => format!("Qualcomm {model}"),
+    }
+}
+
 fn nvidia_fields(csv: &str) -> (Option<f32>, Option<u32>) {
     let Some((usage, graphics_clock)) = csv.trim().split_once(',') else { return (None, None); };
     (percent(usage), graphics_clock.trim().parse().ok())
@@ -274,6 +295,7 @@ pub(crate) fn read_gpu_usage() -> Vec<GpuUsage> {
         };
         rows.push(GpuUsage { name, clock_mhz, load });
     }
+    rows.extend(adreno(Path::new("/sys/class/kgsl/kgsl-3d0"), crate::system::sensor_temp(&["gpu"])));
     if !missing.is_empty() {
         for (slot, busy) in visible_load(missing.keys().cloned().collect()) {
             if let Some(&index) = missing.get(&slot) { rows[index].load = GpuLoad::VisibleEngines(busy); }
@@ -306,6 +328,20 @@ mod tests {
         let result = nodes(&drm, &pci);
         assert_eq!(result.len(), 2);
         assert!(result.contains_key(&pci.join("0000:01:00.0")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn adreno_without_permission_still_has_its_name() {
+        let root = std::env::temp_dir().join(format!("aurora-kgsl-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        assert!(adreno(&root, None).is_none());
+        fs::write(root.join("gpu_model"), "Adreno710v1\n").unwrap();
+        let gpu = adreno(&root, Some(26.1)).unwrap();
+        assert_eq!((gpu.name.as_str(), gpu.status().as_str()), ("Qualcomm Adreno 710 · 26 °C", "Unavailable"));
+        fs::write(root.join("gpu_busy_percentage"), "12 %\n").unwrap();
+        fs::write(root.join("gpuclk"), "550000000\n").unwrap();
+        assert_eq!(adreno(&root, None).unwrap().status(), "Set 550 MHz  12%");
         fs::remove_dir_all(root).unwrap();
     }
 

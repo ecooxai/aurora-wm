@@ -181,6 +181,7 @@ impl Aurora {
         if self.startup_badge_until.is_some() && self.shape_supported {
             self.position_startup_badge()?;
         }
+        self.refit_touch_keyboard()?;
         self.redraw_everything()?;
         Ok(())
     }

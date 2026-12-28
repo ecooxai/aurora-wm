@@ -4,7 +4,14 @@
 //! are synthesized with XTEST, so they reach whichever window has the focus
 //! (client applications and Aurora's own Files/terminal alike). The topbar
 //! keyboard icon, `aurora-wm --toggle-keyboard` and the hide key toggle it;
-//! the grip bar along its top edge drags it anywhere on screen.
+//! the grip bar along its top edge drags it anywhere, also partly off the screen.
+//!
+//! Touches are read as XInput2 touch events, one state per finger: the mouse
+//! that X emulates follows only the first finger, so while one finger still
+//! rested on a key the next key was lost. A real mouse uses the core events.
+//!
+//! Two layouts: the full one, and a compact one with ten larger keys a row and
+//! the symbols on a second page, the default on screens narrower than 600.
 
 use std::time::{Duration, Instant};
 
@@ -13,6 +20,7 @@ use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, ConnectionExt as ShapeConnectionExt};
 use x11rb::protocol::xproto::ConnectionExt as XprotoConnectionExt;
+use x11rb::protocol::xinput::{self, ConnectionExt as XinputConnectionExt, TouchBeginEvent};
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::xtest::ConnectionExt as XtestConnectionExt;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
@@ -23,13 +31,23 @@ use crate::model::Aurora;
 use crate::{AnyResult, DOCK_BOTTOM_MARGIN, DOCK_HEIGHT, TOPBAR_HEIGHT};
 
 const COLS_Q: i32 = 60; // every row is 15 key units wide, in quarter units
+const COMPACT_COLS_Q: i32 = 40; // 10 key units
+const COMPACT_BELOW: i32 = 600;
 const PAD: i32 = 8;
 const GAP: i32 = 5;
-const GRIP_H: i32 = 26;
+const GRIP_H: i32 = 34;
+/// Width of the grip that always stays on screen.
+const GRIP_KEPT: i32 = 64;
+/// Width of a button in the strip.
+const BUTTON_W: i32 = 46;
 const RADIUS: i32 = 14;
 const REPEAT_DELAY: Duration = Duration::from_millis(420);
 const REPEAT_RATE: Duration = Duration::from_millis(65);
 const DOUBLE_TAP: Duration = Duration::from_millis(350);
+/// How long a tapped key stays enlarged.
+const POP: Duration = Duration::from_millis(300);
+/// The finger id of the mouse.
+const MOUSE: u64 = 0;
 
 const PANEL: Color = Color::rgb(236, 241, 245);
 const KEY: Color = Color::rgb(255, 255, 255);
@@ -64,6 +82,10 @@ enum Act {
     Alt,
     Super,
     Hide,
+    /// Letters or symbols, in the compact layout.
+    Page,
+    /// Buttons beside the grip: compact (true) or full layout.
+    Layout(bool),
 }
 
 /// (action, width in quarter key units)
@@ -73,7 +95,7 @@ const fn c(a: char, b: char) -> (Act, i32) {
     (Act::Char(a, b), 4)
 }
 
-const ROWS: [Row; 5] = [
+const FULL: [Row; 5] = [
     &[
         c('`', '~'), c('1', '!'), c('2', '@'), c('3', '#'), c('4', '$'), c('5', '%'),
         c('6', '^'), c('7', '&'), c('8', '*'), c('9', '('), c('0', ')'), c('-', '_'),
@@ -95,11 +117,75 @@ const ROWS: [Row; 5] = [
         (Act::Key(XK_UP), 4), (Act::Shift, 7),
     ],
     &[
-        (Act::Ctrl, 6), (Act::Alt, 5), (Act::Super, 5), (Act::Char(' ', ' '), 24),
-        (Act::Key(XK_LEFT), 4), (Act::Key(XK_DOWN), 4), (Act::Key(XK_RIGHT), 4),
-        (Act::Hide, 8),
+        (Act::Ctrl, 7), (Act::Alt, 6), (Act::Super, 6), (Act::Char(' ', ' '), 26),
+        (Act::Key(XK_LEFT), 5), (Act::Key(XK_DOWN), 5), (Act::Key(XK_RIGHT), 5),
     ],
 ];
+
+const COMPACT_TOOLS: Row = &[
+    (Act::Key(XK_ESCAPE), 5), (Act::Key(XK_TAB), 5), (Act::Ctrl, 5), (Act::Alt, 5),
+    (Act::Key(XK_LEFT), 5), (Act::Key(XK_DOWN), 5), (Act::Key(XK_UP), 5), (Act::Key(XK_RIGHT), 5),
+];
+
+const COMPACT_LETTERS: [Row; 5] = [
+    COMPACT_TOOLS,
+    &[
+        c('q', 'Q'), c('w', 'W'), c('e', 'E'), c('r', 'R'), c('t', 'T'), c('y', 'Y'),
+        c('u', 'U'), c('i', 'I'), c('o', 'O'), c('p', 'P'),
+    ],
+    &[
+        GAP_KEY, c('a', 'A'), c('s', 'S'), c('d', 'D'), c('f', 'F'), c('g', 'G'),
+        c('h', 'H'), c('j', 'J'), c('k', 'K'), c('l', 'L'), GAP_KEY,
+    ],
+    &[
+        (Act::Shift, 6), c('z', 'Z'), c('x', 'X'), c('c', 'C'), c('v', 'V'), c('b', 'B'),
+        c('n', 'N'), c('m', 'M'), (Act::Key(XK_BACKSPACE), 6),
+    ],
+    &[
+        (Act::Page, 7), c(',', '<'), (Act::Char(' ', ' '), 17), c('.', '>'),
+        (Act::Key(XK_RETURN), 8),
+    ],
+];
+
+const COMPACT_SYMBOLS: [Row; 5] = [
+    COMPACT_TOOLS,
+    &[
+        c('1', '1'), c('2', '2'), c('3', '3'), c('4', '4'), c('5', '5'), c('6', '6'),
+        c('7', '7'), c('8', '8'), c('9', '9'), c('0', '0'),
+    ],
+    &[
+        c('!', '!'), c('@', '@'), c('#', '#'), c('$', '$'), c('%', '%'), c('^', '^'),
+        c('&', '&'), c('*', '*'), c('(', '('), c(')', ')'),
+    ],
+    &[
+        (Act::Shift, 6), c('-', '_'), c('=', '+'), c('/', '?'), c(';', ':'), c('\'', '"'),
+        c('[', '{'), c(']', '}'), (Act::Key(XK_BACKSPACE), 6),
+    ],
+    &[
+        (Act::Page, 7), (Act::Super, 5), c('`', '~'), (Act::Char(' ', ' '), 8), c('\\', '|'),
+        c('.', '>'), (Act::Key(XK_RETURN), 8),
+    ],
+];
+
+/// Half a key of empty space.
+const GAP_KEY: (Act, i32) = (Act::Char('\0', '\0'), 2);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Full,
+    Letters,
+    Symbols,
+}
+
+impl Kind {
+    fn rows(self) -> (&'static [Row; 5], i32) {
+        match self {
+            Kind::Full => (&FULL, COLS_Q),
+            Kind::Letters => (&COMPACT_LETTERS, COMPACT_COLS_Q),
+            Kind::Symbols => (&COMPACT_SYMBOLS, COMPACT_COLS_Q),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Latch {
@@ -129,13 +215,20 @@ pub(crate) struct TouchKeyboard {
     alt: bool,
     sup: bool,
     last_shift_tap: Option<Instant>,
-    pressed: Option<usize>,
-    drag: Option<(i16, i16, i16, i16)>,
-    pub(crate) repeat_at: Option<Instant>,
+    /// The layout picked by hand on a wide and on a narrow screen.
+    picked: [Option<bool>; 2],
+    symbols: bool,
+    /// Fingers (or the mouse) and the keys they hold.
+    pressed: Vec<(u64, usize)>,
+    /// Enlarged keys and when they shrink again.
+    pops: Vec<(usize, Instant)>,
+    /// Finger, its start and the window's position then.
+    drag: Option<(u64, i32, i32, i32, i32)>,
+    repeat: Option<(u64, Instant)>,
+    /// Time of the latest touch, to drop the core events some servers send alongside.
+    last_touch: Option<u32>,
     /// Cached keyboard mapping: (min keycode, keysyms per keycode, keysyms).
     keymap: Option<(u8, usize, Vec<u32>)>,
-    /// Rendered keyboard for the current latch state.
-    cache: Option<Canvas>,
 }
 
 impl TouchKeyboard {
@@ -146,25 +239,100 @@ impl TouchKeyboard {
     pub(crate) fn is_window(&self, window: Window) -> bool {
         self.visible && self.window == Some(window)
     }
+
+    /// When the keyboard next has to repeat a key or shrink one.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.pops
+            .iter()
+            .filter(|(idx, _)| !self.held(*idx))
+            .map(|&(_, until)| until)
+            .chain(self.repeat.map(|(_, at)| at))
+            .min()
+    }
+
+    fn held(&self, idx: usize) -> bool {
+        self.pressed.iter().any(|&(_, held)| held == idx)
+    }
+
+    fn let_go(&mut self) {
+        self.pressed.clear();
+        self.pops.clear();
+        self.drag = None;
+        self.repeat = None;
+    }
 }
 
-fn layout(w: i32, h: i32) -> Vec<KeyRect> {
+fn layout(w: i32, h: i32, kind: Kind) -> Vec<KeyRect> {
     let inner_w = w - 2 * PAD;
-    let rows = ROWS.len() as i32;
+    let (rows, cols) = kind.rows();
     let top = PAD + GRIP_H;
-    let row_h = (h - top - PAD + GAP) / rows;
+    let row_h = (h - top - PAD + GAP) / rows.len() as i32;
     let mut keys = Vec::with_capacity(70);
-    for (r, row) in ROWS.iter().enumerate() {
+    for (r, row) in rows.iter().enumerate() {
         let y = top + r as i32 * row_h;
         let mut q = 0;
         for &(act, wq) in row.iter() {
-            let x0 = PAD + q * inner_w / COLS_Q;
-            let x1 = PAD + (q + wq) * inner_w / COLS_Q;
-            keys.push(KeyRect { act, x: x0, y, w: x1 - x0 - GAP, h: row_h - GAP });
+            let x0 = PAD + q * inner_w / cols;
+            let x1 = PAD + (q + wq) * inner_w / cols;
+            if act != GAP_KEY.0 {
+                keys.push(KeyRect { act, x: x0, y, w: x1 - x0 - GAP, h: row_h - GAP });
+            }
             q += wq;
         }
     }
+    // Buttons at the right of the grip.
+    let buttons = [Act::Layout(true), Act::Layout(false), Act::Hide];
+    let (bw, n) = (BUTTON_W, buttons.len() as i32);
+    for (i, act) in buttons.into_iter().enumerate() {
+        keys.push(KeyRect { act, x: w - PAD - (n - i as i32) * (bw + GAP) + GAP, y: 6, w: bw, h: 30 });
+    }
     keys
+}
+
+/// The key under a finger. Gaps belong to the nearest key, so a fat finger
+/// never lands on nothing; None is the grip.
+fn key_at(keys: &[KeyRect], x: i32, y: i32) -> Option<usize> {
+    let grip = PAD + GRIP_H - GAP;
+    keys.iter()
+        .enumerate()
+        .filter(|(_, k)| {
+            if y < grip {
+                k.y < grip && x >= k.x - GAP && x < k.x + k.w + GAP
+            } else {
+                k.y > grip && y >= k.y - GAP && y < k.y + k.h + GAP
+            }
+        })
+        .min_by_key(|(_, k)| {
+            let dx = (x - (k.x + k.w / 2)).abs() - k.w / 2;
+            let dy = (y - (k.y + k.h / 2)).abs() - k.h / 2;
+            dx.max(0) + dy.max(0)
+        })
+        .map(|(idx, _)| idx)
+}
+
+/// A tapped key, one and a half times as large and inside the keyboard. Wide
+/// keys such as Space grow less sideways, to leave their neighbours visible.
+fn grown(k: &KeyRect, w: i32, h: i32) -> KeyRect {
+    let (gw, gh) = (k.w + (k.w / 2).min(k.h), k.h * 3 / 2);
+    KeyRect {
+        act: k.act,
+        x: (k.x + k.w / 2 - gw / 2).clamp(1, (w - gw - 1).max(1)),
+        y: (k.y + k.h / 2 - gh / 2).clamp(1, (h - gh - 3).max(1)),
+        w: gw,
+        h: gh,
+    }
+}
+
+/// The keyboard may hang over the left, right and bottom edges, as long as
+/// enough of its grip stays on screen to drag it back.
+fn within_reach((x, y): (i32, i32), w: i32, (sw, sh): (i32, i32)) -> (i16, i16) {
+    // On the left the buttons are what remains, so some grip beside them too.
+    let left = GRIP_KEPT + 3 * (BUTTON_W + GAP) + PAD - w;
+    let top = i32::from(TOPBAR_HEIGHT);
+    (
+        x.clamp(left.min(0), (sw - GRIP_KEPT).max(0)) as i16,
+        y.clamp(top, (sh - PAD - GRIP_H).max(top)) as i16,
+    )
 }
 
 fn repeats(act: Act) -> bool {
@@ -175,33 +343,114 @@ fn repeats(act: Act) -> bool {
 }
 
 /// At least 540 px wide, or the whole screen when that is narrower.
-fn keyboard_width(screen: i32) -> i32 {
-    (screen - 16).clamp(540, 780).min(screen)
+fn keyboard_width(screen: i32, compact: bool) -> i32 {
+    (screen - 16).clamp(540, if compact { 560 } else { 780 }).min(screen)
 }
 
 #[cfg(test)]
-#[test]
-fn keyboard_is_540_wide_or_fills_a_narrower_screen() {
-    let widths = [320, 540, 548, 700, 1920].map(keyboard_width);
-    assert_eq!(widths, [320, 540, 540, 684, 780]);
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_hangs_over_edges_but_can_be_dragged_back() {
+        let (w, screen) = (540, (540, 1200));
+        assert_eq!(within_reach((-100, 700), w, screen), (-100, 700));
+        assert_eq!(within_reach((300, 1000), w, screen), (300, 1000));
+        let (x, y) = within_reach((-9999, 9999), w, screen);
+        // The strip between the left screen edge and the first button is grip.
+        let first = layout(w, 300, Kind::Letters).iter().find(|k| k.act == Act::Layout(true)).unwrap().x;
+        assert!(i32::from(x) + first >= GRIP_KEPT);
+        assert_eq!(i32::from(y), 1200 - PAD - GRIP_H);
+        let (x, y) = within_reach((9999, -9999), w, screen);
+        assert_eq!((i32::from(x), i32::from(y)), (540 - GRIP_KEPT, i32::from(TOPBAR_HEIGHT)));
+    }
+
+    #[test]
+    fn keyboard_is_540_wide_or_fills_a_narrower_screen() {
+        let widths = [320, 540, 548, 700, 1920].map(|w| keyboard_width(w, false));
+        assert_eq!(widths, [320, 540, 540, 684, 780]);
+        assert_eq!([320, 540, 1920].map(|w| keyboard_width(w, true)), [320, 540, 560]);
+    }
+
+    #[test]
+    fn every_row_is_full_and_every_character_is_there() {
+        for kind in [Kind::Full, Kind::Letters, Kind::Symbols] {
+            let (rows, cols) = kind.rows();
+            for row in rows {
+                assert_eq!(row.iter().map(|(_, w)| w).sum::<i32>(), cols);
+            }
+        }
+        let has = |kinds: &[Kind], ch: char| {
+            kinds.iter().flat_map(|k| k.rows().0.iter()).flat_map(|row| row.iter())
+                .any(|&(act, _)| matches!(act, Act::Char(a, b) if a == ch || b == ch))
+        };
+        for ch in ' '..='~' {
+            assert!(has(&[Kind::Full], ch), "full: {ch}");
+            assert!(has(&[Kind::Letters, Kind::Symbols], ch), "compact: {ch}");
+        }
+    }
+
+    #[test]
+    fn taps_find_keys_buttons_and_the_grip() {
+        for (w, h, kind) in [(540, 330, Kind::Letters), (780, 320, Kind::Full), (320, 260, Kind::Symbols)] {
+            let keys = layout(w, h, kind);
+            for (idx, k) in keys.iter().enumerate() {
+                assert!(k.x >= 0 && k.x + k.w <= w && k.y >= 0 && k.y + k.h <= h);
+                assert_eq!(key_at(&keys, k.x + k.w / 2, k.y + k.h / 2), Some(idx));
+                let g = grown(k, w, h);
+                assert!(g.x >= 0 && g.x + g.w <= w && g.y >= 0 && g.y + g.h <= h);
+                assert_eq!(g.h, k.h * 3 / 2);
+            }
+            assert_eq!(key_at(&keys, 20, 15), None);
+        }
+    }
+
+    #[test]
+    fn a_key_shrinks_only_after_the_finger_left_it() {
+        let until = Instant::now();
+        let mut osk = TouchKeyboard { pops: vec![(3, until)], pressed: vec![(9, 3)], ..Default::default() };
+        assert_eq!(osk.deadline(), None);
+        osk.pressed.clear();
+        assert_eq!(osk.deadline(), Some(until));
+    }
 }
 
 impl Aurora {
+    fn osk_narrow(&self) -> bool {
+        i32::from(self.screen_width) < COMPACT_BELOW
+    }
+
+    fn osk_kind(&self) -> Kind {
+        let narrow = self.osk_narrow();
+        match (self.osk.picked[usize::from(narrow)].unwrap_or(narrow), self.osk.symbols) {
+            (false, _) => Kind::Full,
+            (true, false) => Kind::Letters,
+            (true, true) => Kind::Symbols,
+        }
+    }
+
+    fn osk_keys(&self) -> Vec<KeyRect> {
+        let (w, h) = self.osk.size;
+        layout(i32::from(w), i32::from(h), self.osk_kind())
+    }
+
     fn osk_size(&self) -> (u16, u16) {
-        let sw = i32::from(self.screen_width);
-        let w = keyboard_width(sw);
+        let kind = self.osk_kind();
+        let (rows, cols) = kind.rows();
+        let w = keyboard_width(i32::from(self.screen_width), kind != Kind::Full);
         // Keys about as tall as they are wide, but never huge on wide screens.
-        let unit = (w - 2 * PAD) * 4 / COLS_Q;
+        let unit = (w - 2 * PAD) * 4 / cols;
         let row_h = unit.clamp(38, 52) + GAP;
-        let h = PAD + GRIP_H + row_h * ROWS.len() as i32 - GAP + PAD;
+        let h = PAD + GRIP_H + row_h * rows.len() as i32 - GAP + PAD;
         (w as u16, h as u16)
     }
 
     fn osk_clamped_pos(&self, x: i32, y: i32) -> (i16, i16) {
-        let (w, h) = self.osk.size;
-        let max_x = (i32::from(self.screen_width) - i32::from(w)).max(0);
-        let max_y = (i32::from(self.screen_height) - i32::from(h)).max(i32::from(TOPBAR_HEIGHT));
-        (x.clamp(0, max_x) as i16, y.clamp(i32::from(TOPBAR_HEIGHT), max_y) as i16)
+        within_reach(
+            (x, y),
+            self.osk.size.0.into(),
+            (self.screen_width.into(), self.screen_height.into()),
+        )
     }
 
     pub(crate) fn toggle_touch_keyboard(&mut self) -> AnyResult<()> {
@@ -213,12 +462,8 @@ impl Aurora {
     }
 
     pub(crate) fn show_touch_keyboard(&mut self) -> AnyResult<()> {
-        let size = self.osk_size();
-        if size != self.osk.size {
-            self.osk.size = size;
-            self.osk.cache = None;
-        }
-        let (w, h) = size;
+        self.osk.size = self.osk_size();
+        let (w, h) = self.osk.size;
         let pos = match self.osk.pos {
             Some((x, y)) => self.osk_clamped_pos(i32::from(x), i32::from(y)),
             None => self.osk_clamped_pos(
@@ -274,6 +519,7 @@ impl Aurora {
                     AtomEnum::STRING,
                     b"Aurora Keyboard",
                 )?;
+                self.osk_select_touch(window);
                 self.osk.window = Some(window);
                 window
             }
@@ -299,8 +545,7 @@ impl Aurora {
         )?;
         self.osk.keymap = None;
         self.osk.visible = true;
-        self.osk.pressed = None;
-        self.osk.repeat_at = None;
+        self.osk.let_go();
         self.conn.map_window(window)?;
         self.conn.sync()?;
         self.redraw_touch_keyboard()?;
@@ -315,16 +560,61 @@ impl Aurora {
         }
         self.osk_release_modifiers()?;
         self.osk.visible = false;
-        self.osk.pressed = None;
-        self.osk.drag = None;
-        self.osk.repeat_at = None;
-        self.osk.cache = None;
+        self.osk.symbols = false;
+        self.osk.let_go();
         if let Some(window) = self.osk.window {
             self.conn.unmap_window(window)?;
         }
         self.redraw_topbar()?;
         self.conn.flush()?;
         Ok(())
+    }
+
+    /// The screen turned or changed its size: fit the keyboard to it, at the
+    /// usual place, instead of leaving keys beyond the edge.
+    pub(crate) fn refit_touch_keyboard(&mut self) -> AnyResult<()> {
+        self.osk.pos = None;
+        if self.osk.visible { self.show_touch_keyboard() } else { Ok(()) }
+    }
+
+    /// Switch the layout; the keyboard keeps its middle and its lower edge.
+    fn osk_pick_layout(&mut self, compact: bool) -> AnyResult<()> {
+        let narrow = usize::from(self.osk_narrow());
+        let (old_w, old_h) = self.osk.size;
+        self.osk.picked[narrow] = Some(compact);
+        self.osk.symbols = false;
+        self.osk.size = self.osk_size();
+        let (w, h) = self.osk.size;
+        if let Some((x, y)) = self.osk.pos {
+            self.osk.pos = Some((
+                x + (old_w as i16 - w as i16) / 2,
+                y + old_h as i16 - h as i16,
+            ));
+        }
+        self.show_touch_keyboard()
+    }
+
+    /// Without XInput 2.2 the core events still work, for one finger.
+    fn osk_select_touch(&self, window: Window) {
+        let select = || -> AnyResult<()> {
+            self.conn.xinput_xi_query_version(2, 2)?.reply()?;
+            self.conn.xinput_xi_select_events(
+                window,
+                &[xinput::EventMask {
+                    deviceid: 1, // XIAllMasterDevices
+                    mask: vec![
+                        xinput::XIEventMask::TOUCH_BEGIN
+                            | xinput::XIEventMask::TOUCH_UPDATE
+                            | xinput::XIEventMask::TOUCH_END,
+                    ],
+                }],
+            )?
+            .check()?;
+            Ok(())
+        };
+        if let Err(err) = select() {
+            eprintln!("aurora-wm: touch keyboard: one finger at a time: {err}");
+        }
     }
 
     pub(crate) fn raise_touch_keyboard(&self) -> AnyResult<()> {
@@ -360,6 +650,7 @@ impl Aurora {
             Act::Char(a, b) if a.is_ascii_alphabetic() => {
                 ((if shifted { b } else { a }).to_string(), None)
             }
+            Act::Char(a, b) if a == b => (a.to_string(), None),
             Act::Char(a, b) => {
                 if shifted {
                     (b.to_string(), Some(a.to_string()))
@@ -372,6 +663,7 @@ impl Aurora {
             Act::Ctrl => ("Ctrl".into(), None),
             Act::Alt => ("Alt".into(), None),
             Act::Super => ("Super".into(), None),
+            Act::Page => ((if self.osk.symbols { "abc" } else { "?123" }).into(), None),
             _ => (String::new(), None),
         }
     }
@@ -385,6 +677,7 @@ impl Aurora {
             Act::Ctrl => self.osk.ctrl,
             Act::Alt => self.osk.alt,
             Act::Super => self.osk.sup,
+            Act::Layout(compact) => compact == (self.osk_kind() != Kind::Full),
             _ => false,
         };
         if latched {
@@ -396,43 +689,45 @@ impl Aurora {
         }
     }
 
-    fn osk_draw_key(&self, cv: &mut Canvas, k: &KeyRect, ox: i32, oy: i32, pressed: bool) {
+    /// `big`: enlarged one and a half times, icon and text too.
+    fn osk_draw_key(&self, cv: &mut Canvas, k: &KeyRect, ox: i32, oy: i32, big: bool) {
         let (x, y, w, h) = (k.x - ox, k.y - oy, k.w, k.h);
-        cv.draw_round_rect(x, y + 1, w, h, 7, KEY_SHADOW);
-        cv.draw_round_rect(x, y, w, h, 7, self.osk_key_color(k.act, pressed));
+        let m = |v: i32| if big { v * 3 / 2 } else { v };
+        cv.draw_round_rect(x, y + if big { 2 } else { 1 }, w, h, 7, KEY_SHADOW);
+        cv.draw_round_rect(x, y, w, h, 7, self.osk_key_color(k.act, big));
         let cx = x + w / 2;
         let cy = y + h / 2;
         let ink = KEY_TEXT;
         match k.act {
             Act::Key(XK_BACKSPACE) => {
                 // An arrow-shaped tag with a cross.
-                let l = cx - 13;
-                let r = cx + 12;
-                cv.draw_line(l, cy, l + 8, cy - 8, 2, ink);
-                cv.draw_line(l, cy, l + 8, cy + 8, 2, ink);
-                cv.draw_line(l + 8, cy - 8, r, cy - 8, 2, ink);
-                cv.draw_line(l + 8, cy + 8, r, cy + 8, 2, ink);
-                cv.draw_line(r, cy - 8, r, cy + 8, 2, ink);
-                cv.draw_line(cx - 2, cy - 4, cx + 6, cy + 4, 2, ink);
-                cv.draw_line(cx - 2, cy + 4, cx + 6, cy - 4, 2, ink);
+                let l = cx - m(13);
+                let r = cx + m(12);
+                cv.draw_line(l, cy, l + m(8), cy - m(8), 2, ink);
+                cv.draw_line(l, cy, l + m(8), cy + m(8), 2, ink);
+                cv.draw_line(l + m(8), cy - m(8), r, cy - m(8), 2, ink);
+                cv.draw_line(l + m(8), cy + m(8), r, cy + m(8), 2, ink);
+                cv.draw_line(r, cy - m(8), r, cy + m(8), 2, ink);
+                cv.draw_line(cx - m(2), cy - m(4), cx + m(6), cy + m(4), 2, ink);
+                cv.draw_line(cx - m(2), cy + m(4), cx + m(6), cy - m(4), 2, ink);
             }
             Act::Key(XK_RETURN) => {
-                cv.draw_line(cx + 10, cy - 8, cx + 10, cy + 3, 2, ink);
-                cv.draw_line(cx + 10, cy + 3, cx - 10, cy + 3, 2, ink);
-                cv.draw_line(cx - 10, cy + 3, cx - 4, cy - 3, 2, ink);
-                cv.draw_line(cx - 10, cy + 3, cx - 4, cy + 9, 2, ink);
+                cv.draw_line(cx + m(10), cy - m(8), cx + m(10), cy + m(3), 2, ink);
+                cv.draw_line(cx + m(10), cy + m(3), cx - m(10), cy + m(3), 2, ink);
+                cv.draw_line(cx - m(10), cy + m(3), cx - m(4), cy - m(3), 2, ink);
+                cv.draw_line(cx - m(10), cy + m(3), cx - m(4), cy + m(9), 2, ink);
             }
             Act::Shift => {
                 let filled = self.osk.shift == Latch::Locked;
-                cv.draw_line(cx, cy - 10, cx - 9, cy, 2, ink);
-                cv.draw_line(cx, cy - 10, cx + 9, cy, 2, ink);
-                cv.draw_line(cx - 9, cy, cx - 4, cy, 2, ink);
-                cv.draw_line(cx + 9, cy, cx + 4, cy, 2, ink);
-                cv.draw_line(cx - 4, cy, cx - 4, cy + 8, 2, ink);
-                cv.draw_line(cx + 4, cy, cx + 4, cy + 8, 2, ink);
-                cv.draw_line(cx - 4, cy + 8, cx + 4, cy + 8, 2, ink);
+                cv.draw_line(cx, cy - m(10), cx - m(9), cy, 2, ink);
+                cv.draw_line(cx, cy - m(10), cx + m(9), cy, 2, ink);
+                cv.draw_line(cx - m(9), cy, cx - m(4), cy, 2, ink);
+                cv.draw_line(cx + m(9), cy, cx + m(4), cy, 2, ink);
+                cv.draw_line(cx - m(4), cy, cx - m(4), cy + m(8), 2, ink);
+                cv.draw_line(cx + m(4), cy, cx + m(4), cy + m(8), 2, ink);
+                cv.draw_line(cx - m(4), cy + m(8), cx + m(4), cy + m(8), 2, ink);
                 if filled {
-                    cv.draw_rect(cx - 4, cy + 11, 9, 2, ink);
+                    cv.draw_rect(cx - m(4), cy + m(11), m(9), 2, ink);
                 }
             }
             Act::Key(dir @ (XK_LEFT | XK_RIGHT | XK_UP | XK_DOWN)) => {
@@ -442,21 +737,33 @@ impl Aurora {
                     XK_UP => (0, -1),
                     _ => (0, 1),
                 };
-                let tip = (cx + dx * 7, cy + dy * 7);
-                let a = (cx - dx * 4 + dy * 7, cy - dy * 4 + dx * 7);
-                let b = (cx - dx * 4 - dy * 7, cy - dy * 4 - dx * 7);
+                let tip = (cx + m(dx * 7), cy + m(dy * 7));
+                let a = (cx - m(dx * 4) + m(dy * 7), cy - m(dy * 4) + m(dx * 7));
+                let b = (cx - m(dx * 4) - m(dy * 7), cy - m(dy * 4) - m(dx * 7));
                 cv.draw_line(tip.0, tip.1, a.0, a.1, 3, ink);
                 cv.draw_line(tip.0, tip.1, b.0, b.1, 3, ink);
             }
             Act::Hide => {
                 // A small keyboard over a down chevron.
-                cv.draw_round_rect(cx - 13, cy - 11, 26, 15, 3, ink);
+                cv.draw_round_rect(cx - m(13), cy - m(11), m(26), m(15), 3, ink);
                 for i in 0..4 {
-                    cv.draw_rect(cx - 9 + i * 5, cy - 8, 3, 3, KEY_FN);
+                    cv.draw_rect(cx - m(9) + m(i * 5), cy - m(8), m(3), m(3), KEY_FN);
                 }
-                cv.draw_rect(cx - 7, cy - 2, 14, 2, KEY_FN);
-                cv.draw_line(cx - 6, cy + 7, cx, cy + 12, 2, ink);
-                cv.draw_line(cx + 6, cy + 7, cx, cy + 12, 2, ink);
+                cv.draw_rect(cx - m(7), cy - m(2), m(14), 2, KEY_FN);
+                cv.draw_line(cx - m(6), cy + m(7), cx, cy + m(12), 2, ink);
+                cv.draw_line(cx + m(6), cy + m(7), cx, cy + m(12), 2, ink);
+            }
+            Act::Layout(compact) => {
+                // A narrow keyboard with few keys, or a wide one with many.
+                let (half, dots) = if compact { (8, 2) } else { (14, 5) };
+                let paper = self.osk_key_color(k.act, big);
+                cv.draw_round_rect(cx - m(half), cy - m(9), m(half * 2), m(18), 3, ink);
+                for row in 0..2 {
+                    for i in 0..dots {
+                        cv.draw_rect(cx - m(dots * 5 / 2) + m(i * 5 + 1), cy - m(6) + m(row * 5), m(3), m(3), paper);
+                    }
+                }
+                cv.draw_rect(cx - m(half - 4), cy + m(4), m(half * 2 - 8), 2, paper);
             }
             Act::Char(' ', _) => {
                 cv.draw_rect(cx - 30, cy + 6, 60, 2, KEY_HINT);
@@ -464,97 +771,116 @@ impl Aurora {
             act => {
                 let (label, hint) = self.osk_label(act);
                 let alpha = matches!(act, Act::Char(a, _) if a.is_ascii_alphabetic());
-                let size = if label.chars().count() > 1 {
-                    15.0
-                } else if alpha {
-                    22.0
-                } else {
-                    20.0
-                };
-                let font: &Font<'static> = if label.chars().count() > 1 { &self.bold } else { &self.regular };
+                let word = label.chars().count() > 1;
+                let font: &Font<'static> = if word { &self.bold } else { &self.regular };
+                let mut size: f32 = if word { 22.5 } else if alpha { 33.0 } else { 30.0 };
+                if big {
+                    size *= 1.5;
+                }
+                size = size.min(h as f32 * 0.8);
+                // Long names in narrow keys shrink to fit.
+                let wide = measure_text(font, &label, size);
+                if wide > w - 6 {
+                    size *= (w - 6) as f32 / wide as f32;
+                }
                 let th = (size * 0.72) as i32;
                 let ty = cy - th / 2 - (size * 0.28) as i32;
+                // Room for the second character in the corner.
+                let cx = if hint.is_some() { cx - w / 12 } else { cx };
                 cv.draw_text_center(font, &label, cx, ty, size, ink);
                 if let Some(hint) = hint {
-                    cv.draw_text_right(&self.regular, &hint, x + w - 5, y + 2, 12.0, KEY_HINT);
+                    let size = (w as f32 * 0.38).min(if big { 27.0 } else { 18.0 });
+                    cv.draw_text_right(&self.regular, &hint, x + w - 4, y + 1, size, KEY_HINT);
                 }
             }
         }
     }
 
-    fn osk_render(&self) -> Canvas {
-        let (w, h) = self.osk.size;
-        let mut cv = Canvas::new(w, h, PANEL);
+    /// Paint one part of the keyboard: keys first, enlarged keys over them.
+    fn osk_paint(&self, x: i32, y: i32, w: i32, h: i32) -> AnyResult<()> {
+        let Some(window) = self.osk.window.filter(|_| self.osk.visible) else { return Ok(()) };
+        let (kw, kh) = (i32::from(self.osk.size.0), i32::from(self.osk.size.1));
+        let mut cv = Canvas::new(w as u16, h as u16, PANEL);
         // Grip: a pill in the middle of the top strip.
-        let gw = 54;
-        cv.draw_round_rect(i32::from(w) / 2 - gw / 2, PAD + 7, gw, 6, 3, Color::rgb(176, 189, 200));
-        for k in layout(i32::from(w), i32::from(h)).iter() {
-            self.osk_draw_key(&mut cv, k, 0, 0, false);
+        cv.draw_round_rect(kw / 2 - 27 - x, PAD + 9 - y, 54, 6, 3, Color::rgb(176, 189, 200));
+        let touches = |k: &KeyRect| k.x < x + w && k.x + k.w > x && k.y < y + h && k.y + k.h + 2 > y;
+        let keys = self.osk_keys();
+        for k in keys.iter().filter(|k| touches(k)) {
+            self.osk_draw_key(&mut cv, k, x, y, false);
         }
-        cv
+        for big in self.osk.pops.iter().filter_map(|&(idx, _)| keys.get(idx)).map(|k| grown(k, kw, kh)) {
+            if touches(&big) {
+                self.osk_draw_key(&mut cv, &big, x, y, true);
+            }
+        }
+        self.upload_canvas_at(window, &cv, x, y)
     }
 
     pub(crate) fn redraw_touch_keyboard(&mut self) -> AnyResult<()> {
-        let Some(window) = self.osk.window.filter(|_| self.osk.visible) else {
-            return Ok(());
-        };
-        if self.osk.cache.is_none() {
-            self.osk.cache = Some(self.osk_render());
-        }
-        if let Some(cache) = self.osk.cache.as_ref() {
-            self.upload_canvas(window, cache)?;
-        }
-        if let Some(idx) = self.osk.pressed {
-            self.osk_redraw_key(idx, true)?;
-        }
-        Ok(())
+        let (w, h) = self.osk.size;
+        self.osk_paint(0, 0, i32::from(w), i32::from(h))
     }
 
-    /// Repaint one key in place (press feedback without a full redraw).
-    fn osk_redraw_key(&self, idx: usize, pressed: bool) -> AnyResult<()> {
-        let Some(window) = self.osk.window else { return Ok(()) };
-        let (w, h) = self.osk.size;
-        let keys = layout(i32::from(w), i32::from(h));
-        let Some(k) = keys.get(idx) else { return Ok(()) };
-        let (bx, by, bw, bh) = (k.x - 1, k.y - 1, k.w + 2, k.h + 3);
-        let mut cv = Canvas::new(bw as u16, bh as u16, PANEL);
-        self.osk_draw_key(&mut cv, k, bx, by, pressed);
-        self.upload_canvas_at(window, &cv, bx, by)
+    /// Repaint a key and what its enlarged form covers.
+    fn osk_redraw_key(&self, idx: usize) -> AnyResult<()> {
+        let (w, h) = (i32::from(self.osk.size.0), i32::from(self.osk.size.1));
+        let Some(k) = self.osk_keys().get(idx).map(|k| grown(k, w, h)) else { return Ok(()) };
+        let (x, y) = ((k.x - 1).max(0), (k.y - 1).max(0));
+        self.osk_paint(x, y, (k.w + 3).min(w - x), (k.h + 4).min(h - y))
     }
 
     // ------------------------------------------------------------- input
 
+    /// The mouse, or a finger on a server without touch events.
     pub(crate) fn handle_touch_keyboard_press(&mut self, ev: ButtonPressEvent) -> AnyResult<()> {
-        if ev.detail != 1 {
+        let touched = self.osk.pressed.iter().any(|&(id, _)| id != MOUSE)
+            || self.osk.last_touch.is_some_and(|t| ev.time.wrapping_sub(t) <= 35);
+        if ev.detail != 1 || touched {
             return Ok(());
         }
-        let (x, y) = (i32::from(ev.event_x), i32::from(ev.event_y));
-        let (w, h) = self.osk.size;
-        if y < PAD + GRIP_H - GAP {
-            let (wx, wy) = self.osk.pos.unwrap_or((0, 0));
-            self.osk.drag = Some((ev.root_x, ev.root_y, wx, wy));
-            return Ok(());
+        self.osk_down(MOUSE, (ev.event_x.into(), ev.event_y.into()), (ev.root_x.into(), ev.root_y.into()))
+    }
+
+    pub(crate) fn handle_touch_keyboard_release(&mut self, _ev: ButtonReleaseEvent) -> AnyResult<()> {
+        self.osk_up(MOUSE)
+    }
+
+    pub(crate) fn handle_touch_keyboard_motion(&mut self, ev: MotionNotifyEvent) -> AnyResult<()> {
+        self.osk_move(MOUSE, (ev.root_x.into(), ev.root_y.into()))
+    }
+
+    /// Phase: 0 begins, 1 moves, 2 ends. The coordinates are physical 16.16.
+    pub(crate) fn handle_touch_keyboard_touch(&mut self, phase: u8, ev: &TouchBeginEvent) -> AnyResult<()> {
+        let lg = |v: i32| crate::scale::lg(v >> 16);
+        let id = u64::from(ev.sourceid) << 32 | u64::from(ev.detail);
+        let root = (lg(ev.root_x), lg(ev.root_y));
+        self.last_pointer_activity = Instant::now();
+        self.osk.last_touch = Some(ev.time);
+        match phase {
+            0 => self.osk_down(id, (lg(ev.event_x), lg(ev.event_y)), root)?,
+            1 => self.osk_move(id, root)?,
+            _ => self.osk_up(id)?,
         }
-        let keys = layout(i32::from(w), i32::from(h));
-        // Gaps belong to the nearest key, so a fat finger never lands on nothing.
-        let Some((idx, k)) = keys
-            .iter()
-            .enumerate()
-            .filter(|(_, k)| y >= k.y - GAP && y < k.y + k.h + GAP)
-            .min_by_key(|(_, k)| {
-                let dx = (x - (k.x + k.w / 2)).abs() - k.w / 2;
-                let dy = (y - (k.y + k.h / 2)).abs() - k.h / 2;
-                dx.max(0) + dy.max(0)
-            })
-        else {
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    fn osk_down(&mut self, id: u64, (x, y): (i32, i32), root: (i32, i32)) -> AnyResult<()> {
+        let keys = self.osk_keys();
+        let Some(idx) = key_at(&keys, x, y) else {
+            if y < PAD + GRIP_H && self.osk.drag.is_none() {
+                let (wx, wy) = self.osk.pos.unwrap_or((0, 0));
+                self.osk.drag = Some((id, root.0, root.1, wx.into(), wy.into()));
+            }
             return Ok(());
         };
-        let act = k.act;
-        if let Some(prev) = self.osk.pressed.take() {
-            self.osk_redraw_key(prev, false)?;
-        }
-        self.osk.pressed = Some(idx);
-        self.osk_redraw_key(idx, true)?;
+        let act = keys[idx].act;
+        self.osk.pressed.retain(|&(held, _)| held != id);
+        self.osk.pressed.push((id, idx));
+        self.osk.pops.retain(|&(old, _)| old != idx);
+        self.osk.pops.push((idx, Instant::now() + POP));
+        self.osk.repeat = repeats(act).then(|| (id, Instant::now() + REPEAT_DELAY));
+        self.osk_redraw_key(idx)?;
         self.conn.flush()?;
         match act {
             Act::Shift => {
@@ -580,38 +906,37 @@ impl Aurora {
                 self.osk.sup = !self.osk.sup;
                 self.osk_relatch()?;
             }
-            Act::Hide => {}
-            act => {
-                self.osk_send(act)?;
-                if repeats(act) {
-                    self.osk.repeat_at = Some(Instant::now() + REPEAT_DELAY);
-                }
+            Act::Page => {
+                self.osk.symbols = !self.osk.symbols;
+                self.osk.let_go();
+                self.osk_relatch()?;
             }
+            Act::Hide | Act::Layout(_) => {} // when the finger leaves
+            act => self.osk_send(act)?,
         }
         Ok(())
     }
 
-    pub(crate) fn handle_touch_keyboard_release(&mut self, _ev: ButtonReleaseEvent) -> AnyResult<()> {
-        self.osk.repeat_at = None;
-        if self.osk.drag.take().is_some() {
+    fn osk_up(&mut self, id: u64) -> AnyResult<()> {
+        if self.osk.repeat.is_some_and(|(by, _)| by == id) {
+            self.osk.repeat = None;
+        }
+        if self.osk.drag.is_some_and(|(by, ..)| by == id) {
+            self.osk.drag = None;
             return Ok(());
         }
-        let Some(idx) = self.osk.pressed.take() else { return Ok(()) };
-        let (w, h) = self.osk.size;
-        let act = layout(i32::from(w), i32::from(h)).get(idx).map(|k| k.act);
-        if act == Some(Act::Hide) {
-            return self.hide_touch_keyboard();
+        let Some(at) = self.osk.pressed.iter().position(|&(held, _)| held == id) else { return Ok(()) };
+        let (_, idx) = self.osk.pressed.remove(at);
+        match self.osk_keys().get(idx).map(|k| k.act) {
+            Some(Act::Hide) => self.hide_touch_keyboard(),
+            Some(Act::Layout(compact)) => self.osk_pick_layout(compact),
+            _ => Ok(()), // the tick shrinks the key
         }
-        self.osk_redraw_key(idx, false)?;
-        self.conn.flush()?;
-        Ok(())
     }
 
-    pub(crate) fn handle_touch_keyboard_motion(&mut self, ev: MotionNotifyEvent) -> AnyResult<()> {
-        let Some((rx, ry, wx, wy)) = self.osk.drag else { return Ok(()) };
-        let nx = i32::from(wx) + i32::from(ev.root_x) - i32::from(rx);
-        let ny = i32::from(wy) + i32::from(ev.root_y) - i32::from(ry);
-        let pos = self.osk_clamped_pos(nx, ny);
+    fn osk_move(&mut self, id: u64, (x, y): (i32, i32)) -> AnyResult<()> {
+        let Some((_, rx, ry, wx, wy)) = self.osk.drag.filter(|&(by, ..)| by == id) else { return Ok(()) };
+        let pos = self.osk_clamped_pos(wx + x - rx, wy + y - ry);
         if Some(pos) != self.osk.pos {
             self.osk.pos = Some(pos);
             if let Some(window) = self.osk.window {
@@ -625,52 +950,52 @@ impl Aurora {
         Ok(())
     }
 
-    /// Key repeat for held Backspace, arrows and Space. Returns true when it acted.
+    /// Shrink enlarged keys and repeat a held Backspace, arrow or Space.
+    /// Returns true when it acted.
     pub(crate) fn touch_keyboard_tick(&mut self) -> AnyResult<bool> {
-        let Some(at) = self.osk.repeat_at else { return Ok(false) };
-        if Instant::now() < at {
+        let now = Instant::now();
+        if self.osk.deadline().is_none_or(|at| now < at) {
             return Ok(false);
         }
-        // A lost release must not repeat forever.
-        let pointer = self.conn.query_pointer(self.root)?.reply()?;
-        if u16::from(pointer.mask) & u16::from(KeyButMask::BUTTON1) == 0 {
-            self.osk.repeat_at = None;
-            if let Some(idx) = self.osk.pressed.take() {
-                self.osk_redraw_key(idx, false)?;
-            }
-            return Ok(true);
+        let done: Vec<usize> = self.osk.pops.iter()
+            .filter(|&&(idx, until)| until <= now && !self.osk.held(idx))
+            .map(|&(idx, _)| idx)
+            .collect();
+        self.osk.pops.retain(|(idx, _)| !done.contains(idx));
+        for idx in done {
+            self.osk_redraw_key(idx)?;
         }
-        let (w, h) = self.osk.size;
-        let act = self
-            .osk
-            .pressed
-            .and_then(|idx| layout(i32::from(w), i32::from(h)).get(idx).map(|k| k.act));
-        match act {
-            Some(act) if repeats(act) => {
+        if let Some((id, _)) = self.osk.repeat.filter(|&(_, at)| at <= now) {
+            // A lost release of the mouse must not repeat forever.
+            if id == MOUSE {
+                let pointer = self.conn.query_pointer(self.root)?.reply()?;
+                if u16::from(pointer.mask) & u16::from(KeyButMask::BUTTON1) == 0 {
+                    self.osk_up(MOUSE)?;
+                    return Ok(true);
+                }
+            }
+            self.osk.repeat = None;
+            let held = self.osk.pressed.iter().find(|&&(by, _)| by == id).map(|&(_, idx)| idx);
+            if let Some(act) = held.and_then(|idx| self.osk_keys().get(idx).map(|k| k.act)) {
                 self.osk_send(act)?;
-                self.osk.repeat_at = Some(Instant::now() + REPEAT_RATE);
+                self.osk.repeat = Some((id, now + REPEAT_RATE));
             }
-            _ => self.osk.repeat_at = None,
         }
+        self.conn.flush()?;
         Ok(true)
     }
 
     fn osk_relatch(&mut self) -> AnyResult<()> {
-        self.osk.cache = None;
         self.redraw_touch_keyboard()?;
         self.conn.flush()?;
         Ok(())
     }
 
     fn osk_release_modifiers(&mut self) -> AnyResult<()> {
-        let changed = self.osk.ctrl || self.osk.alt || self.osk.sup || self.osk.shift != Latch::Off;
         self.osk.ctrl = false;
         self.osk.alt = false;
         self.osk.sup = false;
         self.osk.shift = Latch::Off;
-        if changed {
-            self.osk.cache = None;
-        }
         Ok(())
     }
 
@@ -778,7 +1103,6 @@ impl Aurora {
             self.osk.shift = Latch::Off;
         }
         if relatch {
-            self.osk.cache = None;
             self.redraw_touch_keyboard()?;
         }
         self.conn.flush()?;

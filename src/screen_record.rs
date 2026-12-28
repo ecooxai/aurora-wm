@@ -26,6 +26,8 @@ pub(crate) struct RecordingPlan {
     monitor: String,
     /// None when no capture device exists (e.g. the iPad): system audio only.
     microphone: Option<String>,
+    /// Output to keep awake with silence, see `needs_silence`.
+    silent_sink: Option<String>,
     reserved: bool,
     encoder: VideoEncoder,
     duration_limit: Duration,
@@ -130,6 +132,7 @@ const MIN_RECORDER_RUN: Duration = Duration::from_secs(4);
 
 pub(crate) struct RecordingProcess {
     child: Option<Child>,
+    _silence: Option<Silence>,
     path: PathBuf,
     errors: Arc<Mutex<VecDeque<u8>>>,
     started: Instant,
@@ -310,6 +313,47 @@ fn select_audio_sources(
     Ok((monitor, microphone.map(str::to_string)))
 }
 
+/// A pipe sink hands out no samples at all while nothing plays, and FFmpeg
+/// waits for the first ones of every input before it records any picture.
+fn needs_silence(sources: &str, monitor: &str) -> bool {
+    sources.lines().any(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        fields.next() == Some(monitor) && fields.next() == Some("module-pipe-sink.c")
+    })
+}
+
+/// Plays silence for as long as it lives, so that the monitor keeps running.
+struct Silence(Child);
+
+impl Silence {
+    fn play(sink: &str) -> std::io::Result<Self> {
+        let mut command = Command::new("pacat");
+        command
+            .args(["--playback", "--raw", "--rate=48000", "--channels=2", "--latency-msec=100"])
+            .arg(format!("--device={sink}"))
+            .arg("/dev/zero")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        apply_pulse_env_defaults(&mut command);
+        // It must not outlive a WM that ends without running destructors.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        command.spawn().map(Self)
+    }
+}
+
+impl Drop for Silence {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn append_encoder_args(command: &mut Command, encoder: &VideoEncoder, width: u16, height: u16) {
     command.args([
         "-c:v",
@@ -468,6 +512,7 @@ fn prepare_recording(
     let microphone = pactl(&["get-default-source"])?;
     let sources = pactl(&["list", "sources", "short"])?;
     let (monitor, microphone) = select_audio_sources(&sources, &sink, &microphone)?;
+    let silent_sink = needs_silence(&sources, &monitor).then_some(sink);
     let encoder = choose_video_encoder(width, height);
     eprintln!(
         "Screen recording: selected {} at {width}x{height}",
@@ -488,6 +533,7 @@ fn prepare_recording(
                     path,
                     monitor,
                     microphone,
+                    silent_sink,
                     reserved: true,
                     encoder,
                     duration_limit,
@@ -602,6 +648,7 @@ fn software_retry(
             path: plan.path.clone(),
             monitor: plan.monitor.clone(),
             microphone: plan.microphone.clone(),
+            silent_sink: plan.silent_sink.clone(),
             reserved: false,
             encoder: VideoEncoder::Software,
             duration_limit: plan.duration_limit,
@@ -618,6 +665,11 @@ fn start_recording(
     width: u16,
     height: u16,
 ) -> Result<RecordingProcess, String> {
+    let silence = plan.silent_sink.as_deref().and_then(|sink| {
+        Silence::play(sink)
+            .map_err(|error| eprintln!("Screen recording: cannot play silence: {error}"))
+            .ok()
+    });
     let mut child = match recorder_command(&plan, display, width, height).spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -647,6 +699,7 @@ fn start_recording(
     let retry = software_retry(&plan, display, width, height);
     Ok(RecordingProcess {
         child: Some(child),
+        _silence: silence,
         path: plan.path.clone(),
         errors,
         started: Instant::now(),
@@ -1064,6 +1117,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_pipe_sink_needs_silence() {
+        let sources = "0\tspeaker.monitor\tmodule-pipe-sink.c\ts16le 2ch 48000Hz\tIDLE\n\
+                       1\tcard.monitor\tmodule-alsa-card.c\ts16le 2ch 48000Hz\tIDLE";
+        assert!(needs_silence(sources, "speaker.monitor"));
+        assert!(!needs_silence(sources, "card.monitor"));
+        assert!(!needs_silence(sources, "missing.monitor"));
+    }
+
+    #[test]
     fn audio_sources_prefer_microphone_and_require_both_inputs() {
         let sources = "1 speakers.monitor PipeWire s16le 2ch 48000Hz RUNNING\n2 microphone PipeWire s16le 2ch 48000Hz RUNNING\n3 usb_microphone PipeWire s16le 2ch 48000Hz RUNNING";
         assert_eq!(
@@ -1096,6 +1158,7 @@ mod tests {
             path: PathBuf::from("/tmp/test recording.mp4"),
             monitor: "speakers.monitor".into(),
             microphone: Some("microphone".into()),
+            silent_sink: None,
             reserved: false,
             encoder: VideoEncoder::Software,
             duration_limit: Duration::from_secs(1800),
@@ -1206,6 +1269,7 @@ mod tests {
             path: PathBuf::from("/tmp/test recording.mp4"),
             monitor: "speakers.monitor".into(),
             microphone: Some("microphone".into()),
+            silent_sink: None,
             reserved: false,
             encoder: VideoEncoder::Vaapi(PathBuf::from("/dev/dri/renderD128")),
             duration_limit: Duration::from_secs(3600),
@@ -1236,6 +1300,7 @@ mod tests {
             .unwrap();
         let mut process = RecordingProcess {
             child: Some(child),
+            _silence: None,
             path: PathBuf::new(),
             errors: Arc::new(Mutex::new(VecDeque::new())),
             started: Instant::now() - Duration::from_secs(5),

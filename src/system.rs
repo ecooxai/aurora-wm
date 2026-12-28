@@ -86,17 +86,93 @@ pub(crate) fn apply_xrandr_brightness(
 }
 
 pub(crate) fn read_cpu_model() -> String {
-    let Ok(text) = fs::read_to_string("/proc/cpuinfo") else {
-        return "Unknown CPU".to_string();
-    };
-    for line in text.lines() {
-        if let Some(value) = line.strip_prefix("model name") {
-            if let Some((_, model)) = value.split_once(':') {
-                return model.trim().to_string();
-            }
+    let soc = |key: &str| fs::read_to_string(Path::new("/sys/devices/soc0").join(key)).unwrap_or_default();
+    fs::read_to_string("/proc/cpuinfo").ok()
+        .and_then(|info| cpu_model_from(&info, &soc("family"), &soc("machine")))
+        .unwrap_or_else(|| "Unknown CPU".to_string())
+}
+
+/// ARM reports numbers per core instead of a model name: the chip's name, when
+/// the kernel has it, and its kinds of cores, the fastest first as they come last.
+fn cpu_model_from(info: &str, family: &str, machine: &str) -> Option<String> {
+    let values = |name: &'static str| info.lines().filter_map(move |line| {
+        let (key, value) = line.split_once(':')?;
+        (key.trim() == name).then(|| value.trim())
+    });
+    if let Some(model) = values("model name").next() {
+        return Some(model.to_string());
+    }
+    let mut kinds: Vec<(String, usize)> = Vec::new();
+    for (maker, part) in values("CPU implementer").zip(values("CPU part")) {
+        let name = arm_core(maker, part);
+        match kinds.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, count)) => *count += 1,
+            None => kinds.push((name, 1)),
         }
     }
-    "Unknown CPU".to_string()
+    let cores: Vec<String> = kinds.iter().rev().map(|(name, count)| {
+        // Short enough for one row beside the chip's name
+        let short = if kinds.len() > 1 { name.trim_start_matches("Cortex-") } else { name };
+        format!("{count}× {short}")
+    }).collect();
+    let chip = format!("{} {}", family.trim(), machine.trim()).trim().to_string();
+    match (chip.is_empty(), cores.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(chip),
+        (true, false) => Some(cores.join(" + ")),
+        (false, false) => Some(format!("{chip} · {}", cores.join(" + "))),
+    }
+}
+
+fn arm_core(maker: &str, part: &str) -> String {
+    let name = match (maker, part) {
+        ("0x41", "0xd03") => "Cortex-A53",
+        ("0x41", "0xd04") => "Cortex-A35",
+        ("0x41", "0xd05") => "Cortex-A55",
+        ("0x41", "0xd07") => "Cortex-A57",
+        ("0x41", "0xd08") => "Cortex-A72",
+        ("0x41", "0xd09") => "Cortex-A73",
+        ("0x41", "0xd0a") => "Cortex-A75",
+        ("0x41", "0xd0b") => "Cortex-A76",
+        ("0x41", "0xd0c") => "Neoverse-N1",
+        ("0x41", "0xd0d") => "Cortex-A77",
+        ("0x41", "0xd40") => "Neoverse-V1",
+        ("0x41", "0xd41") => "Cortex-A78",
+        ("0x41", "0xd44") => "Cortex-X1",
+        ("0x41", "0xd46") => "Cortex-A510",
+        ("0x41", "0xd47") => "Cortex-A710",
+        ("0x41", "0xd48") => "Cortex-X2",
+        ("0x41", "0xd49") => "Neoverse-N2",
+        ("0x41", "0xd4b") => "Cortex-A78C",
+        ("0x41", "0xd4d") => "Cortex-A715",
+        ("0x41", "0xd4e") => "Cortex-X3",
+        ("0x41", "0xd4f") => "Neoverse-V2",
+        ("0x41", "0xd80") => "Cortex-A520",
+        ("0x41", "0xd81") => "Cortex-A720",
+        ("0x41", "0xd82") => "Cortex-X4",
+        ("0x41", _) => return format!("ARM {part}"),
+        ("0x51", _) => return format!("Qualcomm {part}"),
+        ("0x61", _) => return format!("Apple {part}"),
+        _ => return format!("ARM core {maker}:{part}"),
+    };
+    name.to_string()
+}
+
+/// Temperature of the hottest sensor of a kind, in °C. A phone has dozens of
+/// sensors, so their kinds are read only once.
+pub(crate) fn sensor_temp(prefixes: &[&str]) -> Option<f32> {
+    static ZONES: std::sync::OnceLock<Vec<(String, PathBuf)>> = std::sync::OnceLock::new();
+    ZONES.get_or_init(|| {
+        fs::read_dir("/sys/class/thermal").into_iter().flatten().flatten().filter_map(|zone| {
+            let kind = fs::read_to_string(zone.path().join("type")).ok()?;
+            Some((kind.trim().to_string(), zone.path().join("temp")))
+        }).collect()
+    }).iter()
+        .filter(|(kind, _)| prefixes.iter().any(|p| kind.starts_with(p)))
+        .filter_map(|(_, temp)| fs::read_to_string(temp).ok()?.trim().parse::<f32>().ok())
+        .map(|v| v / 1000.0)
+        .filter(|v| (1.0..150.0).contains(v))
+        .reduce(f32::max)
 }
 
 pub(crate) fn read_cpu_times() -> Option<CpuTimes> {
@@ -116,10 +192,12 @@ pub(crate) fn read_cpu_times() -> Option<CpuTimes> {
 }
 
 pub(crate) fn read_cpu_status(cpu_usage: f32) -> String {
-    let temp = fs::read_to_string("/sys/class/thermal/thermal_zone0/temp")
-        .ok()
-        .and_then(|s| s.trim().parse::<f32>().ok())
-        .map(|v| format!("{}%, {:.0} C", cpu_usage.round(), v / 1000.0));
+    let temp = sensor_temp(&["x86_pkg_temp", "cpu"])
+        .or_else(|| {
+            let text = fs::read_to_string("/sys/class/thermal/thermal_zone0/temp").ok()?;
+            Some(text.trim().parse::<f32>().ok()? / 1000.0)
+        })
+        .map(|v| format!("{}%, {v:.0} C", cpu_usage.round()));
     temp.unwrap_or_else(|| format!("{}% load", cpu_usage.round()))
 }
 
@@ -1762,7 +1840,7 @@ fn cpu_mhz_from(policies: &Path, cpuinfo: &Path) -> Option<ClockRate> {
             // operating point here when the hardware read-back is restricted.
             let selected = match driver.trim() {
                 "intel_pstate" => false,
-                "apple-cpufreq" => true,
+                "apple-cpufreq" | "qcom-cpufreq-hw" | "mediatek-cpufreq-hw" => true,
                 _ => return None,
             };
             (read_mhz("scaling_cur_freq")?, selected)
@@ -1999,5 +2077,20 @@ mod display_settings_tests {
         assert_eq!(display_settings_name("host:10.0"), "settings-host-10.conf");
         assert_eq!(display_settings_name("../x:1"), "settings-___x-1.conf");
         assert_eq!(display_settings_name(""), "settings-display-0.conf");
+    }
+}
+
+#[cfg(test)]
+mod arm_tests {
+    use super::cpu_model_from;
+
+    #[test]
+    fn arm_chips_are_named_by_their_cores() {
+        let core = |part| format!("processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: {part}\n\n");
+        let info = core("0xd05").repeat(4) + &core("0xd41").repeat(4);
+        assert_eq!(cpu_model_from(&info, "Qualcomm\n", "SM7435\n").unwrap(), "Qualcomm SM7435 · 4× A78 + 4× A55");
+        assert_eq!(cpu_model_from(&info, "", "").unwrap(), "4× A78 + 4× A55");
+        assert_eq!(cpu_model_from("model name\t: Some CPU\n", "", "").unwrap(), "Some CPU");
+        assert_eq!(cpu_model_from("", "", ""), None);
     }
 }
