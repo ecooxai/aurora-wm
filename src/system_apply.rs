@@ -240,9 +240,10 @@ impl Aurora {
         use std::os::unix::process::CommandExt;
         let _ = self.conn.flush();
         // A binary replaced in place (mv over it) leaves /proc/self/exe ending in " (deleted)".
+        // The replacement sits at the original path, so strip the suffix.
         let exe = std::env::current_exe()
             .ok()
-            .filter(|path| !path.to_string_lossy().ends_with(" (deleted)"))
+            .and_then(|path| restart_executable(&path))
             .unwrap_or_else(|| "/usr/local/bin/aurora-wm".into());
         let args: Vec<String> = std::env::args().skip(1).collect();
         let err = Command::new(exe).args(args).envs(env.iter().copied()).exec();
@@ -669,4 +670,30 @@ pub(crate) fn output_query_retry(failures: &mut u32, succeeded: bool) -> Option<
     let seconds = (1u64 << (*failures).min(5)).min(30);
     *failures = failures.saturating_add(1);
     Some(Duration::from_secs(seconds))
+}
+
+/// The path to exec for a restart: `/proc/self/exe` gains a " (deleted)"
+/// suffix once an update renames a new binary over the running one.
+fn restart_executable(path: &Path) -> Option<PathBuf> {
+    let text = path.to_str()?;
+    let original = Path::new(text.strip_suffix(" (deleted)").unwrap_or(text));
+    original.is_file().then(|| original.to_path_buf())
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[test]
+    fn restart_uses_the_replaced_binary_path() {
+        let dir = env::temp_dir().join(format!("aurora-restart-{}", process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let exe = dir.join("aurora-wm");
+        fs::write(&exe, b"").unwrap();
+        let deleted = PathBuf::from(format!("{} (deleted)", exe.display()));
+        assert_eq!(restart_executable(&deleted), Some(exe.clone()));
+        assert_eq!(restart_executable(&exe), Some(exe.clone()));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(restart_executable(&deleted), None);
+    }
 }

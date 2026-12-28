@@ -773,6 +773,7 @@ impl Aurora {
                 self.set_power_mode(PowerMode::Performance)?;
             }
             save_app_commands(&self.settings)?;
+            self.update_power_saver_controller();
             self.redraw_settings()?;
             return Ok(());
         }
@@ -833,28 +834,38 @@ impl Aurora {
                 if idx == self.wallpaper_index {
                     return Ok(());
                 }
-                self.wallpaper_index = idx;
-                if self.wallpaper_cache[idx].is_none() {
-                    // Keep only the previous and current wallpaper, sharing the active pixels.
-                    for (cached_index, cached) in self.wallpaper_cache.iter_mut().enumerate() {
-                        if cached_index != idx && cached.as_ref().is_some_and(|pixels| !std::sync::Arc::ptr_eq(pixels, &self.wallpaper_pixels)) {
-                            *cached = None;
-                        }
-                    }
-                    self.wallpaper_cache[idx] = Some(std::sync::Arc::new(render_wallpaper_pixels(
-                        WALLPAPERS[idx].bytes,
-                        self.screen_width,
-                        self.screen_height,
-                    )?));
-                }
-                if let Some(pixels) = self.wallpaper_cache[idx].as_ref() {
-                    self.wallpaper_pixels.clone_from(pixels);
-                }
-                self.redraw_everything()?;
+                self.show_wallpaper(idx)?;
+                self.settings.wallpaper_index = idx;
+                save_app_commands(&self.settings)?;
                 return Ok(());
             }
         }
         Ok(())
+    }
+
+    /// Switches the desktop to `WALLPAPERS[idx]` and redraws.
+    pub(crate) fn show_wallpaper(&mut self, idx: usize) -> AnyResult<()> {
+        if idx >= WALLPAPERS.len() || idx == self.wallpaper_index {
+            return Ok(());
+        }
+        self.wallpaper_index = idx;
+        if self.wallpaper_cache[idx].is_none() {
+            // Keep only the previous and current wallpaper, sharing the active pixels.
+            for (cached_index, cached) in self.wallpaper_cache.iter_mut().enumerate() {
+                if cached_index != idx && cached.as_ref().is_some_and(|pixels| !std::sync::Arc::ptr_eq(pixels, &self.wallpaper_pixels)) {
+                    *cached = None;
+                }
+            }
+            self.wallpaper_cache[idx] = Some(std::sync::Arc::new(render_wallpaper_pixels(
+                WALLPAPERS[idx].bytes,
+                self.screen_width,
+                self.screen_height,
+            )?));
+        }
+        if let Some(pixels) = self.wallpaper_cache[idx].as_ref() {
+            self.wallpaper_pixels.clone_from(pixels);
+        }
+        self.redraw_everything()
     }
 
     pub(crate) fn handle_apps_click(&mut self, x: i32, y: i32) -> AnyResult<()> {

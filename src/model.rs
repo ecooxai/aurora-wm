@@ -77,6 +77,25 @@ pub(crate) static WALLPAPERS: &[WallpaperAsset] = &[
     },
 ];
 
+/// Violet rooftop, the third wallpaper, is the default.
+pub(crate) const DEFAULT_WALLPAPER_INDEX: usize = 2;
+
+/// The wallpaper saved in settings, by name (or legacy index), else the default.
+pub(crate) fn saved_wallpaper_index() -> usize {
+    wallpaper_index_from_setting(read_setting_value("wallpaper").as_deref())
+}
+
+pub(crate) fn wallpaper_index_from_setting(value: Option<&str>) -> usize {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return DEFAULT_WALLPAPER_INDEX;
+    };
+    WALLPAPERS
+        .iter()
+        .position(|w| w.name.eq_ignore_ascii_case(value))
+        .or_else(|| value.parse::<usize>().ok().filter(|i| *i < WALLPAPERS.len()))
+        .unwrap_or(DEFAULT_WALLPAPER_INDEX)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct WallpaperAsset {
     pub(crate) name: &'static str,
@@ -278,6 +297,8 @@ pub(crate) struct SettingsState {
     pub(crate) auto_power_saver_input: String,
     pub(crate) auto_power_saver_editing: bool,
     pub(crate) auto_power_saver_slider_dragging: bool,
+    /// Saved wallpaper choice, an index into `WALLPAPERS`.
+    pub(crate) wallpaper_index: usize,
     pub(crate) selected_mode: usize,
     pub(crate) scroll: i32,
     pub(crate) app_kind: DefaultAppKind,
@@ -323,8 +344,8 @@ impl Default for SettingsState {
     fn default() -> Self {
         let auto_power_saver_minutes = read_u32_setting("auto_power_saver_minutes", 50)
             .clamp(AUTO_POWER_SAVER_MIN_MINUTES, AUTO_POWER_SAVER_MAX_MINUTES);
-        let auto_power_saver_enabled =
-            read_bool_setting("auto_power_saver_enabled", auto_power_saver_minutes > 0);
+        // Off unless the person turned it on; one Aurora process controls it.
+        let auto_power_saver_enabled = read_bool_setting("auto_power_saver_enabled", false);
         Self {
             input: crate::input_settings::InputState {
                 tap_to_click: read_bool_setting("touchpad_tap_to_click", true),
@@ -357,6 +378,7 @@ impl Default for SettingsState {
             auto_power_saver_input: auto_power_saver_minutes.to_string(),
             auto_power_saver_editing: false,
             auto_power_saver_slider_dragging: false,
+            wallpaper_index: saved_wallpaper_index(),
             selected_mode: 0,
             scroll: 0,
             app_kind: DefaultAppKind::Terminal,
@@ -1315,6 +1337,10 @@ pub(crate) struct Aurora {
     pub(crate) last_clipboard_poll: Instant,
     pub(crate) clipboard_watch_supported: bool,
     pub(crate) clipboard_dirty: bool,
+    /// Held while this process is the machine's auto power saver controller.
+    pub(crate) power_saver_controller: Option<std::fs::File>,
+    /// Last seen modification time of the shared settings file.
+    pub(crate) shared_settings_mtime: Option<std::time::SystemTime>,
     pub(crate) last_seen_clipboard_text: Option<String>,
     pub(crate) last_seen_clipboard_image_sig: Option<u64>,
     /// Text selected in the focused window, previewed at the top of the clipboard menu.

@@ -245,6 +245,20 @@ impl Aurora {
     ) -> AnyResult<()> {
         if ev.selection == self.atom(b"CLIPBOARD")? {
             self.clipboard_dirty = true;
+            // The owner exited (for example a closed Files window): keep its
+            // newest content available, as a clipboard manager would.
+            if ev.owner == x11rb::NONE && ev.subtype != xfixes::SelectionEvent::SET_SELECTION_OWNER {
+                let offer = match self.clipboard_history.first().map(|entry| &entry.item) {
+                    Some(ClipboardItem::Text(text)) => Some(crate::x11_selection::text_offer(text)),
+                    Some(ClipboardItem::Image(path)) => fs::read(path).ok().map(|bytes| {
+                        vec![("image/png".to_string(), std::sync::Arc::<[u8]>::from(bytes))]
+                    }),
+                    None => None,
+                };
+                if let Some(offer) = offer {
+                    thread::spawn(move || crate::x11_selection::own("CLIPBOARD", offer));
+                }
+            }
         }
         Ok(())
     }

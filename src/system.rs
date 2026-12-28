@@ -1006,6 +1006,10 @@ pub(crate) fn terminal_settings_path() -> PathBuf {
     home_dir().join(".config/aurora-wm/settings.conf")
 }
 
+pub(crate) fn shared_settings_mtime() -> Option<std::time::SystemTime> {
+    fs::metadata(terminal_settings_path()).and_then(|m| m.modified()).ok()
+}
+
 pub(crate) fn read_setting_value(key: &str) -> Option<String> {
     fs::read_to_string(terminal_settings_path())
         .ok()
@@ -1056,10 +1060,13 @@ pub(crate) fn save_app_commands(settings: &SettingsState) -> AnyResult<()> {
         fs::create_dir_all(parent)?;
     }
     let clean = |command: &str| command.replace(['\n', '\r'], "");
+    // Other Aurora processes poll this file: replace it atomically so they
+    // never read a partly written copy.
+    let tmp = path.with_extension(format!("conf.{}.tmp", std::process::id()));
     fs::write(
-        path,
+        &tmp,
         format!(
-            "terminal={}\nbrowser={}\nphoto={}\nvideo={}\nsleep_after_secs={}\nbrightness_percent={}\ncompositor_enabled={}\ndock_in_topbar={}\nauto_power_saver_enabled={}\nauto_power_saver_minutes={}\nshortcut_folder={}\nshortcut_terminal={}\nshortcut_clipboard={}\nshortcut_screenshot={}\ngdk_scale={}\ntopbar_keyboard={}\ntopbar_clipboard={}\ntopbar_screenshot={}\ntopbar_recording={}\ntopbar_display={}\ntopbar_audio={}\ntopbar_wifi={}\ntouchpad_tap_to_click={}\n",
+            "terminal={}\nbrowser={}\nphoto={}\nvideo={}\nsleep_after_secs={}\nbrightness_percent={}\ncompositor_enabled={}\ndock_in_topbar={}\nauto_power_saver_enabled={}\nauto_power_saver_minutes={}\nshortcut_folder={}\nshortcut_terminal={}\nshortcut_clipboard={}\nshortcut_screenshot={}\ngdk_scale={}\ntopbar_keyboard={}\ntopbar_clipboard={}\ntopbar_screenshot={}\ntopbar_recording={}\ntopbar_display={}\ntopbar_audio={}\ntopbar_wifi={}\ntouchpad_tap_to_click={}\nwallpaper={}\n",
             clean(&settings.terminal_command),
             clean(&settings.browser_command),
             clean(&settings.photo_command),
@@ -1085,8 +1092,13 @@ pub(crate) fn save_app_commands(settings: &SettingsState) -> AnyResult<()> {
             u8::from(settings.topbar_icons.audio),
             u8::from(settings.topbar_icons.wifi),
             u8::from(settings.input.tap_to_click),
+            WALLPAPERS
+                .get(settings.wallpaper_index)
+                .unwrap_or(&WALLPAPERS[DEFAULT_WALLPAPER_INDEX])
+                .name,
         ),
     )?;
+    fs::rename(&tmp, &path)?;
     Ok(())
 }
 
@@ -1169,6 +1181,51 @@ pub(crate) fn try_tmp_file_lock(path: &'static str, stale_after: Duration) -> Op
         }
         Err(_) => None,
     }
+}
+
+/// Every Aurora WM on this machine (any display, any user) shares one power
+/// profile, so at most one of them runs the auto power saver: the process
+/// holding an exclusive `flock` on this file. The kernel releases the lock
+/// when that process exits or execs, and another enabled WM takes over.
+/// Another power manager can take the same lock to keep Aurora's saver idle.
+pub(crate) const POWER_SAVER_CONTROLLER_LOCK: &str = "/tmp/aurora-power-saver.lock";
+
+pub(crate) fn try_power_saver_controller(path: &str) -> Option<fs::File> {
+    use std::io::{Seek, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let (mut file, writable) = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o666)
+        .open(path)
+    {
+        Ok(file) => (file, true),
+        // Created by another account: a read-only descriptor can still lock.
+        Err(_) => (fs::File::open(path).ok()?, false),
+    };
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return None;
+    }
+    if writable {
+        let _ = file.set_len(0);
+        let _ = file.rewind();
+        let _ = writeln!(file, "{}", std::process::id());
+    }
+    Some(file)
+}
+
+/// The PID recorded by the current controller, if any process holds the lock.
+pub(crate) fn power_saver_controller_pid(path: &str) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let file = fs::File::open(path).ok()?;
+    // A free lock means nobody controls; release the probe at once.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return None;
+    }
+    fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 pub(crate) fn touch_notidle_marker() -> AnyResult<()> {
@@ -1856,5 +1913,36 @@ mod battery_tests {
         assert_eq!((&*multiple.readings[0].description, multiple.readings[0].watts), ("Unplugged · BAT0 52% Discharging", Some(7.2)));
         assert_eq!((&*multiple.readings[1].description, multiple.readings[1].watts), ("BAT1 Charging", Some(11.0)));
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod power_saver_controller_tests {
+    use super::*;
+
+    #[test]
+    fn one_controller_at_a_time_and_released_on_drop() {
+        let path = std::env::temp_dir().join(format!("aurora-psc-test-{}.lock", std::process::id()));
+        let path = path.to_str().unwrap().to_string();
+        let first = try_power_saver_controller(&path).expect("first controller");
+        assert!(try_power_saver_controller(&path).is_none(), "second process must wait");
+        assert_eq!(power_saver_controller_pid(&path), Some(std::process::id()));
+        drop(first);
+        assert_eq!(power_saver_controller_pid(&path), None);
+        let second = try_power_saver_controller(&path).expect("takes over after release");
+        drop(second);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wallpaper_defaults_to_violet_rooftop_and_reads_saved_choice() {
+        assert_eq!(WALLPAPERS[DEFAULT_WALLPAPER_INDEX].name, "Violet rooftop");
+        assert_eq!(wallpaper_index_from_setting(None), 2);
+        assert_eq!(wallpaper_index_from_setting(Some("")), 2);
+        assert_eq!(wallpaper_index_from_setting(Some("Glass morning")), 1);
+        assert_eq!(wallpaper_index_from_setting(Some("signal shore")), 0);
+        assert_eq!(wallpaper_index_from_setting(Some("1")), 1);
+        assert_eq!(wallpaper_index_from_setting(Some("missing")), 2);
+        assert_eq!(wallpaper_index_from_setting(Some("9")), 2);
     }
 }

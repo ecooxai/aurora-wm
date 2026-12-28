@@ -242,90 +242,39 @@ pub(crate) fn spawn_detached(mut cmd: Command) {
 }
 
 pub(crate) fn copy_text_to_clipboard(text: &str) {
-    for name in ["xclip", "xsel", "wl-copy"] {
-        if !command_exists(name) {
-            continue;
-        }
-        let mut cmd = Command::new(name);
-        match name {
-            "xclip" => {
-                cmd.args(["-selection", "clipboard"]);
-            }
-            "xsel" => {
-                cmd.args(["--clipboard", "--input"]);
-            }
-            _ => {}
-        }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Ok(mut child) = cmd.spawn() {
-            if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write;
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = child.wait();
-            append_clipboard_history(&ClipboardItem::Text(text.to_string()));
-            break;
-        }
+    if crate::x11_selection::own("CLIPBOARD", crate::x11_selection::text_offer(text)) {
+        append_clipboard_history(&ClipboardItem::Text(text.to_string()));
     }
 }
 
+const CLIPBOARD_TEXT_LIMIT: usize = 16 * 1024 * 1024;
+const CLIPBOARD_IMAGE_LIMIT: usize = 64 * 1024 * 1024;
+
 pub(crate) fn read_text_clipboard() -> Option<String> {
-    let commands: [(&str, &[&str]); 4] = [
-        (
-            "xclip",
-            &["-selection", "clipboard", "-o", "-target", "UTF8_STRING"],
-        ),
-        ("xclip", &["-selection", "clipboard", "-o"]),
-        ("xsel", &["--clipboard", "--output"]),
-        ("wl-paste", &[]),
-    ];
-    for (name, args) in commands {
-        if !command_exists(name) {
-            continue;
-        }
-        if let Some(output) = command_output_timeout(name, args, CLIPBOARD_COMMAND_TIMEOUT) {
-            if output.status.success() {
-                return Some(String::from_utf8_lossy(&output.stdout).to_string());
-            }
-        }
-    }
-    None
+    crate::x11_selection::read_text("CLIPBOARD", CLIPBOARD_TEXT_LIMIT, CLIPBOARD_COMMAND_TIMEOUT, None).ok()
 }
 
 /// Text selected in the focused window (X PRIMARY). Used only for the clipboard menu preview;
 /// it is never recorded in the history.
 pub(crate) fn read_primary_selection() -> Option<String> {
-    let commands: [(&str, &[&str]); 2] = [
-        ("xclip", &["-selection", "primary", "-o"]),
-        ("xsel", &["--primary", "--output"]),
-    ];
-    for (name, args) in commands {
-        if !command_exists(name) {
-            continue;
-        }
-        if let Some(output) = command_output_timeout(name, args, CLIPBOARD_COMMAND_TIMEOUT) {
-            if output.status.success() {
-                return Some(String::from_utf8_lossy(&output.stdout).to_string());
-            }
-        }
-    }
-    None
+    crate::x11_selection::read_text("PRIMARY", CLIPBOARD_TEXT_LIMIT, CLIPBOARD_COMMAND_TIMEOUT, None).ok()
 }
 
 pub(crate) fn read_image_clipboard() -> Option<(PathBuf, u64)> {
     let target = clipboard_image_target()?;
-    let output = command_output_timeout(
-        "xclip",
-        &["-selection", "clipboard", "-target", target, "-o"],
+    let bytes = crate::x11_selection::read(
+        "CLIPBOARD",
+        target,
+        CLIPBOARD_IMAGE_LIMIT,
         CLIPBOARD_COMMAND_TIMEOUT,
-    )?;
-    if !output.status.success() || output.stdout.is_empty() {
+        None,
+    )
+    .ok()?;
+    if bytes.is_empty() {
         return None;
     }
-    let sig = clipboard_image_signature(target, &output.stdout);
-    let img = image::load_from_memory(&output.stdout).ok()?.to_rgba8();
+    let sig = clipboard_image_signature(target, &bytes);
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
     let (width, height) = img.dimensions();
     let dir = clipboard_image_history_dir();
     let _ = fs::create_dir_all(&dir);
@@ -347,18 +296,7 @@ pub(crate) fn read_image_clipboard() -> Option<(PathBuf, u64)> {
 }
 
 pub(crate) fn clipboard_image_target() -> Option<&'static str> {
-    if !command_exists("xclip") {
-        return None;
-    }
-    let output = command_output_timeout(
-        "xclip",
-        &["-selection", "clipboard", "-target", "TARGETS", "-o"],
-        CLIPBOARD_COMMAND_TIMEOUT,
-    )?;
-    if !output.status.success() {
-        return None;
-    }
-    let targets = String::from_utf8_lossy(&output.stdout);
+    let targets = crate::x11_selection::targets("CLIPBOARD", CLIPBOARD_COMMAND_TIMEOUT).ok()?;
     [
         "image/png",
         "image/jpeg",
@@ -367,7 +305,7 @@ pub(crate) fn clipboard_image_target() -> Option<&'static str> {
         "image/tiff",
     ]
     .into_iter()
-    .find(|target| targets.lines().any(|line| line.trim() == *target))
+    .find(|target| targets.iter().any(|name| name == target))
 }
 
 pub(crate) fn clipboard_image_signature(target: &str, bytes: &[u8]) -> u64 {
@@ -392,19 +330,24 @@ pub(crate) fn clipboard_image_history_dir() -> PathBuf {
 }
 
 pub(crate) fn copy_image_to_clipboard(path: &Path) {
-    if command_exists("xclip") {
-        let copied = Command::new("xclip")
-            .args(["-selection", "clipboard", "-target", "image/png", "-i"])
-            .arg(path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if copied {
-            append_clipboard_history(&ClipboardItem::Image(path.to_path_buf()));
-        }
-    } else {
-        copy_text_to_clipboard(&path.to_string_lossy());
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        _ => "image/png",
+    };
+    let offer = vec![(mime.to_string(), std::sync::Arc::<[u8]>::from(bytes))];
+    if crate::x11_selection::own("CLIPBOARD", offer) {
+        append_clipboard_history(&ClipboardItem::Image(path.to_path_buf()));
     }
 }
 

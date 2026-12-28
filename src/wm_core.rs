@@ -92,16 +92,18 @@ impl Aurora {
             .ok_or("failed to load terminal regular font")?;
         let terminal_bold =
             Font::try_from_bytes(FONT_TERMINAL_BOLD).ok_or("failed to load terminal bold font")?;
+        let mut settings = SettingsState::default();
+        let initial_wallpaper = settings.wallpaper_index.min(WALLPAPERS.len() - 1);
+        settings.wallpaper_index = initial_wallpaper;
         let wallpaper_pixels = std::sync::Arc::new(render_wallpaper_pixels(
-            WALLPAPERS[0].bytes,
+            WALLPAPERS[initial_wallpaper].bytes,
             screen.width_in_pixels,
             screen.height_in_pixels,
         )?);
         let (clipboard_image_preview_tx, clipboard_image_preview_rx) = mpsc::channel();
         let mut wallpaper_cache = vec![None; WALLPAPERS.len()];
-        wallpaper_cache[0] = Some(wallpaper_pixels.clone());
+        wallpaper_cache[initial_wallpaper] = Some(wallpaper_pixels.clone());
         let wallpaper_previews = vec![None; WALLPAPERS.len()];
-        let mut settings = SettingsState::default();
         if let Some(enabled) = compositor_override {
             settings.compositor_enabled = enabled;
             save_app_commands(&settings)?;
@@ -164,7 +166,7 @@ impl Aurora {
             cursor,
             screen_width: screen.width_in_pixels,
             screen_height: screen.height_in_pixels,
-            wallpaper_index: 0,
+            wallpaper_index: initial_wallpaper,
             wallpaper_pixels,
             wallpaper_cache,
             wallpaper_previews,
@@ -265,6 +267,8 @@ impl Aurora {
             last_clipboard_poll: Instant::now(),
             clipboard_watch_supported: false,
             clipboard_dirty: true,
+            power_saver_controller: None,
+            shared_settings_mtime: None,
             last_seen_clipboard_text: None,
             last_seen_clipboard_image_sig: None,
             clipboard_selection: None,
@@ -336,6 +340,8 @@ impl Aurora {
             let _ = app.set_power_mode(PowerMode::Performance);
         }
         let _ = save_app_commands(&app.settings);
+        app.shared_settings_mtime = shared_settings_mtime();
+        app.update_power_saver_controller();
         app.create_ui_windows()?;
         app.request_settings_data(app.settings.tab);
         // Screen sleep: the X screensaver timer blanks the screen; we hear
@@ -608,6 +614,13 @@ impl Aurora {
                 handled_event = true;
             }
             if self.poll_pointer_settings()? { handled_event = true; }
+            // Owner changes (XFixes) and finished reads are handled promptly,
+            // not only on the slow idle tick.
+            if (self.clipboard_poll_rx.is_some() || (self.clipboard_watch_supported && self.clipboard_dirty))
+                && self.poll_clipboard_history()?
+            {
+                self.conn.flush()?;
+            }
             if self.poll_settings_data()? {
                 handled_event = true;
             }
@@ -657,11 +670,22 @@ impl Aurora {
                 if self.sync_current_power_mode()? {
                     idle_changed = true;
                 }
+                if self.sync_shared_settings()? {
+                    idle_changed = true;
+                }
+                self.update_power_saver_controller();
                 if self.settings.auto_power_saver_enabled
                     && self.settings.auto_power_saver_minutes > 0
-                    && self.update_auto_power_saver()?
                 {
-                    idle_changed = true;
+                    if self.power_saver_controller.is_some() {
+                        if self.update_auto_power_saver()? {
+                            idle_changed = true;
+                        }
+                    } else {
+                        // Another process decides; report this display's
+                        // activity through the shared not-idle marker.
+                        self.mark_current_display_activity()?;
+                    }
                 }
 
                 let status = read_topbar_status();
@@ -890,6 +914,62 @@ impl Aurora {
             touch_notidle_marker()?;
         }
         Ok(())
+    }
+
+    /// Takes the controller role while the saver is on, and gives it up
+    /// when it is off so another enabled Aurora process can take over.
+    pub(crate) fn update_power_saver_controller(&mut self) {
+        if !(self.settings.auto_power_saver_enabled && self.settings.auto_power_saver_minutes > 0) {
+            self.power_saver_controller = None;
+        } else if self.power_saver_controller.is_none() {
+            self.power_saver_controller = try_power_saver_controller(POWER_SAVER_CONTROLLER_LOCK);
+        }
+    }
+
+    /// Applies auto power saver and wallpaper changes another Aurora process
+    /// saved to the shared settings file.
+    pub(crate) fn sync_shared_settings(&mut self) -> AnyResult<bool> {
+        let mtime = shared_settings_mtime();
+        if mtime == self.shared_settings_mtime {
+            return Ok(false);
+        }
+        self.shared_settings_mtime = mtime;
+        if mtime.is_none() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        let editing = self.settings.auto_power_saver_editing
+            || self.settings.auto_power_saver_slider_dragging
+            || self.pending_auto_power_saver_apply.is_some();
+        if !editing {
+            let enabled = read_bool_setting("auto_power_saver_enabled", false);
+            let minutes = read_u32_setting("auto_power_saver_minutes", self.settings.auto_power_saver_minutes)
+                .clamp(AUTO_POWER_SAVER_MIN_MINUTES, AUTO_POWER_SAVER_MAX_MINUTES);
+            if enabled != self.settings.auto_power_saver_enabled
+                || minutes != self.settings.auto_power_saver_minutes
+            {
+                if enabled && !self.settings.auto_power_saver_enabled {
+                    // Start the idle count now, as the switching process did.
+                    self.last_pointer_activity = Instant::now();
+                    self.last_pointer_pos = None;
+                }
+                self.settings.auto_power_saver_enabled = enabled;
+                self.settings.auto_power_saver_minutes = minutes;
+                self.settings.auto_power_saver_input = minutes.to_string();
+                self.update_power_saver_controller();
+                changed = true;
+            }
+        }
+        let wallpaper = saved_wallpaper_index();
+        if wallpaper != self.settings.wallpaper_index {
+            self.settings.wallpaper_index = wallpaper;
+            self.show_wallpaper(wallpaper)?;
+            changed = true;
+        }
+        if changed && self.settings_visible {
+            self.redraw_settings()?;
+        }
+        Ok(changed)
     }
 
     pub(crate) fn sync_current_power_mode(&mut self) -> AnyResult<bool> {

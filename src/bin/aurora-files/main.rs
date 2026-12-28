@@ -23,6 +23,8 @@ mod video_surface;
 mod video_ui;
 mod term;
 mod places;
+#[path = "../../x11_selection.rs"]
+mod x11_selection;
 mod terminal_clipboard;
 mod terminal_input;
 mod terminal_ui;
@@ -40,7 +42,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::os::fd::AsRawFd;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use canvas::*;
@@ -477,32 +479,10 @@ fn text_selection_columns(
 }
 
 fn copy_text_to_system_clipboard(text: &str) -> bool {
-    for (program, args) in [
-        ("xclip", &["-selection", "clipboard"][..]),
-        ("xsel", &["--clipboard", "--input"][..]),
-    ] {
-        let Ok(mut child) = Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            continue;
-        };
-        let wrote = child
-            .stdin
-            .take()
-            .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
-        let succeeded = child.wait().is_ok_and(|status| status.success());
-        if wrote && succeeded {
-            return true;
-        }
-    }
-    false
+    x11_selection::own("CLIPBOARD", x11_selection::text_offer(text))
 }
 
-/// Copy an image file to the system clipboard as image/png (best effort), so it can be
+/// Copy an image file to the system clipboard under its own MIME type, so it can be
 /// pasted into other applications.
 fn copy_image_to_system_clipboard(path: &Path) -> bool {
     let mime = match path
@@ -518,16 +498,8 @@ fn copy_image_to_system_clipboard(path: &Path) -> bool {
         Some("bmp") => "image/bmp",
         _ => "image/png",
     };
-    Command::new("xclip")
-        .args(["-selection", "clipboard", "-t", mime, "-i"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .and_then(|mut child| child.wait())
-        .map(|status| status.success())
-        .unwrap_or(false)
+    let Ok(bytes) = std::fs::read(path) else { return false };
+    x11_selection::own("CLIPBOARD", vec![(mime.to_string(), std::sync::Arc::<[u8]>::from(bytes))])
 }
 
 fn read_current_desktop(
@@ -1752,7 +1724,7 @@ impl App {
         win.state.status = if ok {
             "Image copied to clipboard".into()
         } else {
-            "Copy failed (install xclip)".into()
+            "Copy failed".into()
         };
     }
 
@@ -1811,7 +1783,7 @@ impl App {
                             win.state.status = if copy_text_to_system_clipboard(&text) {
                                 "Path copied to clipboard".into()
                             } else {
-                                "Copy failed (install xclip)".into()
+                                "Copy failed".into()
                             };
                         }
                     }
@@ -2352,7 +2324,7 @@ impl App {
             win.text.status = if copy_text_to_system_clipboard(&text) {
                 "Selection copied".into()
             } else {
-                "Copy failed (install xclip)".into()
+                "Copy failed".into()
             };
         }
         win.dirty = true;
@@ -2380,7 +2352,7 @@ impl App {
                         text.status = if copy_text_to_system_clipboard(&selected) {
                             "Selection copied".into()
                         } else {
-                            "Copy failed (install xclip)".into()
+                            "Copy failed".into()
                         };
                     }
                 }
@@ -3695,7 +3667,7 @@ impl App {
         self.status = if copy_text_to_system_clipboard(&text) {
             format!("Path copied: {}", compact(&text, 40))
         } else {
-            "Copy failed (install xclip)".into()
+            "Copy failed".into()
         };
     }
 
@@ -3718,7 +3690,7 @@ impl App {
         self.status = if copy_text_to_system_clipboard(&parent) {
             format!("Parent path copied: {}", compact(&parent, 34))
         } else {
-            "Copy failed (install xclip)".into()
+            "Copy failed".into()
         };
     }
 
@@ -4236,7 +4208,7 @@ impl App {
                     self.status = if copy_image_to_system_clipboard(&path) {
                         "Image copied to clipboard".into()
                     } else {
-                        "Copy failed (install xclip)".into()
+                        "Copy failed".into()
                     };
                 }
             }

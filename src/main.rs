@@ -107,6 +107,7 @@ mod draw_chrome;
 mod draw_settings;
 mod workspaces;
 mod clipboard_ui;
+mod x11_selection;
 mod wifi_ui;
 mod settings_events;
 mod settings_list;

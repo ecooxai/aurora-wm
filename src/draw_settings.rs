@@ -426,6 +426,20 @@ impl Aurora {
         layout.menu(kind, total, self.settings.display_cursor, i32::from(self.settings_geometry().3))
     }
 
+    /// Which Aurora process runs the saver, shown only while it is on.
+    pub(crate) fn power_saver_controller_label(&self) -> Option<String> {
+        if !self.settings.auto_power_saver_enabled {
+            return None;
+        }
+        if self.power_saver_controller.is_some() {
+            return Some("controlled here".to_string());
+        }
+        Some(match power_saver_controller_pid(POWER_SAVER_CONTROLLER_LOCK) {
+            Some(pid) => format!("controlled by PID {pid}"),
+            None => "waiting for controller".to_string(),
+        })
+    }
+
     pub(crate) fn draw_power_tab(&self, c: &mut Canvas) {
         let sx = SIDEBAR_WIDTH + 24;
         c.draw_text(&self.bold, "Power", sx, 22, 24.0, INK);
@@ -444,6 +458,10 @@ impl Aurora {
         }
         draw_card(c, sx, 86, i32::from(c.width) - sx - 12, 206);
         c.draw_text(&self.bold, "Auto power saver", sx + 16, 106, 15.0, INK);
+        if let Some(label) = self.power_saver_controller_label() {
+            let x = sx + 16 + measure_text(&self.bold, "Auto power saver", 15.0) + 10;
+            c.draw_text(&self.regular, &label, x, 108, 11.5, MUTED);
+        }
         let switch_x = i32::from(c.width) - 78;
         let switch_y = 98;
         if self.settings.auto_power_saver_enabled {
