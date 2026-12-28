@@ -79,11 +79,32 @@ impl Aurora {
             eprintln!("aurora-input: allow {mode:?} t={time}");
         }
         self.pointer_allowed.set(true);
+        self.root_press_at.set((mode == Allow::ASYNC_POINTER).then(Instant::now));
         self.conn.allow_events(mode, CURRENT_TIME)
     }
 
     /// Handle a press and guarantee that a synchronous root-grab press never
     /// stays frozen, whatever path (or error) the handler took.
+    /// The server can miss the end of a short touch whose press the root grab
+    /// took: the grab then stays for good, and no window gets a press or the
+    /// focus anymore. Give the pointer back once nothing is held down.
+    pub(crate) fn free_finished_root_press(&self) -> AnyResult<()> {
+        if self.root_press_at.get().is_none_or(|at| at.elapsed() < Duration::from_millis(150)) {
+            return Ok(());
+        }
+        self.root_press_at.set(Some(Instant::now()));
+        let held = self.conn.query_pointer(self.root)?.reply()?.mask;
+        if u16::from(held) & u16::from(KeyButMask::BUTTON1) == 0 {
+            self.root_press_at.set(None);
+            // Drags own a grab of their own and end it themselves.
+            if self.drag.is_none() && self.ui_resize.is_none() {
+                self.conn.ungrab_pointer(CURRENT_TIME)?;
+                self.conn.flush()?;
+            }
+        }
+        Ok(())
+    }
+
     fn handle_button_press_guarded(&mut self, ev: ButtonPressEvent) -> AnyResult<()> {
         let grabbed = ev.event == self.root;
         self.pointer_allowed.set(false);
@@ -1495,7 +1516,7 @@ impl Aurora {
 
     /// Whether a topbar press at `x` lands on the clock label.
     pub(crate) fn topbar_clock_contains(&self, x: i32) -> bool {
-        let width = measure_text(&self.regular, &format_clock(self.clock_show_date), 16.0);
+        let width = measure_text(&self.regular, &format_clock(), 16.0);
         let (left, right) = if self.dock_is_merged() {
             // Right-aligned against the tray, as drawn in redraw_topbar.
             let right = self.topbar_controls().tray_left - 24;
@@ -1573,12 +1594,8 @@ impl Aurora {
             self.hide_clipboard_menu()?;
             self.open_settings_tab(SettingsTab::Network)?;
         } else if self.topbar_clock_contains(x) {
-            // Click toggles the full date; the time alone is the default.
             self.hide_aurora_menu()?;
             self.hide_clipboard_menu()?;
-            self.clock_show_date = !self.clock_show_date;
-            self.last_clock_label = format_clock(self.clock_show_date);
-            self.redraw_topbar()?;
         } else if (controls.battery_left..=controls.battery_right).contains(&x) {
             self.hide_aurora_menu()?;
             self.hide_clipboard_menu()?;

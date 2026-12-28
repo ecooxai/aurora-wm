@@ -779,7 +779,7 @@ impl Aurora {
                 }
                 size = size.min(h as f32 * 0.8);
                 // Long names in narrow keys shrink to fit.
-                let wide = measure_text(font, &label, size);
+                let wide = measure_exact(font, &label, size);
                 if wide > w - 6 {
                     size *= (w - 6) as f32 / wide as f32;
                 }
@@ -801,6 +801,8 @@ impl Aurora {
         let Some(window) = self.osk.window.filter(|_| self.osk.visible) else { return Ok(()) };
         let (kw, kh) = (i32::from(self.osk.size.0), i32::from(self.osk.size.1));
         let mut cv = Canvas::new(w as u16, h as u16, PANEL);
+        // Letters are already sized to their keys.
+        cv.exact_text = true;
         // Grip: a pill in the middle of the top strip.
         cv.draw_round_rect(kw / 2 - 27 - x, PAD + 9 - y, 54, 6, 3, Color::rgb(176, 189, 200));
         let touches = |k: &KeyRect| k.x < x + w && k.x + k.w > x && k.y < y + h && k.y + k.h + 2 > y;
@@ -912,7 +914,10 @@ impl Aurora {
                 self.osk_relatch()?;
             }
             Act::Hide | Act::Layout(_) => {} // when the finger leaves
-            act => self.osk_send(act)?,
+            act => {
+                self.ensure_typing_target()?;
+                self.osk_send(act)?;
+            }
         }
         Ok(())
     }

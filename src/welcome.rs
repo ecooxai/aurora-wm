@@ -121,7 +121,7 @@ impl Aurora {
 
     fn welcome_geometry(&self) -> (i32, i32, u16, u16) {
         let width = self.screen_width.saturating_sub(16).clamp(1, 442);
-        let height = if width < 360 { 345 } else { 305 };
+        let height = if width < 360 { 345 } else { 305 } + crate::scale::text_extra() as u16 * 6;
         let height = height.min(self.screen_height.saturating_sub(12).max(1));
         (i32::from(self.screen_width - width) / 2, i32::from(self.screen_height - height) / 2, width, height)
     }
@@ -169,7 +169,7 @@ impl Aurora {
                 let next = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
                 if !line.is_empty() && measure_text(&self.regular, &next, 12.5) > i32::from(w) - 40 {
                     c.draw_text(&self.regular, &line, 20, y, 12.5, MUTED);
-                    y += 16;
+                    y += 16 + crate::scale::text_extra() as i32 / 2;
                     line = word.to_owned();
                 } else { line = next; }
             }

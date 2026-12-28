@@ -76,6 +76,7 @@ impl Aurora {
             return Ok(());
         }
         self.screen_width = geom.width;
+        crate::scale::fit_text_to_screen(crate::scale::px_len(u32::from(geom.width)) as u16, crate::scale::px_len(u32::from(geom.height)) as u16);
         self.screen_height = geom.height;
         self.refresh_outputs_at = Some(Instant::now() + Duration::from_millis(100));
         self.wallpaper_cache = vec![None; WALLPAPERS.len()];
@@ -573,11 +574,14 @@ impl Aurora {
         (x, y as i16, width, height)
     }
 
+    /// Buttons for running apps that fit between the workspaces and the clock.
     pub(crate) fn topbar_task_capacity(&self) -> usize {
-        // Reserve the full-date width so tasks never slide under the clock when it is expanded.
-        let clock_width = measure_text(&self.regular, &format_clock(true), 16.0) + 32;
-        let available = self.topbar_controls().tray_left - 24 - clock_width - self.topbar_tasks_x();
-        dock_slot_capacity(available, TOPBAR_TASK_STRIDE)
+        self.topbar_tasks_fitting(self.topbar_controls().tray_left)
+    }
+
+    pub(crate) fn topbar_tasks_fitting(&self, tray_left: i32) -> usize {
+        let clock_width = measure_text(&self.regular, &format_clock(), 16.0) + 12;
+        dock_slot_capacity(tray_left - 24 - clock_width - self.topbar_tasks_x(), TOPBAR_TASK_STRIDE)
     }
 
     pub(crate) fn dock_is_merged(&self) -> bool {
@@ -590,7 +594,7 @@ impl Aurora {
     }
 
     pub(crate) fn topbar_tasks_x(&self) -> i32 {
-        self.workspaces_end_x() + 22
+        self.workspaces_end_x() + 14
     }
 
     pub(crate) fn dock_task_limit(&self) -> usize {
@@ -599,7 +603,7 @@ impl Aurora {
         } else {
             dock_slot_capacity(i32::from(self.screen_width.saturating_sub(24)), DOCK_STRIDE).max(4)
         };
-        capacity.saturating_sub(self.dock_pinned_count() + 1).min(10)
+        visible_tasks(self.task_client_windows().len(), capacity.saturating_sub(self.dock_pinned_count()))
     }
 
     pub(crate) fn dock_button_count(&self) -> usize {
@@ -793,6 +797,12 @@ mod icon_tests {
     }
 }
 
+/// Apps with a button of their own in `slots` places: all of them when they
+/// fit; otherwise the last place is the button for the rest.
+fn visible_tasks(count: usize, slots: usize) -> usize {
+    if count <= slots.min(10) { count } else { slots.saturating_sub(1).min(10) }
+}
+
 fn dock_slot_capacity(available_width: i32, stride: i32) -> usize {
     (available_width.max(0) / stride.max(1)) as usize
 }
@@ -811,6 +821,13 @@ mod dock_layout_tests {
         assert_eq!(settings_vertical_bounds(480), (40, 440));
         assert_eq!(settings_vertical_bounds(440), (0, 440));
         assert_eq!(settings_vertical_bounds(320), (0, 320));
+    }
+
+    #[test]
+    fn apps_use_every_place_before_a_menu_takes_one() {
+        assert_eq!([0, 1, 3, 4, 5, 9].map(|n| super::visible_tasks(n, 4)), [0, 1, 3, 4, 3, 3]);
+        assert_eq!(super::visible_tasks(12, 20), 10);
+        assert_eq!(super::visible_tasks(2, 0), 0);
     }
 
     #[test]

@@ -354,7 +354,7 @@ pub(crate) fn rounded_rect_shape_rects(
 }
 
 pub(crate) fn create_pointer_cursor(conn: &RustConnection, root: Window) -> AnyResult<Cursor> {
-    create_standard_left_ptr_cursor(conn).or_else(|_| create_pixmap_pointer_cursor(conn, root))
+    crate::pointer::themed(conn, root).or_else(|_| create_standard_left_ptr_cursor(conn))
 }
 
 pub(crate) fn create_standard_left_ptr_cursor(conn: &RustConnection) -> AnyResult<Cursor> {
@@ -377,87 +377,6 @@ pub(crate) fn create_standard_left_ptr_cursor(conn: &RustConnection) -> AnyResul
         0xffff,
     )?;
     conn.close_font(font)?;
-    Ok(cursor)
-}
-
-pub(crate) fn create_pixmap_pointer_cursor(conn: &RustConnection, root: Window) -> AnyResult<Cursor> {
-    let source = conn.generate_id()?;
-    let mask = conn.generate_id()?;
-    let source_gc = conn.generate_id()?;
-    let mask_gc = conn.generate_id()?;
-    let cursor = conn.generate_id()?;
-    conn.create_pixmap(1, source, root, 40, 40)?;
-    conn.create_pixmap(1, mask, root, 40, 40)?;
-    conn.create_gc(
-        source_gc,
-        source,
-        &CreateGCAux::new().foreground(0).background(0),
-    )?;
-    conn.create_gc(
-        mask_gc,
-        mask,
-        &CreateGCAux::new().foreground(0).background(0),
-    )?;
-    let clear = [Rectangle {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 40,
-    }];
-    conn.poly_fill_rectangle(source, source_gc, &clear)?;
-    conn.poly_fill_rectangle(mask, mask_gc, &clear)?;
-
-    conn.change_gc(source_gc, &ChangeGCAux::new().foreground(1))?;
-    conn.change_gc(mask_gc, &ChangeGCAux::new().foreground(1))?;
-    let mask_points = [
-        Point { x: 4, y: 2 },
-        Point { x: 7, y: 37 },
-        Point { x: 17, y: 26 },
-        Point { x: 24, y: 39 },
-        Point { x: 31, y: 35 },
-        Point { x: 24, y: 23 },
-        Point { x: 38, y: 22 },
-    ];
-    let source_points = [
-        Point { x: 8, y: 7 },
-        Point { x: 10, y: 29 },
-        Point { x: 16, y: 21 },
-        Point { x: 24, y: 34 },
-        Point { x: 27, y: 32 },
-        Point { x: 19, y: 18 },
-        Point { x: 30, y: 18 },
-    ];
-    conn.fill_poly(
-        mask,
-        mask_gc,
-        PolyShape::CONVEX,
-        CoordMode::ORIGIN,
-        &mask_points,
-    )?;
-    conn.fill_poly(
-        source,
-        source_gc,
-        PolyShape::CONVEX,
-        CoordMode::ORIGIN,
-        &source_points,
-    )?;
-    conn.create_cursor(
-        cursor,
-        source,
-        mask,
-        u16::from(BLUE.r) * 257,
-        u16::from(BLUE.g) * 257,
-        u16::from(BLUE.b) * 257,
-        0xffff,
-        0xffff,
-        0xffff,
-        4,
-        2,
-    )?;
-    conn.free_gc(source_gc)?;
-    conn.free_gc(mask_gc)?;
-    conn.free_pixmap(source)?;
-    conn.free_pixmap(mask)?;
     Ok(cursor)
 }
 

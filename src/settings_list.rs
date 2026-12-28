@@ -11,6 +11,7 @@ pub(crate) enum RowAction {
 }
 
 pub(crate) struct Entry {
+    tab: SettingsTab,
     pub(crate) section: &'static str,
     id: String,
     pub(crate) title: String,
@@ -23,17 +24,23 @@ pub(crate) struct Entry {
 
 pub(crate) type Entries = Vec<Arc<Entry>>;
 
+/// Marks freshly made entries with the tab they are on.
+pub(crate) fn tagged(mut rows: Entries, tab: SettingsTab) -> Entries {
+    for row in rows.iter_mut().filter_map(Arc::get_mut) { row.tab = tab; }
+    rows
+}
+
 impl Entry {
     pub(crate) fn new(section: &'static str, id: impl Into<String>, title: impl Into<String>, subtitle: impl Into<String>,
         right: String, notes: Vec<String>, action: RowAction) -> Arc<Self> {
         let title = title.into();
         let subtitle = subtitle.into();
         let searchable = [section, &title, &subtitle, &right, &notes.join(" ")].join(" ").to_lowercase();
-        Arc::new(Self { section, id: id.into(), title, subtitle, right, notes, searchable, action })
+        Arc::new(Self { tab: SettingsTab::Startup, section, id: id.into(), title, subtitle, right, notes, searchable, action })
     }
 
     fn same_item(&self, other: &Self) -> bool {
-        self.section == other.section && self.id == other.id
+        self.tab == other.tab && self.section == other.section && self.id == other.id
             && std::mem::discriminant(&self.action) == std::mem::discriminant(&other.action)
     }
 }
@@ -100,7 +107,7 @@ impl StartupScope {
 }
 
 enum Line {
-    Heading(&'static str, usize),
+    Heading(SettingsTab, &'static str, usize),
     Item(Arc<Entry>),
 }
 
@@ -115,12 +122,12 @@ fn scoped_rows(items: &[Arc<Entry>], query: &str, scope: Option<StartupScope>) -
     let mut last = None;
     let mut heading = 0;
     for item in items.iter().filter(|item| scope.is_none_or(|s| s.includes(item.section)) && (needle.is_empty() || item.searchable.contains(&needle))) {
-        if last != Some(item.section) {
-            last = Some(item.section);
+        if last != Some((item.tab, item.section)) {
+            last = Some((item.tab, item.section));
             heading = lines.len();
-            lines.push(Line::Heading(item.section, 0));
+            lines.push(Line::Heading(item.tab, item.section, 0));
         }
-        if let Line::Heading(_, count) = &mut lines[heading] { *count += 1; }
+        if let Line::Heading(_, _, count) = &mut lines[heading] { *count += 1; }
         lines.push(Line::Item(item.clone()));
     }
     lines
@@ -141,7 +148,14 @@ pub(crate) struct ListState {
 }
 
 impl ListState {
-    pub(crate) fn refresh_detail(&mut self, entries: &[Arc<Entry>]) {
+    /// Something was typed: results replace the page, which otherwise stays as it is.
+    pub(crate) fn searching(&self) -> bool { self.search_open && !self.query.trim().is_empty() }
+
+    pub(crate) fn refresh_startup_detail(&mut self, entries: &[Arc<Entry>]) {
+        if self.detail.as_ref().is_some_and(|open| open.tab == SettingsTab::Startup) { self.refresh_detail(entries); }
+    }
+
+    fn refresh_detail(&mut self, entries: &[Arc<Entry>]) {
         let Some(open) = &self.detail else { return; };
         self.detail = entries.iter().find(|entry| entry.same_item(open)).cloned();
         self.detail_lines.clear();
@@ -267,15 +281,13 @@ pub(crate) fn wrapped(font: &Font<'static>, text: &str, width: i32) -> Vec<Strin
 
 impl Aurora {
     pub(crate) fn browse_list(&self) -> bool {
-        matches!(self.settings.tab, SettingsTab::Startup | SettingsTab::About) || self.settings.list.search_open || self.settings.list.detail.is_some()
+        matches!(self.settings.tab, SettingsTab::Startup | SettingsTab::About) || self.settings.list.searching() || self.settings.list.detail.is_some()
     }
 
     pub(crate) fn list_view(&self) -> Viewport {
         let h = i32::from(self.settings_geometry().3);
         let detail = self.settings.list.detail.is_some();
-        let top = if detail { 96 } else if self.settings.tab == SettingsTab::Startup {
-            if self.settings.list.search_open { 156 } else { 108 }
-        } else if self.settings.list.search_open { 115 } else { 87 };
+        let top = if detail { 96 } else if self.settings.tab == SettingsTab::Startup { 108 } else { 87 };
         Viewport::new(top, h - 30, if detail { 24 } else { 39 })
     }
 
@@ -285,7 +297,7 @@ impl Aurora {
         let right = i32::from(c.width) - 24;
         let width = right - sx;
         let view = self.list_view();
-        let title = self.settings.tab.title();
+        let title = state.detail.as_ref().map_or(self.settings.tab, |item| item.tab).title();
         c.draw_text(&self.bold, title, sx, 22, 24.0, INK);
         if let Some(item) = state.detail.clone() {
             c.draw_text(&self.bold, "‹  Back", sx, 59, 14.0, MINT_DARK);
@@ -307,9 +319,14 @@ impl Aurora {
         }
 
         let startup = self.settings.tab == SettingsTab::Startup;
-        let entries = if startup { None } else { Some(self.current_tab_entries()) };
-        let items = entries.as_ref().or(self.settings_cache.startup.as_ref());
-        let lines = items.map(|v| scoped_rows(v, &state.query, startup.then_some(self.settings.startup_scope))).unwrap_or_default();
+        let loading = startup && self.settings_cache.startup.is_none();
+        let here = self.tab_entries(self.settings.tab);
+        let mut lines = scoped_rows(&here, &state.query, startup.then_some(self.settings.startup_scope));
+        if state.searching() {
+            for tab in SettingsTab::ALL.into_iter().filter(|&tab| tab != self.settings.tab) {
+                lines.extend(scoped_rows(&self.tab_entries(tab), &state.query, None));
+            }
+        }
         self.settings.list.replace_lines(lines, view);
         let state = &self.settings.list;
         let lines = &state.lines;
@@ -329,16 +346,17 @@ impl Aurora {
         }
         draw_card(c, sx, view.top - 6, width, (view.rows as i32 * view.step + 12).max(35));
         if lines.is_empty() {
-            let hint = if startup && items.is_none() { "Reading services and listening endpoints…" }
-                else if state.query.is_empty() { "No items in this tab" } else { "No matching items in this tab" };
+            let hint = if loading { "Reading services and listening endpoints…" }
+                else if state.query.is_empty() { "No items in this tab" } else { "Nothing found in Settings" };
             c.draw_text(&self.regular, hint, sx + 14, view.top + 14, 13.0, MUTED);
         }
         for (slot, line) in lines.iter().skip(offset).take(view.rows).enumerate() {
             let y = view.top + slot as i32 * view.step;
             match line {
-                Line::Heading(name, n) => {
+                Line::Heading(tab, section, n) => {
+                    let name = if *tab == self.settings.tab { (*section).to_owned() } else { format!("{} › {section}", tab.title()) };
                     c.draw_round_rect(sx + 6, y + 3, width - 20, 30, 6, Color::rgb(227, 239, 241));
-                    c.draw_text(&self.bold, name, sx + 14, y + 10, 13.0, MINT_DARK);
+                    c.draw_text(&self.bold, &fit(&self.bold, &name, 13.0, width - 80), sx + 14, y + 10, 13.0, MINT_DARK);
                     c.draw_text_right(&self.regular, &n.to_string(), right - 23, y + 11, 12.0, MUTED);
                 }
                 Line::Item(item) => {
@@ -370,29 +388,36 @@ impl Aurora {
         c.draw_round_rect(right - 81, 18, 81, 31, 9, if state.search_open { MINT_DARK } else { Color::rgb(218, 235, 237) });
         let color = if state.search_open { Color::rgb(255,255,255) } else { MINT_DARK };
         c.draw_text_center(&self.bold, "Search", right - 40, 26, 13.0, color);
-        if state.search_open && state.detail.is_none() {
-            let sx = SIDEBAR_WIDTH + 24;
-            let w = (right - sx).min(360);
-            let x = right - w;
-            c.draw_round_rect(x, 55, w, 42, 10, Color::rgb(101, 167, 161));
-            c.draw_round_rect(x + 1, 56, w - 2, 40, 9, Color::rgb(255, 255, 255));
-            let placeholder = format!("Search {}", self.settings.tab.title());
-            let shown = if state.query.is_empty() { &placeholder } else { &state.query };
-            let input_w = w - 58;
+        let sx = SIDEBAR_WIDTH + 24;
+        let end = right - 89;
+        if !state.search_open {
+            c.draw_text_right(&self.regular, &format_date(), end - 2, 27, 13.0, SOFT_INK);
+        } else if state.detail.is_none() {
+            // In the header row, so that the page below keeps its place.
+            let w = end - sx;
+            c.draw_round_rect(sx, 18, w, 31, 10, Color::rgb(101, 167, 161));
+            c.draw_round_rect(sx + 1, 19, w - 2, 29, 9, Color::rgb(255, 255, 255));
+            let shown = if state.query.is_empty() { "Search all settings" } else { &state.query };
             let mut start = 0;
-            while start < shown.len() && measure_text(&self.regular, &shown[start..], 14.0) > input_w {
+            while start < shown.len() && measure_text(&self.regular, &shown[start..], 14.0) > w - 46 {
                 start += shown[start..].chars().next().unwrap().len_utf8();
             }
             let shown = &shown[start..];
-            c.draw_text(&self.regular, shown, x + 12, 68, 14.0, if state.query.is_empty() { MUTED } else { INK });
+            c.draw_text(&self.regular, shown, sx + 12, 26, 14.0, if state.query.is_empty() { MUTED } else { INK });
             let caret = if state.query.is_empty() { 0 } else { measure_text(&self.regular, shown, 14.0) };
-            c.draw_rect(x + 12 + caret, 64, 1, 23, MINT_DARK);
-            if !state.query.is_empty() { c.draw_text_center(&self.bold, "×", right - 19, 64, 20.0, MUTED); }
+            c.draw_rect(sx + 12 + caret, 23, 1, 21, MINT_DARK);
+            if !state.query.is_empty() { c.draw_text_center(&self.bold, "×", end - 18, 22, 20.0, MUTED); }
         }
     }
 }
 
 impl SettingsTab {
+    /// In the order of the icons on the left.
+    pub(crate) const ALL: [Self; 11] = [
+        Self::Display, Self::Power, Self::Wallpaper, Self::Audio, Self::Network, Self::Bluetooth,
+        Self::Startup, Self::Apps, Self::Shortcuts, Self::Multitask, Self::About,
+    ];
+
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Display => "Display", Self::Power => "Power", Self::Wallpaper => "Wallpaper",
@@ -419,6 +444,9 @@ impl Aurora {
             self.settings.auto_power_saver_slider_dragging = false;
             self.settings.display_dropdown_open = false;
             self.settings.shortcut_capture = None;
+            // Results come from every tab: have their values ready.
+            for tab in SettingsTab::ALL { self.request_settings_data(tab); }
+            self.ensure_wifi_refresh_started(false);
         }
         self.focus_settings_list()?;
         self.redraw_settings()
@@ -441,6 +469,9 @@ impl Aurora {
 
     fn open_settings_row(&mut self, clicked: Option<usize>) -> AnyResult<()> {
         let Some(entry) = self.settings.list.activate(clicked) else { return Ok(()); };
+        if entry.tab != self.settings.tab && !matches!(entry.action, RowAction::Details) {
+            self.show_settings_tab(entry.tab)?;
+        }
         match &entry.action {
             RowAction::Details => {
                 self.settings.list.detail = Some(entry);
@@ -482,7 +513,20 @@ impl Aurora {
             return Ok(true);
         }
         if x < SIDEBAR_WIDTH { return Ok(false); }
-        if !self.browse_list() { self.settings.list.reveal_y = None; return Ok(false); }
+        if self.settings.list.search_open && self.settings.list.detail.is_none() && (14..53).contains(&y) {
+            if (right - 89 - 36..right - 89).contains(&x) {
+                self.settings.list.query.clear();
+                self.settings.list.filter_changed = true;
+                self.redraw_settings()?;
+            }
+            return self.focus_settings_list().map(|_| true);
+        }
+        if !self.browse_list() {
+            // The page is in use again; keys belong to its own fields.
+            self.settings.list.search_open = false;
+            self.settings.list.reveal_y = None;
+            return Ok(false);
+        }
         self.focus_settings_list()?;
         let view = self.list_view();
         if self.settings.list.detail.is_some() {
@@ -491,14 +535,6 @@ impl Aurora {
                 self.redraw_settings()?;
             } else if (right - 17..right).contains(&x) && (view.top..view.top + view.step * view.rows as i32).contains(&y) {
                 self.settings.list.detail_offset = view.rail_offset(self.settings.list.detail_lines.len(), y);
-                self.redraw_settings()?;
-            }
-            return Ok(true);
-        }
-        if self.settings.list.search_open && (55..98).contains(&y) {
-            if (right - 36..right).contains(&x) {
-                self.settings.list.query.clear();
-                self.settings.list.filter_changed = true;
                 self.redraw_settings()?;
             }
             return Ok(true);
@@ -537,7 +573,11 @@ impl Aurora {
 
     pub(crate) fn settings_list_key(&mut self, keysym: u32, ctrl: bool, alt: bool, command: bool) -> AnyResult<bool> {
         if !ctrl && !alt && !command && self.display_selector_key(keysym)? { return Ok(true); }
-        if !self.browse_list() { return Ok(false); }
+        if !self.browse_list() {
+            if !self.settings.list.search_open { return Ok(false); }
+            // Nothing typed yet, so there is no list to move in.
+            if matches!(keysym, 0xff0d | 0xff50..=0xff57) { return Ok(true); }
+        }
         let view = self.list_view();
         let state = &mut self.settings.list;
         if state.detail.is_some() {
@@ -711,6 +751,15 @@ mod tests {
         state.filter_changed = true;
         state.replace_lines(project(&rows, "cafe"), view);
         assert_eq!(state.activate(None).unwrap().id, " Cafe ");
+    }
+
+    #[test]
+    fn the_same_reading_on_two_tabs_stays_two_results() {
+        let cpu = || vec![Entry::new("Computer", "CPU", "CPU", "8 cores", String::new(), vec![], RowAction::Details)];
+        let rows = [tagged(cpu(), SettingsTab::Power), tagged(cpu(), SettingsTab::About)].concat();
+        let lines = project(&rows, "cpu");
+        assert!(matches!(lines[..], [Line::Heading(SettingsTab::Power, _, 1), Line::Item(_), Line::Heading(SettingsTab::About, _, 1), Line::Item(_)]));
+        assert!(!rows[0].same_item(&rows[1]));
     }
 
 }

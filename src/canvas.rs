@@ -143,6 +143,10 @@ pub(crate) struct Canvas {
     pub(crate) data: Vec<u8>,
     /// Draw every colour as its luminance (icons of unfocused windows).
     pub(crate) gray: bool,
+    /// Text sizes are final: not enlarged for a large screen.
+    pub(crate) exact_text: bool,
+    /// Physical rows drawing is limited to.
+    pub(crate) clip: (i32, i32),
 }
 
 impl Canvas {
@@ -165,6 +169,8 @@ impl Canvas {
             s,
             data,
             gray: false,
+            exact_text: false,
+            clip: (0, i32::from(ph)),
         }
     }
 
@@ -209,6 +215,12 @@ impl Canvas {
         (v as f32 * self.s).round() as i32
     }
 
+    /// Limits drawing to the logical rows `top..bottom`; `None` lifts it.
+    pub(crate) fn clip_rows(&mut self, rows: Option<(i32, i32)>) {
+        let ph = i32::from(self.ph);
+        self.clip = rows.map_or((0, ph), |(top, bottom)| (self.px(top).clamp(0, ph), self.px(bottom).clamp(0, ph)));
+    }
+
     /// Logical pixel-index coordinate to the physical continuous position of
     /// that pixel's centre, expressed as a physical pixel-index coordinate.
     #[inline]
@@ -218,7 +230,7 @@ impl Canvas {
 
     #[inline]
     fn pidx(&self, x: i32, y: i32) -> Option<usize> {
-        if x < 0 || y < 0 || x >= i32::from(self.pw) || y >= i32::from(self.ph) {
+        if x < 0 || x >= i32::from(self.pw) || y < self.clip.0 || y >= self.clip.1 {
             return None;
         }
         Some((y as usize * usize::from(self.pw) + x as usize) * 4)
@@ -498,11 +510,14 @@ impl Canvas {
         size: f32,
         color: Color,
     ) {
-        let scale = Scale::uniform(size * self.s);
+        // Larger text grows around the middle of its line.
+        let extra = if self.exact_text { 0.0 } else { crate::scale::text_extra() };
+        let y = y as f32 - extra / 2.0;
+        let scale = Scale::uniform((size + extra) * self.s);
         let metrics = font.v_metrics(scale);
         let glyphs: Vec<_> = crate::japanese::layout(font, text,
                 scale,
-                point(x as f32 * self.s, y as f32 * self.s + metrics.ascent),
+                point(x as f32 * self.s, y * self.s + metrics.ascent),
             )
             .collect();
         for glyph in glyphs {
@@ -519,6 +534,10 @@ impl Canvas {
         }
     }
 
+    fn text_width(&self, font: &Font<'static>, text: &str, size: f32) -> i32 {
+        if self.exact_text { measure_exact(font, text, size) } else { measure_text(font, text, size) }
+    }
+
     pub(crate) fn draw_text_center(
         &mut self,
         font: &Font<'static>,
@@ -528,7 +547,7 @@ impl Canvas {
         size: f32,
         color: Color,
     ) {
-        let w = measure_text(font, text, size);
+        let w = self.text_width(font, text, size);
         self.draw_text(font, text, cx - w / 2, y, size, color);
     }
 
@@ -541,12 +560,16 @@ impl Canvas {
         size: f32,
         color: Color,
     ) {
-        let w = measure_text(font, text, size);
+        let w = self.text_width(font, text, size);
         self.draw_text(font, text, right - w, y, size, color);
     }
 }
 
 pub(crate) fn measure_text(font: &Font<'static>, text: &str, size: f32) -> i32 {
+    measure_exact(font, text, size + crate::scale::text_extra())
+}
+
+pub(crate) fn measure_exact(font: &Font<'static>, text: &str, size: f32) -> i32 {
     let scale = Scale::uniform(size);
     let mut width = 0.0f32;
     for glyph in crate::japanese::layout(font, text, scale, point(0.0, 0.0)) {

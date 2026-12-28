@@ -633,6 +633,7 @@ impl Aurora {
         if self.active_client == Some(client) {
             self.active_client = None;
             self.update_active_window_property()?;
+            self.focus_last_client()?;
         }
         self.redraw_dock()?;
         Ok(())
@@ -647,6 +648,7 @@ impl Aurora {
             if self.active_client == Some(client) {
                 self.active_client = None;
                 self.update_active_window_property()?;
+                self.focus_last_client()?;
             }
             self.redraw_dock()?;
         }
@@ -706,6 +708,41 @@ impl Aurora {
             found.1 |= state == vertical;
         }
         Ok(found)
+    }
+
+    /// The window used last that is still on screen.
+    fn last_client(&self) -> Option<Window> {
+        self.focus_history.iter().rev().copied().find(|client| {
+            self.clients
+                .get(client)
+                .is_some_and(|info| info.mapped && self.client_on_active_workspace(info))
+        })
+    }
+
+    /// The active window went away: hand the focus to the one used before it.
+    /// Otherwise X lets it follow the pointer, and typing on the touch keyboard
+    /// would go to the keyboard itself.
+    pub(crate) fn focus_last_client(&mut self) -> AnyResult<()> {
+        if self.settings_front || self.folder_front || self.media_front {
+            return Ok(());
+        }
+        match self.last_client() {
+            Some(client) => self.focus_window(client),
+            None => Ok(()),
+        }
+    }
+
+    /// Before a touch key is sent: when no window has the focus, give it to
+    /// the one used last.
+    pub(crate) fn ensure_typing_target(&mut self) -> AnyResult<()> {
+        let focus = self.conn.get_input_focus()?.reply()?.focus;
+        let nobody = focus == u32::from(InputFocus::NONE)
+            || focus == u32::from(InputFocus::POINTER_ROOT)
+            || focus == self.root;
+        match self.last_client() {
+            Some(client) if nobody => self.focus_window(client),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn focus_window(&mut self, window: Window) -> AnyResult<()> {

@@ -149,21 +149,10 @@ impl PowerColumns {
 
 impl Aurora {
     pub(crate) fn draw_settings_sidebar(&self, c: &mut Canvas) {
-        let items = [
-            SettingsTab::Display,
-            SettingsTab::Power,
-            SettingsTab::Wallpaper,
-            SettingsTab::Audio,
-            SettingsTab::Network,
-            SettingsTab::Bluetooth,
-            SettingsTab::Startup,
-            SettingsTab::Apps,
-            SettingsTab::Shortcuts,
-            SettingsTab::Multitask,
-            SettingsTab::About,
-        ];
-        for (idx, tab) in items.iter().enumerate() {
-            let y = SETTINGS_SIDEBAR_TOP + idx as i32 * SETTINGS_SIDEBAR_STRIDE;
+        let scroll = self.settings.sidebar_scroll.min(self.sidebar_scroll_max());
+        c.clip_rows(Some((14, i32::from(c.height) - 14)));
+        for (idx, tab) in SettingsTab::ALL.iter().enumerate() {
+            let y = SETTINGS_SIDEBAR_TOP + idx as i32 * SETTINGS_SIDEBAR_STRIDE - scroll;
             let active = *tab == self.settings.tab;
             if active {
                 c.draw_round_rect(
@@ -177,6 +166,7 @@ impl Aurora {
             }
             draw_sidebar_icon(c, idx, 28, y + 12, if active { MINT_DARK } else { MUTED });
         }
+        c.clip_rows(None);
     }
 
     pub(crate) fn draw_multitask_tab(&self, c: &mut Canvas) {
@@ -189,7 +179,7 @@ impl Aurora {
         draw_card(c, sx, 86, card_w, 132);
         c.draw_text(&self.bold, "Merge dock into topbar", sx + 16, 105, 16.0, INK);
         c.draw_text(&self.regular, "Keep Files and running apps beside workspaces.", sx + 16, 144, 12.0, MUTED);
-        c.draw_text(&self.regular, "The clock moves beside the clipboard button.", sx + 16, 171, 12.0, MUTED);
+        c.draw_text(&self.regular, "The clock moves beside the topbar icons.", sx + 16, 171, 12.0, MUTED);
         draw_switch(c, i32::from(c.width) - 80, 103, self.settings.dock_in_topbar);
 
         // Topbar icons: a two-column grid, filled row by row in MULTITASK_ICONS order.
@@ -307,7 +297,7 @@ impl Aurora {
             11.0,
             MUTED,
         );
-        let compositor_label_x = l.switch_x - 83;
+        let compositor_label_x = l.switch_x - 7 - measure_text(&self.bold, "Compositor", 15.0);
         c.draw_text(&self.bold, "Compositor", compositor_label_x, l.refresh_y, 15.0, INK);
         draw_switch(c, l.switch_x, l.refresh_y - 2, self.settings.compositor_enabled);
         c.draw_text(
@@ -912,24 +902,17 @@ impl Aurora {
         draw_card(c, sx, 86, card_w, 58 + 24 * g.status_rows as i32);
         c.draw_text(&self.bold, "Current status", sx + 16, 106, 15.0, INK);
         // Total throughput sits in the header: sparklines, then the totals on the right.
-        let spark_span = card_w - 150 - 190 - 12;
+        let totals = format!("Down {}  Up {}", format_bps(self.metrics.net_rx_bps), format_bps(self.metrics.net_tx_bps));
+        let left = sx + 28 + measure_text(&self.bold, "Current status", 15.0);
+        // The figures change width; the graphs should not move with them.
+        let totals_w = measure_text(&self.regular, &totals, 12.0).max(measure_text(&self.regular, "Down 888.8 KB/s  Up 888.8 KB/s", 12.0));
+        let spark_span = sx + card_w - 16 - totals_w - 12 - left;
         if spark_span >= 80 {
-            let w = spark_span / 2;
-            draw_sparkline(c, sx + 150, 96, w, 20, self.metrics.net_rx_bps, BLUE);
-            draw_sparkline(c, sx + 150 + w + 12, 96, w, 20, self.metrics.net_tx_bps, MINT_DARK);
+            let w = (spark_span - 12) / 2;
+            draw_sparkline(c, left, 96, w, 20, self.metrics.net_rx_bps, BLUE);
+            draw_sparkline(c, left + w + 12, 96, w, 20, self.metrics.net_tx_bps, MINT_DARK);
         }
-        c.draw_text_right(
-            &self.regular,
-            &format!(
-                "Down {}  Up {}",
-                format_bps(self.metrics.net_rx_bps),
-                format_bps(self.metrics.net_tx_bps)
-            ),
-            sx + card_w - 16,
-            108,
-            12.0,
-            INK,
-        );
+        c.draw_text_right(&self.regular, &totals, sx + card_w - 16, 108, 12.0, INK);
 
         // Scroll exactly with step 24 matching line spacing!
         let start = (self.settings.scroll / 24).max(0) as usize;
@@ -1317,7 +1300,7 @@ impl Aurora {
         c.draw_text(
             &self.regular,
             &format!("Choose default {}", self.settings.app_kind.label()),
-            sx + 112,
+            sx + 28 + measure_text(&self.bold, "Default apps", 14.0),
             152,
             11.0,
             MUTED,
@@ -1570,7 +1553,7 @@ mod power_column_tests {
         let ph = 24 * scale;
         let mut c = Canvas {
             width, height: 24, pw, ph, s: f32::from(scale), data: vec![255; usize::from(pw) * usize::from(ph) * 4],
-            gray: false,
+            gray: false, exact_text: true, clip: (0, i32::from(ph)),
         };
         PowerColumns::new(i32::from(width), &bold).draw(&mut c, &regular, &bold, row, 2);
         c

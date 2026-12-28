@@ -36,6 +36,21 @@ pub(crate) fn set_ui_scale(scale: f32) {
     SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
 }
 
+/// Pixels added to every text size on a screen larger than 720p.
+const LARGE_SCREEN_TEXT: u32 = 6;
+static TEXT_EXTRA: AtomicU32 = AtomicU32::new(0);
+
+/// Chooses the text size for a screen of this many physical pixels.
+pub(crate) fn fit_text_to_screen(width: u16, height: u16) {
+    let extra = if width.min(height) > 720 { LARGE_SCREEN_TEXT } else { 0 };
+    TEXT_EXTRA.store(extra, Ordering::Relaxed);
+}
+
+/// What is added to a text size, in logical pixels.
+pub(crate) fn text_extra() -> f32 {
+    TEXT_EXTRA.load(Ordering::Relaxed) as f32 / ui_scale()
+}
+
 /// Logical coordinate to physical.
 pub(crate) fn px(v: i32) -> i32 {
     (v as f32 * ui_scale()).round() as i32

@@ -263,7 +263,7 @@ impl Aurora {
     }
 
     pub(crate) fn folder_terminal_cell_h(&self) -> i32 {
-        (FOLDER_TERMINAL_CELL_H + i32::from(self.folder_terminal.zoom) * 2).max(12)
+        (FOLDER_TERMINAL_CELL_H + crate::scale::text_extra() as i32 + i32::from(self.folder_terminal.zoom) * 2).max(12)
     }
 
     pub(crate) fn handle_folder_terminal_key(&mut self, ev: KeyPressEvent) -> AnyResult<()> {

@@ -485,7 +485,7 @@ pub(crate) fn fast_text_width_cols(
     if end_col <= start_col {
         return 0;
     }
-    let scale = Scale::uniform(size);
+    let scale = Scale::uniform(size + crate::scale::text_extra());
     let space = font
         .glyph(' ')
         .scaled(scale)
@@ -512,7 +512,7 @@ pub(crate) fn cursor_col_for_x(font: &Font<'static>, line: &str, x: i32, size: f
     if x <= 0 {
         return 0;
     }
-    let scale = Scale::uniform(size);
+    let scale = Scale::uniform(size + crate::scale::text_extra());
     let space = font
         .glyph(' ')
         .scaled(scale)
@@ -605,12 +605,15 @@ pub(crate) fn csi_values(params: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Topbar clock text: time only, or `Mon D   HH:MM` when `full` is set.
-pub(crate) fn format_clock(full: bool) -> String {
+/// Topbar clock text: the time alone.
+pub(crate) fn format_clock() -> String {
     let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-    if !full {
-        return format!("{:02}:{:02}", now.hour(), now.minute());
-    }
+    format!("{:02}:{:02}", now.hour(), now.minute())
+}
+
+/// The date in the Settings header, like `Mon, Dec 28`.
+pub(crate) fn format_date() -> String {
+    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
     let month = match u8::from(now.month()) {
         1 => "Jan",
         2 => "Feb",
@@ -625,11 +628,6 @@ pub(crate) fn format_clock(full: bool) -> String {
         11 => "Nov",
         _ => "Dec",
     };
-    format!(
-        "{} {}   {:02}:{:02}",
-        month,
-        now.day(),
-        now.hour(),
-        now.minute()
-    )
+    let weekday = now.weekday().to_string();
+    format!("{}, {} {}", &weekday[..3], month, now.day())
 }

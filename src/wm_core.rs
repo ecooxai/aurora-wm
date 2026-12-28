@@ -293,8 +293,8 @@ impl Aurora {
             touch_pan: None,
             switcher_until: None,
             wallpaper_previews_rx: None,
-            last_clock_label: format_clock(false),
-            clock_show_date: false,
+            last_clock_label: format_clock(),
+            last_date_label: format_date(),
             last_tick: Instant::now(),
             last_media_tick: Instant::now(),
             last_pointer_pos: None,
@@ -333,6 +333,7 @@ impl Aurora {
             topbar_status: read_topbar_status(),
             osk: Default::default(),
             pointer_allowed: std::cell::Cell::new(true),
+            root_press_at: std::cell::Cell::new(None),
         };
         app.init_pointer_settings();
         app.panel_seat = crate::panel::PanelSeat::discover(&app);
@@ -415,6 +416,7 @@ impl Aurora {
                 }
                 handled_event = true;
             }
+            self.free_finished_root_press()?;
             if self.poll_screen_recording()? { handled_event = true; }
             if self.poll_recording_button()? { handled_event = true; }
             if self.poll_hold()? { handled_event = true; }
@@ -724,7 +726,7 @@ impl Aurora {
                 let status = read_topbar_status();
                 let status_changed = status != self.topbar_status;
                 self.topbar_status = status;
-                let clock_label = format_clock(self.clock_show_date);
+                let clock_label = format_clock();
                 let clock_changed = clock_label != self.last_clock_label || status_changed;
                 let metrics_visible = self.settings_visible
                     && matches!(self.settings.tab, SettingsTab::Power | SettingsTab::About);
@@ -739,6 +741,11 @@ impl Aurora {
                 if clock_changed {
                     self.last_clock_label = clock_label;
                     self.redraw_topbar()?;
+                    let date = format_date();
+                    if date != self.last_date_label {
+                        self.last_date_label = date;
+                        if self.settings_visible { self.redraw_settings()?; }
+                    }
                     idle_changed = true;
                 }
                 if self.settings_visible {

@@ -100,7 +100,8 @@ impl Aurora {
             font_size -= 0.5;
         }
         // Centre the visible glyph bounds vertically.
-        let scale = Scale::uniform(font_size);
+        let extra = crate::scale::text_extra();
+        let scale = Scale::uniform(font_size + extra);
         let ascent = self.bold.v_metrics(scale).ascent;
         let bounds = self
             .bold
@@ -115,6 +116,7 @@ impl Aurora {
         let label_y = bounds
             .map(|(top, bottom)| label_cy - (top + bottom) / 2)
             .unwrap_or(label_cy - 6);
+        let label_y = label_y + (extra / 2.0) as i32;
         c.draw_text_center(&self.bold, &label, cx, label_y, font_size, INK);
     }
 

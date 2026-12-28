@@ -1,6 +1,6 @@
-//! Searchable controls and values from the current tab. Looking up a setting never applies it.
+//! Searchable controls and values of every tab. Looking up a setting never applies it.
 use crate::*;
-use crate::settings_list::{Entries, Entry, RowAction};
+use crate::settings_list::{tagged, Entries, Entry, RowAction};
 
 fn control(rows: &mut Entries, section: &'static str, name: &str, value: impl Into<String>, y: i32) {
     rows.push(Entry::new(section, name, name, value, String::new(), vec![], RowAction::Reveal(y)));
@@ -11,12 +11,12 @@ fn info(rows: &mut Entries, section: &'static str, name: &str, value: impl Into<
 }
 
 impl Aurora {
-    pub(crate) fn current_tab_entries(&self) -> Entries {
+    pub(crate) fn tab_entries(&self, tab: SettingsTab) -> Entries {
         let mut rows = Vec::new();
         let s = &self.settings;
         let cache = &self.settings_cache;
         let on = |value: bool| if value { "On" } else { "Off" };
-        match s.tab {
+        match tab {
             SettingsTab::Display => {
                 for output in &self.outputs { control(&mut rows, "Outputs", &output.name, if output.primary { "Primary display" } else { "Connected display" }, 133); }
                 if self.outputs.len() > 1 { control(&mut rows, "Display settings", "Display layout", "Extend · Mirror", 133); }
@@ -36,7 +36,7 @@ impl Aurora {
             SettingsTab::Power => {
                 control(&mut rows, "Power settings", "Auto power saver", format!("{} · {} minutes", on(s.auto_power_saver_enabled), s.auto_power_saver_minutes), 144);
                 control(&mut rows, "Power settings", "Power profile", format!("{} · Battery saver / Balanced / Performance", s.power_mode.label()), 231);
-                self.add_hardware_entries(&mut rows);
+                self.add_hardware_entries(&mut rows, tab);
             }
             SettingsTab::Wallpaper => {
                 for (i, asset) in WALLPAPERS.iter().enumerate() {
@@ -117,17 +117,17 @@ impl Aurora {
                 info(&mut rows, "Session", "Display", &self.display);
                 info(&mut rows, "Session", "System uptime", crate::about::uptime());
                 info(&mut rows, "Session", "Date", crate::about::date());
-                self.add_hardware_entries(&mut rows);
+                self.add_hardware_entries(&mut rows, tab);
             }
-            SettingsTab::Startup => {}
+            SettingsTab::Startup => rows.extend(cache.startup.iter().flatten().cloned()),
         }
-        rows
+        if tab == SettingsTab::Startup { rows } else { tagged(rows, tab) }
     }
 
-    fn add_hardware_entries(&self, rows: &mut Entries) {
+    fn add_hardware_entries(&self, rows: &mut Entries, tab: SettingsTab) {
         let m = &self.metrics;
         info(rows, "Computer", "CPU", format!("{} · {}", m.cpu_model, clock_and_load(m.cpu_mhz, m.cpu_status.clone())));
-        if self.settings.tab == SettingsTab::Power {
+        if tab == SettingsTab::Power {
             info(rows, "Computer", "RAM", format!("{} / {}", format_kib(m.ram_used_kb), format_kib(m.ram_total_kb)));
             info(rows, "Computer", "Swap", format!("{} / {}", format_kib(m.swap_used_kb), format_kib(m.swap_total_kb)));
         }
@@ -141,7 +141,7 @@ impl Aurora {
             rows.push(Entry::new("Computer", &gpu.name, &gpu.name, format!("{} · {}", gpu.kind_label(), gpu.status()),
                 String::new(), vec![source.to_owned()], RowAction::Details));
         }
-        if self.settings.tab == SettingsTab::Power {
+        if tab == SettingsTab::Power {
             for swap in &m.swaps { info(rows, "Computer", &swap.path, format!("{} · {} / {}", if swap.zram { "Zram" } else { "Swap" }, format_kib(swap.used_kb), format_kib(swap.size_kb))); }
             info(rows, "Computer", "Battery", m.battery.as_ref().map(BatteryStatus::summary).unwrap_or_else(|| "Unavailable".into()));
         } else {

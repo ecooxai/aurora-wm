@@ -295,6 +295,8 @@ pub(crate) struct SettingsState {
     pub(crate) list: crate::settings_list::ListState,
     pub(crate) tab: SettingsTab,
     pub(crate) startup_scope: crate::settings_list::StartupScope,
+    /// Pixels the tab icons on the left are scrolled by.
+    pub(crate) sidebar_scroll: i32,
     pub(crate) topbar_icons: TopbarIcons,
     pub(crate) sleep_after_secs: u32,
     pub(crate) brightness_percent: u8,
@@ -370,6 +372,7 @@ impl Default for SettingsState {
             },
             tab: SettingsTab::Display,
             startup_scope: Default::default(),
+            sidebar_scroll: 0,
             list: Default::default(),
             sleep_after_secs: crate::system::saved_sleep_after_secs(),
             brightness_percent: read_u32_setting("brightness_percent", 100).clamp(10, 100) as u8,
@@ -1395,8 +1398,7 @@ pub(crate) struct Aurora {
     pub(crate) switcher_until: Option<Instant>,
     pub(crate) wallpaper_previews_rx: Option<Receiver<(usize, Vec<u8>)>>,
     pub(crate) last_clock_label: String,
-    /// Topbar clock shows the full date only after a click; time-only by default.
-    pub(crate) clock_show_date: bool,
+    pub(crate) last_date_label: String,
     pub(crate) last_tick: Instant,
     pub(crate) last_media_tick: Instant,
     pub(crate) last_pointer_pos: Option<(i16, i16)>,
@@ -1445,4 +1447,6 @@ pub(crate) struct Aurora {
     pub(crate) osk: crate::touch_keyboard::TouchKeyboard,
     /// Set when the frozen root-grab press has been released or replayed.
     pub(crate) pointer_allowed: std::cell::Cell<bool>,
+    /// When the press now holding the root grab was let through (not replayed).
+    pub(crate) root_press_at: std::cell::Cell<Option<Instant>>,
 }

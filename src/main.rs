@@ -135,6 +135,7 @@ mod file_uri;
 mod files;
 mod touch_keyboard;
 mod input_settings;
+mod pointer;
 mod scale;
 mod session_actions;
 mod app_control;
@@ -376,6 +377,7 @@ fn run() -> AnyResult<()> {
     // resolution. The scale is GTK's GDK_SCALE (see configured_ui_scale).
     let scale = configured_ui_scale(&screen);
     scale::set_ui_scale(scale);
+    scale::fit_text_to_screen(screen.width_in_pixels, screen.height_in_pixels);
     apply_app_scale_environment(&display, scale);
     let mut logical_screen = screen.clone();
     logical_screen.width_in_pixels = scale::lg_len(u32::from(screen.width_in_pixels)) as u16;

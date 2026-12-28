@@ -196,9 +196,7 @@ impl Aurora {
                 Ok(SettingsData::Startup(snapshot)) => {
                     self.settings_data_pending &= !settings_pending::AUTOSTART;
                     let entries = crate::settings_list::inventory_entries(snapshot);
-                    if self.settings.tab == SettingsTab::Startup {
-                        self.settings.list.refresh_detail(&entries);
-                    }
+                    self.settings.list.refresh_startup_detail(&entries);
                     self.settings_cache.startup = Some(entries);
                     self.settings_cache.startup_updated = Some(Instant::now());
                     redraw_tabs[3] = true;
@@ -231,6 +229,9 @@ impl Aurora {
             SettingsTab::Display => display_updated,
             _ => false,
         };
+        let found_more = self.settings.list.searching()
+            && (redraw_tabs.contains(&true) || gpu_updated || about_updated || display_updated);
+        let should_redraw = should_redraw || found_more;
         if should_redraw {
             self.redraw_settings()?;
         }
@@ -285,23 +286,11 @@ impl Aurora {
             }
         }
         if x < SIDEBAR_WIDTH {
+            let y = y + self.settings.sidebar_scroll.min(self.sidebar_scroll_max());
             if y < SETTINGS_SIDEBAR_TOP - 4 {
                 return Ok(());
             }
-            let tab = match (y - (SETTINGS_SIDEBAR_TOP - 4)) / SETTINGS_SIDEBAR_STRIDE {
-                0 => Some(SettingsTab::Display),
-                1 => Some(SettingsTab::Power),
-                2 => Some(SettingsTab::Wallpaper),
-                3 => Some(SettingsTab::Audio),
-                4 => Some(SettingsTab::Network),
-                5 => Some(SettingsTab::Bluetooth),
-                6 => Some(SettingsTab::Startup),
-                7 => Some(SettingsTab::Apps),
-                8 => Some(SettingsTab::Shortcuts),
-                9 => Some(SettingsTab::Multitask),
-                10 => Some(SettingsTab::About),
-                _ => None,
-            };
+            let tab = SettingsTab::ALL.get(((y - (SETTINGS_SIDEBAR_TOP - 4)) / SETTINGS_SIDEBAR_STRIDE) as usize).copied();
             if let Some(tab) = tab {
                 self.settings.tab = tab;
                 self.settings.list = Default::default();
@@ -342,8 +331,8 @@ impl Aurora {
     }
 
     pub(crate) fn handle_settings_scroll(&mut self, button: u8, x: i32, y: i32) -> AnyResult<()> {
-        if x <= SIDEBAR_WIDTH {
-            return Ok(());
+        if x < SIDEBAR_WIDTH {
+            return self.scroll_sidebar(if button == 4 { -SETTINGS_SIDEBAR_STRIDE } else { SETTINGS_SIDEBAR_STRIDE });
         }
         let steps = if self.browse_list() || self.settings.tab == SettingsTab::Power {
             2
@@ -355,10 +344,34 @@ impl Aurora {
         self.scroll_settings_steps(if button == 4 { -steps } else { steps }, x, y)
     }
 
+    /// How far the tab icons can scroll when the window is too low for all.
+    pub(crate) fn sidebar_scroll_max(&self) -> i32 {
+        let tabs = SettingsTab::ALL.len() as i32;
+        (SETTINGS_SIDEBAR_TOP + tabs * SETTINGS_SIDEBAR_STRIDE + 6 - i32::from(self.settings_geometry().3)).max(0)
+    }
+
+    /// Scrolls the tab icons just enough to show the open tab's.
+    pub(crate) fn show_active_tab_icon(&mut self) {
+        let at = SettingsTab::ALL.iter().position(|&tab| tab == self.settings.tab).unwrap_or(0) as i32 * SETTINGS_SIDEBAR_STRIDE;
+        let lowest = SETTINGS_SIDEBAR_TOP + SETTINGS_SIDEBAR_STRIDE + 6 - i32::from(self.settings_geometry().3);
+        self.settings.sidebar_scroll = self.settings.sidebar_scroll.max(at + lowest).min(at).clamp(0, self.sidebar_scroll_max());
+    }
+
+    fn scroll_sidebar(&mut self, by: i32) -> AnyResult<()> {
+        let max = self.sidebar_scroll_max();
+        let old = self.settings.sidebar_scroll.min(max);
+        self.settings.sidebar_scroll = (old + by).clamp(0, max);
+        if self.settings.sidebar_scroll != old { self.redraw_settings()?; }
+        Ok(())
+    }
+
     /// Pixels per scroll step where a finger at (x, y) can drag the current
     /// tab's content; `None` over controls and fixed areas.
     pub(crate) fn settings_pan_unit(&self, x: i32, y: i32) -> Option<i32> {
         let (_, _, w, _) = self.settings_geometry();
+        if x < SIDEBAR_WIDTH {
+            return (self.sidebar_scroll_max() > 0).then_some(1);
+        }
         if x < SIDEBAR_WIDTH + 24 || x >= i32::from(w) - 24 - 17 {
             return None;
         }
@@ -380,6 +393,7 @@ impl Aurora {
 
     /// Scrolls by whole steps (rows, or pixels on free-scrolling tabs).
     pub(crate) fn scroll_settings_steps(&mut self, steps: i32, x: i32, y: i32) -> AnyResult<()> {
+        if x < SIDEBAR_WIDTH { return self.scroll_sidebar(steps); }
         if self.browse_list() { return self.scroll_settings_list(steps); }
         if self.settings.tab == SettingsTab::Network && self.wifi_list_contains(x, y) {
             return self.scroll_wifi_list(steps);

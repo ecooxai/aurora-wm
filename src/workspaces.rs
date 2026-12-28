@@ -454,6 +454,7 @@ impl Aurora {
         self.settings_visible = true;
         self.settings_front = true;
         self.settings_hidden_at = None;
+        self.show_active_tab_icon();
         self.folder_front = false;
         self.media_front = false;
         self.conn.map_window(self.ui.settings)?;

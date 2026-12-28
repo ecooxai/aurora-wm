@@ -167,7 +167,19 @@ impl Aurora {
         let battery_left = battery_icon_x - TOPBAR_BATTERY_W / 2 - 4;
         // Icons run right to left from the battery. A hidden icon takes no
         // space, so the visible ones close up toward the battery.
-        let shown = self.settings.topbar_icons;
+        let mut shown = self.settings.topbar_icons;
+        if self.settings.dock_in_topbar {
+            // Running apps come first on a narrow screen: three of them and the
+            // button for the rest. These pages open from Settings as well.
+            let on = |i: TopbarIcons| [i.display, i.wifi, i.audio, i.recording || self.recording.is_some(), i.screenshot, i.clipboard, i.keyboard]
+                .into_iter().filter(|&v| v).count() as i32;
+            let fits = |i: TopbarIcons| {
+                self.topbar_tasks_fitting(battery_left - 20 - (on(i) - 1).max(0) * TOPBAR_ICON_SPACING) >= 4
+            };
+            if !fits(shown) { shown.display = false; }
+            if !fits(shown) { shown.audio = false; }
+            if !fits(shown) { shown.wifi = false; }
+        }
         let mut next = battery_left - 20;
         let mut place = |visible: bool| -> i32 {
             if !visible {
@@ -263,7 +275,7 @@ impl Aurora {
             .topbar_notice
             .as_ref()
             .map(|(message, _)| message.clone())
-            .unwrap_or_else(|| format_clock(self.clock_show_date));
+            .unwrap_or_else(|| format_clock());
         let controls = self.topbar_controls();
         if self.dock_is_merged() {
             let task_right = self.topbar_tasks_x() + self.dock_button_count() as i32 * TOPBAR_TASK_STRIDE;
