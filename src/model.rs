@@ -392,7 +392,7 @@ impl Default for SettingsState {
                 audio: read_bool_setting("topbar_audio", true),
                 wifi: read_bool_setting("topbar_wifi", true),
             },
-            power_mode: read_current_power_mode().unwrap_or(PowerMode::Balanced),
+            power_mode: read_cached_power_mode().unwrap_or(PowerMode::Balanced),
             auto_power_saver_enabled,
             auto_power_saver_minutes,
             auto_power_saver_input: auto_power_saver_minutes.to_string(),
@@ -1240,6 +1240,7 @@ pub(crate) enum SettingsData {
     Bluetooth(Vec<String>),
     Startup(crate::startup_inventory::Inventory),
     GpuUsage(Vec<GpuUsage>),
+    PowerMode { version: u64, mode: Option<PowerMode> },
 }
 
 pub(crate) mod settings_pending {
@@ -1250,6 +1251,7 @@ pub(crate) mod settings_pending {
     pub(crate) const GPU: u8 = 16;
     pub(crate) const DISPLAYS: u8 = 32;
     pub(crate) const ABOUT: u8 = 64;
+    pub(crate) const POWER_MODE: u8 = 128;
 }
 
 pub(crate) struct Aurora {
@@ -1422,6 +1424,9 @@ pub(crate) struct Aurora {
     pub(crate) settings_data_tx: mpsc::Sender<SettingsData>,
     pub(crate) settings_data_rx: Receiver<SettingsData>,
     pub(crate) settings_data_pending: u8,
+    /// Counts mode changes made here, so an older reading cannot undo one.
+    pub(crate) power_mode_version: u64,
+    pub(crate) power_mode_checked_at: Option<Instant>,
     /// When the settings panel was hidden; after 10 s its caches are dropped
     /// so a hidden panel costs no CPU or memory.
     pub(crate) settings_hidden_at: Option<Instant>,

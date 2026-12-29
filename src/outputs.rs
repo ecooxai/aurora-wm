@@ -228,7 +228,18 @@ fn xrandr(display: &str, args: &[String]) -> Result<String, String> {
     Ok(stdout.into_owned())
 }
 
+fn has_usable_output(state: &Snapshot) -> bool {
+    state.outputs.iter().any(|o| o.connected && !o.modes.is_empty())
+}
+
 fn snapshot(display: &str) -> Result<Snapshot, String> {
+    // A plain query makes the server probe every connector over DDC, which can
+    // freeze the whole screen for seconds on real monitors. The server already
+    // knows its outputs; probe only when it reports none that can be used.
+    let known = xrandr(display, &["--current".into(), "--verbose".into()]).and_then(|text| parse(&text));
+    if known.as_ref().is_ok_and(has_usable_output) {
+        return known;
+    }
     parse(&xrandr(display, &["--query".into(), "--verbose".into()])?)
 }
 
@@ -552,6 +563,14 @@ eDP-1 connected primary 1536x2048+0+0 (0x41) normal (normal left inverted right 
         h: width  1536 start 1536 end 1536 total 1536 skew    0 clock 122.88KHz
         v: height 2048 start 2048 end 2048 total 2048           clock  60.00Hz
 ";
+    #[test]
+    fn probes_connectors_only_without_a_usable_output() {
+        assert!(has_usable_output(&parse(IPAD).unwrap()));
+        let unplugged = "Screen 0: minimum 320 x 200, current 320 x 200, maximum 4096 x 4096\n\
+HDMI-1 disconnected (normal left inverted right x axis y axis)\n";
+        assert!(!parse(unplugged).is_ok_and(|state| has_usable_output(&state)));
+    }
+
     // A disabled external monitor with custom names and distinct rates.
     const EXTERNAL: &str = "\
 HDMI-1 connected (normal left inverted right x axis y axis)

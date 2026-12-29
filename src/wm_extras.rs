@@ -983,6 +983,7 @@ impl Aurora {
         self.folder_front = true;
         self.settings_front = false;
         self.media_front = false;
+        self.refresh_folder_entries();
         self.conn.map_window(self.ui.folder)?;
         self.conn.configure_window(
             self.ui.folder,

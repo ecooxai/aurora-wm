@@ -398,6 +398,8 @@ impl Aurora {
     }
 
     pub(crate) fn set_power_mode(&mut self, mode: PowerMode) -> AnyResult<()> {
+        self.power_mode_version += 1;
+        self.power_mode_checked_at = Some(Instant::now());
         if read_cached_power_mode() == Some(mode) {
             self.settings.power_mode = mode;
             return Ok(());

@@ -148,6 +148,7 @@ impl Aurora {
         let mut gpu_updated = false;
         let mut about_updated = false;
         let mut display_updated = false;
+        let mut power_updated = false;
         loop {
             match self.settings_data_rx.try_recv() {
                 Ok(SettingsData::Brightness { version, result }) => {
@@ -206,6 +207,9 @@ impl Aurora {
                     self.settings_cache.about = Some(session);
                     about_updated = true;
                 }
+                Ok(SettingsData::PowerMode { version, mode }) => {
+                    power_updated |= self.accept_power_mode(version, mode);
+                }
                 Ok(SettingsData::GpuUsage(usage)) => {
                     self.settings_data_pending &= !settings_pending::GPU;
                     self.metrics.gpu_usage = usage.clone();
@@ -224,7 +228,7 @@ impl Aurora {
             SettingsTab::Network => redraw_tabs[1],
             SettingsTab::Bluetooth => redraw_tabs[2],
             SettingsTab::Startup => redraw_tabs[3],
-            SettingsTab::Power => gpu_updated,
+            SettingsTab::Power => gpu_updated || power_updated,
             SettingsTab::About => about_updated || gpu_updated,
             SettingsTab::Display => display_updated,
             _ => false,

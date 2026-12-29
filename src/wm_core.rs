@@ -318,6 +318,8 @@ impl Aurora {
             settings_data_tx,
             settings_data_rx,
             settings_data_pending: 0,
+            power_mode_version: 0,
+            power_mode_checked_at: None,
             settings_hidden_at: None,
             focus_history: Vec::new(),
             alt_tab_index: 0,
@@ -693,7 +695,8 @@ impl Aurora {
                 if self.poll_clipboard_image_previews()? {
                     idle_changed = true;
                 }
-                if self.refresh_folder_entries() {
+                // Reading a sleeping disk or a stalled mount blocks: only for a shown folder.
+                if self.folder_is_mapped() && self.refresh_folder_entries() {
                     self.redraw_folder()?;
                     idle_changed = true;
                 }
@@ -1014,15 +1017,42 @@ impl Aurora {
         Ok(changed)
     }
 
+    /// Follows power profile changes made elsewhere. The daemon is asked on a
+    /// worker thread: its reply may take seconds and must not stop the UI.
     pub(crate) fn sync_current_power_mode(&mut self) -> AnyResult<bool> {
-        let Some(mode) = current_power_mode_cached_or_refresh() else {
-            return Ok(false);
+        let interval = if self.settings_visible && self.settings.tab == SettingsTab::Power {
+            IDLE_CHECK_INTERVAL
+        } else {
+            POWER_MODE_BACKGROUND_INTERVAL
         };
-        if mode == self.settings.power_mode {
-            return Ok(false);
+        if let Some(mode) = fresh_power_mode(interval) {
+            let changed = mode != self.settings.power_mode;
+            self.settings.power_mode = mode;
+            return Ok(changed);
         }
+        if self.settings_data_pending & settings_pending::POWER_MODE == 0
+            && self.power_mode_checked_at.is_none_or(|at| at.elapsed() >= interval)
+        {
+            self.settings_data_pending |= settings_pending::POWER_MODE;
+            self.power_mode_checked_at = Some(Instant::now());
+            let version = self.power_mode_version;
+            let tx = self.settings_data_tx.clone();
+            thread::spawn(move || {
+                let _ = tx.send(SettingsData::PowerMode { version, mode: read_current_power_mode() });
+            });
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn accept_power_mode(&mut self, version: u64, mode: Option<PowerMode>) -> bool {
+        self.settings_data_pending &= !settings_pending::POWER_MODE;
+        let Some(mode) = mode.filter(|_| version == self.power_mode_version) else {
+            return false;
+        };
+        let _ = write_power_mode_cache(mode);
+        let changed = mode != self.settings.power_mode;
         self.settings.power_mode = mode;
-        Ok(true)
+        changed
     }
 
     pub(crate) fn apply_auto_power_saver_setting(&mut self) -> AnyResult<bool> {

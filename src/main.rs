@@ -45,6 +45,7 @@ const DOCK_HEIGHT: u16 = DOCK_ICON_SIZE as u16;
 const DOCK_BOTTOM_MARGIN: u16 = 12;
 const TITLEBAR_HEIGHT: u16 = 34;
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const POWER_MODE_BACKGROUND_INTERVAL: Duration = Duration::from_secs(30);
 const COMPOSITED_MOVE_INTERVAL: Duration = Duration::from_millis(16);
 const NON_COMPOSITED_MOVE_INTERVAL: Duration = Duration::from_millis(8);
 const NOT_IDLE_MARKER_PATH: &str = "/tmp/notidle";
@@ -172,6 +173,7 @@ use procutil::*;
 use files::*;
 
 fn main() {
+    limit_retained_memory();
     if let Err(err) = run() {
         eprintln!("aurora-wm: {err}");
         std::process::exit(1);

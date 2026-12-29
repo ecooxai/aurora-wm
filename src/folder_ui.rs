@@ -107,6 +107,7 @@ impl Aurora {
                 .width(u32::from(terminal.2))
                 .height(u32::from(terminal.3)),
         )?;
+        self.refresh_folder_entries();
         self.conn.map_window(self.ui.folder)?;
         self.redraw_folder()?;
         if self.folder_terminal.visible {
@@ -431,6 +432,12 @@ impl Aurora {
             2 => Some(FolderSort::Size),
             _ => None,
         }
+    }
+
+    pub(crate) fn folder_is_mapped(&self) -> bool {
+        self.conn.get_window_attributes(self.ui.folder).ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.map_state != MapState::UNMAPPED)
     }
 
     pub(crate) fn refresh_folder_entries(&mut self) -> bool {

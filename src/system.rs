@@ -70,7 +70,9 @@ pub(crate) fn apply_xrandr_brightness(
     let brightness = f32::from(brightness_percent.clamp(10, 100)) / 100.0;
     if let Some(output) = output {
         let mut cmd = Command::new("xrandr");
+        // --current: a full query makes the server probe every connector.
         cmd.env("DISPLAY", display).args([
+            "--current",
             "--output",
             output,
             "--brightness",
@@ -1220,8 +1222,14 @@ pub(crate) fn save_app_commands(settings: &SettingsState) -> AnyResult<()> {
     Ok(())
 }
 
+/// Asks the power daemon over D-Bus, which can take seconds while the service
+/// starts or is busy. Call it from a worker thread, never from the event loop.
 pub(crate) fn read_current_power_mode() -> Option<PowerMode> {
-    let output = Command::new("powerprofilesctl").arg("get").output().ok()?;
+    let output = bounded_output(
+        Command::new("powerprofilesctl").arg("get"),
+        "powerprofilesctl",
+        Duration::from_secs(8),
+    ).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1229,29 +1237,12 @@ pub(crate) fn read_current_power_mode() -> Option<PowerMode> {
     PowerMode::from_command_value(value.trim())
 }
 
-pub(crate) fn current_power_mode_cached_or_refresh() -> Option<PowerMode> {
-    if power_mode_cache_fresh() {
-        return read_cached_power_mode();
+/// The shared cache's mode, when any Aurora process confirmed it recently.
+pub(crate) fn fresh_power_mode(max_age: Duration) -> Option<PowerMode> {
+    if file_age(POWER_PROFILE_CACHE_PATH).is_none_or(|age| age >= max_age) {
+        return None;
     }
-
-    if let Some(_lock) = try_tmp_file_lock(
-        POWER_PROFILE_LOCK_PATH,
-        IDLE_CHECK_INTERVAL + Duration::from_secs(5),
-    ) {
-        if power_mode_cache_fresh() {
-            return read_cached_power_mode();
-        }
-        if let Some(mode) = read_current_power_mode() {
-            let _ = write_power_mode_cache(mode);
-            return Some(mode);
-        }
-    }
-
     read_cached_power_mode()
-}
-
-pub(crate) fn power_mode_cache_fresh() -> bool {
-    file_age(POWER_PROFILE_CACHE_PATH).is_some_and(|age| age < IDLE_CHECK_INTERVAL)
 }
 
 pub(crate) fn read_cached_power_mode() -> Option<PowerMode> {

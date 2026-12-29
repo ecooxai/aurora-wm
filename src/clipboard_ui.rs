@@ -244,6 +244,9 @@ impl Aurora {
         if self.clipboard_history.len() > CLIPBOARD_HISTORY_LIMIT {
             self.clipboard_history.truncate(CLIPBOARD_HISTORY_LIMIT);
         }
+        let history = &self.clipboard_history;
+        self.clipboard_image_previews.retain(|path, _| history.iter()
+            .any(|entry| matches!(&entry.item, ClipboardItem::Image(kept) if kept == path)));
         self.clipboard_history_page = self.clamped_clipboard_page();
         true
     }

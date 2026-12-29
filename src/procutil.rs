@@ -94,6 +94,17 @@ pub(crate) fn shell_quote_text(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// Gives large buffers their own mapping, so freeing one returns it to the
+/// system. By default glibc raises this limit to the largest size freed, after
+/// which a thread that decoded an image keeps tens of megabytes in its heap.
+pub(crate) fn limit_retained_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 8 << 20);
+    }
+}
+
 /// Each helper owns a fresh Unix process group. Keep the leader unreaped while
 /// either pipe remains open, so timeout can safely signal this exact group even
 /// if the leader exited and a descendant inherited stdout or stderr.
