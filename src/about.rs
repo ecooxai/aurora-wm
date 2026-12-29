@@ -70,7 +70,7 @@ fn elapsed_label(elapsed: Duration) -> String {
 }
 
 pub(crate) fn uptime() -> String {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = unsafe { std::mem::zeroed::<libc::timespec>() };
     if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 && ts.tv_sec >= 0 {
         elapsed_label(Duration::from_secs(ts.tv_sec as u64))
     } else { "Unavailable".into() }
