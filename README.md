@@ -28,7 +28,7 @@ Aurora WM is an X11 window manager and desktop shell for Linux, written in Rust.
 
 Download the archive for your CPU from the [releases page](https://github.com/ecooxai/aurora-wm/releases).
 
-| Archive (v0.6.8) | Requires |
+| Archive (v0.6.9) | Requires |
 | --- | --- |
 | `linux-x86_64` | glibc 2.35 or newer |
 | `linux-aarch64` | glibc 2.30 or newer |
@@ -36,9 +36,9 @@ Download the archive for your CPU from the [releases page](https://github.com/ec
 With the archive and its `.sha256` file in the same directory:
 
 ```sh
-sha256sum -c aurora-wm-v0.6.8-linux-x86_64.tar.gz.sha256
-tar -xzf aurora-wm-v0.6.8-linux-x86_64.tar.gz
-cd v0.6.8-linux-x86_64
+sha256sum -c aurora-wm-v0.6.9-linux-x86_64.tar.gz.sha256
+tar -xzf aurora-wm-v0.6.9-linux-x86_64.tar.gz
+cd v0.6.9-linux-x86_64
 NO_RESTART=1 ./install.sh
 ```
 
@@ -125,7 +125,7 @@ DISPLAY=:5 ./target/release/aurora-wm
 | `scripts/` | Session launcher, packaging and guest build |
 | `dist/` | Release notes and older builds |
 
-More documentation: [file picker protocol](PICKER_PROTOCOL.md), [XLibre server](docs/xlibre.md), [v0.6.8 release notes](dist/RELEASE_NOTES_v0.6.8.md).
+More documentation: [file picker protocol](PICKER_PROTOCOL.md), [XLibre server](docs/xlibre.md), [v0.6.9 release notes](dist/RELEASE_NOTES_v0.6.9.md).
 
 ## Known limits
 

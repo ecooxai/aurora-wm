@@ -80,6 +80,12 @@ impl Color {
         Self::rgba(y, y, y, self.a)
     }
 
+    /// The grey of an icon whose window is not focused: much darker than its luminance.
+    pub(crate) fn unfocused(self) -> Self {
+        let y = (u16::from(self.luminance().r) * 55 / 100) as u8;
+        Self::rgba(y, y, y, self.a)
+    }
+
     pub(crate) const fn rgb(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b, a: 255 }
     }
@@ -141,7 +147,7 @@ pub(crate) struct Canvas {
     pub(crate) ph: u16,
     pub(crate) s: f32,
     pub(crate) data: Vec<u8>,
-    /// Draw every colour as its luminance (icons of unfocused windows).
+    /// Draw every colour as a dark grey (icons of unfocused windows).
     pub(crate) gray: bool,
     /// Text sizes are final: not enlarged for a large screen.
     pub(crate) exact_text: bool,
@@ -242,7 +248,7 @@ impl Canvas {
         let Some(i) = self.pidx(x, y) else {
             return;
         };
-        let color = if self.gray { color.luminance() } else { color };
+        let color = if self.gray { color.unfocused() } else { color };
         if color.a == 255 {
             self.data[i] = color.b;
             self.data[i + 1] = color.g;

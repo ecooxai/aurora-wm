@@ -1229,8 +1229,7 @@ impl Aurora {
                 );
                 c.draw_circle(34, row_y + 12, 8, Color::rgba(75, 142, 177, 55));
                 c.draw_circle(34, row_y + 12, 4, Color::rgba(75, 142, 177, 210));
-                c.draw_text(&self.bold, &compact(name, 38), 58, row_y + 1, 13.0, INK);
-                c.draw_text(&self.regular, "Fuzzy match", 58, row_y + 17, 10.0, MUTED);
+                c.draw_text(&self.bold, &compact(name, 38), 58, row_y + 4, 14.0, INK);
             }
         } else {
             let step = launcher_step(h);
@@ -1246,12 +1245,7 @@ impl Aurora {
                 } else {
                     draw_launcher_icon(&mut c, app.action, 34, cy);
                 }
-                if row_h >= 32 {
-                    c.draw_text(&self.bold, app.label, 58, y + 4, 13.0, INK);
-                    c.draw_text(&self.regular, app.hint, 58, y + 21, 10.0, MUTED);
-                } else {
-                    c.draw_text(&self.bold, app.label, 58, cy - 7, 13.0, INK);
-                }
+                c.draw_text(&self.bold, app.label, 58, cy - 8, 14.0, INK);
             }
         }
 

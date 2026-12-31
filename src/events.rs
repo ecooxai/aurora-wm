@@ -89,7 +89,7 @@ impl Aurora {
     /// took: the grab then stays for good, and no window gets a press or the
     /// focus anymore. Give the pointer back once nothing is held down.
     pub(crate) fn free_finished_root_press(&self) -> AnyResult<()> {
-        if self.root_press_at.get().is_none_or(|at| at.elapsed() < Duration::from_millis(150)) {
+        if self.root_press_at.get().is_none_or(|at| at.elapsed() < ROOT_PRESS_CHECK) {
             return Ok(());
         }
         self.root_press_at.set(Some(Instant::now()));
@@ -508,7 +508,7 @@ impl Aurora {
             let ry = i32::from(ev.root_y);
             if rx >= mx && rx < mx + mw && ry >= my && ry < my + mh {
                 if ev.event == self.root { self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?; }
-                if ev.detail == 1 { self.handle_hold_menu_click(ry - my)?; }
+                if ev.detail == 1 { self.handle_hold_menu_click(rx - mx, ry - my)?; }
                 self.conn.flush()?;
                 return Ok(());
             }
@@ -655,6 +655,9 @@ impl Aurora {
             if ev.detail == 1 {
                 self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
             }
+            if ev.detail == 3 {
+                self.dock_context(event_x, event_y)?;
+            }
             if ev.detail == 1 && !self.begin_dock_hold(event_x, event_y)? {
                 self.handle_dock_click(event_x, event_y)?;
             }
@@ -765,6 +768,8 @@ impl Aurora {
                 if !self.begin_topbar_hold(i32::from(ev.root_x))? {
                     let _ = self.handle_topbar_press_x(i32::from(ev.root_x))?;
                 }
+            } else if ev.detail == 3 {
+                self.topbar_context(i32::from(ev.root_x))?;
             }
         } else if ev.event == self.root {
             self.hide_aurora_menu()?;

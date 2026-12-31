@@ -1149,7 +1149,6 @@ pub(crate) enum AppAction {
 #[derive(Clone, Copy)]
 pub(crate) struct AppMenuItem {
     pub(crate) label: &'static str,
-    pub(crate) hint: &'static str,
     pub(crate) action: AppAction,
 }
 
@@ -1431,6 +1430,8 @@ pub(crate) struct Aurora {
     /// so a hidden panel costs no CPU or memory.
     pub(crate) settings_hidden_at: Option<Instant>,
     pub(crate) focus_history: Vec<Window>,
+    /// The window last asked to close from its icon's menu.
+    pub(crate) close_asked: Option<Window>,
     pub(crate) alt_tab_index: usize,
     pub(crate) alt_tab_windows: Vec<Window>,
     pub(crate) choose_file_mode: bool,

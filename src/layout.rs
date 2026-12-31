@@ -430,7 +430,7 @@ impl Aurora {
         Some(image::imageops::resize(&image, target, target, FilterType::Triangle).into_raw())
     }
 
-    /// Paints a client's icon in a `size` square; in grey when the window is
+    /// Paints a client's icon in a `size` square; in dark grey when the window is
     /// not focused.
     pub(crate) fn paint_task_icon(&self, c: &mut Canvas, window: Window, x: i32, y: i32, size: i32, focused: bool) {
         c.gray = !focused;

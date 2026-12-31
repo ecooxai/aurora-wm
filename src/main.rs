@@ -44,6 +44,8 @@ const DOCK_STRIDE: i32 = 50;
 const DOCK_HEIGHT: u16 = DOCK_ICON_SIZE as u16;
 const DOCK_BOTTOM_MARGIN: u16 = 12;
 const TITLEBAR_HEIGHT: u16 = 34;
+/// How soon after a press taken by the root grab to look whether it is over.
+const ROOT_PRESS_CHECK: Duration = Duration::from_millis(150);
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const POWER_MODE_BACKGROUND_INTERVAL: Duration = Duration::from_secs(30);
 const COMPOSITED_MOVE_INTERVAL: Duration = Duration::from_millis(16);

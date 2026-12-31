@@ -66,42 +66,34 @@ pub(crate) fn app_menu_items() -> [AppMenuItem; 8] {
     [
         AppMenuItem {
             label: "Terminal",
-            hint: "Open shell",
             action: AppAction::Terminal,
         },
         AppMenuItem {
             label: "File Manager",
-            hint: "Open Aurora Files",
             action: AppAction::Files,
         },
         AppMenuItem {
             label: "Browser",
-            hint: "Launch web browser",
             action: AppAction::Browser,
         },
         AppMenuItem {
             label: "Camera",
-            hint: "Take photos",
             action: AppAction::Camera,
         },
         AppMenuItem {
             label: "Recorder",
-            hint: "Record your screen",
             action: AppAction::Recorder,
         },
         AppMenuItem {
             label: "Settings",
-            hint: "Desktop settings",
             action: AppAction::Settings,
         },
         AppMenuItem {
             label: "More",
-            hint: "All desktop apps",
             action: AppAction::More,
         },
         AppMenuItem {
             label: "About Aurora",
-            hint: "Version and session details",
             action: AppAction::About,
         },
     ]

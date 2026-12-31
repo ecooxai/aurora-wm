@@ -1,24 +1,31 @@
-//! The Alt+Tab overlay: the chosen app large in the middle of the screen, the
-//! apps that follow it smaller on its right.
+//! The Alt+Tab overlay: every app of the topbar in the same order, the chosen
+//! one large and in colour, the others small and dark.
 
 use crate::*;
 
 const MAIN_W: i32 = 208;
-const NEXT_W: i32 = 92;
+const CELL_W: i32 = 92;
+const CELL_MIN: i32 = 44;
 const PANEL_H: i32 = 188;
 const MAIN_ICON: i32 = 96;
-const NEXT_ICON: i32 = 48;
-const MAX_NEXT: i32 = 5;
+const CELL_ICON: i32 = 48;
 const MIN_VISIBLE: Duration = Duration::from_millis(600);
 
-/// Left edge, width and number of following apps of the overlay. The chosen
-/// app's cell is centred on the screen.
-fn switcher_layout(screen: i32, windows: usize) -> (i32, i32, usize) {
-    let main = MAIN_W.min(screen);
-    let left = (screen - main) / 2;
-    let room = ((screen - 8 - left - main) / NEXT_W).clamp(0, MAX_NEXT);
-    let next = windows.saturating_sub(1).min(room as usize);
-    (left, main + next as i32 * NEXT_W, next)
+/// The overlay is centred: its width, the width of a small cell, and the first
+/// app and number of apps shown. The cells shrink until all apps fit; when even
+/// that is not enough, the ones around the chosen app are shown.
+#[derive(Debug, PartialEq)]
+struct Layout { width: i32, main: i32, cell: i32, first: usize, shown: usize }
+
+fn switcher_layout(screen: i32, windows: usize, chosen: usize) -> Layout {
+    let main = MAIN_W.min(screen - 8);
+    let others = windows.saturating_sub(1) as i32;
+    let room = (screen - 8 - main).max(0);
+    let cell = if others == 0 { CELL_W } else { (room / others).clamp(CELL_MIN, CELL_W) };
+    let beside = others.min(room / cell);
+    let shown = beside as usize + 1;
+    let first = chosen.saturating_sub(shown / 2).min(windows.saturating_sub(shown));
+    Layout { width: main + beside * cell, main, cell, first, shown }
 }
 
 fn app_name(class: &str, title: &str) -> String {
@@ -43,7 +50,8 @@ impl Aurora {
     }
 
     pub(crate) fn show_app_switcher(&mut self) -> AnyResult<()> {
-        let (x, w, _) = switcher_layout(i32::from(self.screen_width), self.alt_tab_windows.len());
+        let w = switcher_layout(i32::from(self.screen_width), self.alt_tab_windows.len(), self.alt_tab_index).width;
+        let x = (i32::from(self.screen_width) - w) / 2;
         let y = ((i32::from(self.screen_height) - PANEL_H) / 2).max(0);
         self.conn.configure_window(
             self.ui.app_switcher,
@@ -70,24 +78,32 @@ impl Aurora {
         if len == 0 {
             return Ok(());
         }
-        let (_, w, next) = switcher_layout(i32::from(self.screen_width), len);
-        let main_w = w - next as i32 * NEXT_W;
-        let mut c = Canvas::new(w as u16, PANEL_H as u16, Color::rgb(238, 246, 250));
+        let chosen = self.alt_tab_index % len;
+        let l = switcher_layout(i32::from(self.screen_width), len, chosen);
+        let mut c = Canvas::new(l.width as u16, PANEL_H as u16, Color::rgb(238, 246, 250));
         let label = |c: &mut Canvas, font: &Font<'static>, text: &str, cx: i32, y: i32, size: f32, width: i32, color| {
             c.draw_text_center(font, &crate::settings_list::fit(font, text, size, width), cx, y, size, color);
         };
-        let current = self.alt_tab_windows[self.alt_tab_index % len];
-        c.draw_round_rect(8, 8, main_w - 16, PANEL_H - 16, 14, Color::rgb(255, 255, 255));
-        self.paint_task_icon(&mut c, current, (main_w - MAIN_ICON) / 2, 20, MAIN_ICON, true);
-        label(&mut c, &self.bold, &self.switcher_name(current), main_w / 2, 124, 17.0, main_w - 32, INK);
-        let title = self.window_title(current);
-        let title = if title == self.switcher_name(current) { "" } else { &title };
-        label(&mut c, &self.regular, title, main_w / 2, 150, 12.0, main_w - 32, MUTED);
-        for i in 0..next {
-            let window = self.alt_tab_windows[(self.alt_tab_index + 1 + i) % len];
-            let x = main_w + i as i32 * NEXT_W;
-            self.paint_task_icon(&mut c, window, x + (NEXT_W - NEXT_ICON) / 2, 50, NEXT_ICON, true);
-            label(&mut c, &self.regular, &self.switcher_name(window), x + NEXT_W / 2, 106, 12.0, NEXT_W - 8, SOFT_INK);
+        let mut x = 0;
+        for i in l.first..l.first + l.shown {
+            let window = self.alt_tab_windows[i];
+            let name = self.switcher_name(window);
+            if i == chosen {
+                let cx = x + l.main / 2;
+                c.draw_round_rect(x + 8, 8, l.main - 16, PANEL_H - 16, 14, Color::rgb(255, 255, 255));
+                self.paint_task_icon(&mut c, window, cx - MAIN_ICON / 2, 20, MAIN_ICON, true);
+                label(&mut c, &self.bold, &name, cx, 124, 17.0, l.main - 32, INK);
+                let title = self.window_title(window);
+                label(&mut c, &self.regular, if title == name { "" } else { &title }, cx, 150, 12.0, l.main - 32, MUTED);
+                x += l.main;
+            } else {
+                let icon = CELL_ICON.min(l.cell - 10);
+                self.paint_task_icon(&mut c, window, x + (l.cell - icon) / 2, 74 - icon / 2, icon, false);
+                if l.cell >= 64 {
+                    label(&mut c, &self.regular, &name, x + l.cell / 2, 106, 12.0, l.cell - 8, SOFT_INK);
+                }
+                x += l.cell;
+            }
         }
         self.upload_canvas(self.ui.app_switcher, &c)
     }
@@ -119,16 +135,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chosen_app_is_centred_and_followers_stay_on_screen() {
-        for screen in [320, 540, 1000, 1920, 3840] {
-            for windows in 1..12 {
-                let (left, width, next) = switcher_layout(screen, windows);
-                assert_eq!(left + (width - next as i32 * NEXT_W) / 2, screen / 2);
-                assert!(left >= 0 && left + width <= screen);
-                assert!(next < windows);
+    fn all_apps_are_shown_and_the_chosen_one_always() {
+        for screen in [320, 480, 540, 1000, 1920, 3840] {
+            for windows in 1..40 {
+                for chosen in 0..windows {
+                    let l = switcher_layout(screen, windows, chosen);
+                    assert!(l.width <= screen && l.first + l.shown <= windows);
+                    assert!((l.first..l.first + l.shown).contains(&chosen));
+                    assert_eq!(l.width, l.main + (l.shown as i32 - 1) * l.cell);
+                }
             }
         }
-        assert_eq!(switcher_layout(1000, 9).2, 4);
+        assert_eq!(switcher_layout(1000, 9, 4).shown, 9);
+        assert_eq!(switcher_layout(480, 7, 6).shown, 7);
     }
 
     #[test]

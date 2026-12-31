@@ -322,6 +322,7 @@ impl Aurora {
             power_mode_checked_at: None,
             settings_hidden_at: None,
             focus_history: Vec::new(),
+            close_asked: None,
             alt_tab_index: 0,
             alt_tab_windows: Vec::new(),
             choose_file_mode: false,
@@ -452,6 +453,7 @@ impl Aurora {
                 || self.pending_ui_resize.is_some()
                 || self.pending_client_drag.is_some()
                 || self.pending_titlebar.is_some()
+                || self.pending_hold.is_some()
                 || self.settings.input.dragging.is_some()
                 || self.settings.auto_power_saver_slider_dragging
                 || self.settings.sleep_slider_dragging
@@ -483,6 +485,9 @@ impl Aurora {
                 None
             };
 
+            if let Some(pointer) = pointer.as_ref() {
+                handled_event |= self.finish_lost_hold(pointer)?;
+            }
             handled_event |= self.observe_fullscreen_pointer(pointer.as_ref().map(|p| p.root_y))?;
             if let (Some(pending), Some(pointer)) = (self.pending_resize, pointer.as_ref()) {
                 let button_down = u16::from(pointer.mask) & u16::from(KeyButMask::BUTTON1) != 0;
@@ -866,6 +871,10 @@ impl Aurora {
             timeout = timeout.min(
                 (pending.pressed_at + Duration::from_millis(500)).saturating_duration_since(now),
             );
+        }
+        // free_finished_root_press has to run soon after a press, not at the next idle check.
+        if let Some(at) = self.root_press_at.get() {
+            timeout = timeout.min((at + ROOT_PRESS_CHECK).saturating_duration_since(now));
         }
         if let Some(pending) = self.pending_hold.as_ref() {
             if !pending.done {

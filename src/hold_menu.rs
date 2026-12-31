@@ -3,7 +3,8 @@
 //! A tap on a workspace or running-app icon does what it always did (on
 //! release). Holding for HOLD_DELAY opens a menu while the finger is still
 //! down: a workspace menu (new workspace, close workspace with confirmation)
-//! or a running-app menu (force close, restart, CPU priority).
+//! or a running-app menu (close the window, close the app, restart, move to a
+//! workspace, CPU priority). A right click opens the same menu at once.
 
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -45,6 +46,8 @@ pub(crate) struct PendingHold {
     pub(crate) topbar: bool,
     /// The hold already opened a menu or was cancelled by moving away; the release does nothing.
     pub(crate) done: bool,
+    /// The last poll found the button up although no release has arrived.
+    pub(crate) seen_up: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -58,7 +61,10 @@ pub(crate) struct OpenHoldMenu {
 enum HoldAction {
     NewWorkspace,
     CloseWorkspace(usize),
+    CloseWindow(Window),
     ForceClose(Window),
+    /// The number equal to the count of workspaces makes a new one.
+    MoveTo(Window, usize),
     Restart(Window),
     SetPriority(Window, Priority),
 }
@@ -70,6 +76,8 @@ struct MenuRow {
     action: Option<HoldAction>,
     rule_above: bool,
     header: bool,
+    /// Buttons at the right: their text and what they do; None is where the window is now.
+    buttons: Vec<(String, Option<HoldAction>)>,
 }
 
 impl MenuRow {
@@ -81,11 +89,34 @@ impl MenuRow {
             action: Some(action),
             rule_above: false,
             header: false,
+            buttons: Vec::new(),
         }
     }
 }
 
 impl Aurora {
+    /// A right click on a workspace or running-app icon opens its menu at once.
+    pub(crate) fn topbar_context(&mut self, root_x: i32) -> AnyResult<()> {
+        match self.topbar_target(root_x) {
+            Some(target) => self.open_context(target, root_x, true),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn dock_context(&mut self, x: i32, y: i32) -> AnyResult<()> {
+        let Some(client) = self.dock_task_at(x, y) else {
+            return Ok(());
+        };
+        let (dock_x, _, _, _) = self.dock_geometry();
+        self.open_context(HoldTarget::Task(client), x + i32::from(dock_x), false)
+    }
+
+    fn open_context(&mut self, target: HoldTarget, anchor_x: i32, topbar: bool) -> AnyResult<()> {
+        self.hide_clipboard_menu()?;
+        self.hide_app_menu()?;
+        self.show_hold_menu(OpenHoldMenu { target, anchor_x, topbar })
+    }
+
     /// Topbar press: starts a hold if it lands on a workspace or running-app icon.
     pub(crate) fn begin_topbar_hold(&mut self, root_x: i32) -> AnyResult<bool> {
         let controls = self.topbar_controls();
@@ -95,21 +126,25 @@ impl Aurora {
             self.start_hold(HoldTarget::Clipboard, root_x, 20, true)?;
             return Ok(true);
         }
+        let Some(target) = self.topbar_target(root_x) else {
+            return Ok(false);
+        };
+        self.start_hold(target, root_x, 20, true)?;
+        Ok(true)
+    }
+
+    fn topbar_target(&self, root_x: i32) -> Option<HoldTarget> {
+        let controls = self.topbar_controls();
         let workspace = (0..self.workspace_count).find(|&index| {
             self.workspace_x(index) + WORKSPACE_SIZE < controls.tray_left - TOPBAR_ICON_HIT_RADIUS
                 && (self.workspace_x(index)..=self.workspace_x(index) + WORKSPACE_SIZE)
                     .contains(&root_x)
         });
-        let target = match workspace {
-            Some(index) => HoldTarget::Workspace(index),
-            None if self.dock_is_merged() => match self.topbar_task_at(root_x) {
-                Some(client) => HoldTarget::Task(client),
-                None => return Ok(false),
-            },
-            None => return Ok(false),
-        };
-        self.start_hold(target, root_x, 20, true)?;
-        Ok(true)
+        match workspace {
+            Some(index) => Some(HoldTarget::Workspace(index)),
+            None if self.dock_is_merged() => self.topbar_task_at(root_x).map(HoldTarget::Task),
+            None => None,
+        }
     }
 
     /// Dock press (dock-local coordinates): starts a hold on a running-app icon.
@@ -167,6 +202,7 @@ impl Aurora {
             root_y,
             topbar,
             done: false,
+            seen_up: false,
         });
         self.conn
             .grab_pointer(
@@ -193,6 +229,10 @@ impl Aurora {
         }
         let (root_x, root_y, target, topbar) = (pending.root_x, pending.root_y, pending.target, pending.topbar);
         let pointer = self.conn.query_pointer(self.root)?.reply()?;
+        // The finger is gone already: finish_lost_hold ends this as a tap.
+        if u16::from(pointer.mask) & u16::from(KeyButMask::BUTTON1) == 0 {
+            return Ok(false);
+        }
         let (px, py) = (i32::from(pointer.root_x), i32::from(pointer.root_y));
         if let Some(pending) = self.pending_hold.as_mut() {
             pending.done = true;
@@ -213,12 +253,33 @@ impl Aurora {
         if ev.detail != 1 {
             return Ok(());
         }
+        self.end_hold(ev.root_x, ev.root_y)
+    }
+
+    /// A touch can end before the grab of `start_hold` exists; its release then never
+    /// arrives and the grab would keep every press from every window. Two polls in a row
+    /// that find the button up end the hold as the release would have: the main loop
+    /// empties the event queue between them, so a release on its way still comes first.
+    pub(crate) fn finish_lost_hold(&mut self, pointer: &QueryPointerReply) -> AnyResult<bool> {
+        let Some(pending) = self.pending_hold.as_mut() else {
+            return Ok(false);
+        };
+        let up = u16::from(pointer.mask) & u16::from(KeyButMask::BUTTON1) == 0;
+        if !(up && std::mem::replace(&mut pending.seen_up, up)) {
+            pending.seen_up = up;
+            return Ok(false);
+        }
+        self.end_hold(pointer.root_x, pointer.root_y)?;
+        Ok(true)
+    }
+
+    fn end_hold(&mut self, root_x: i16, root_y: i16) -> AnyResult<()> {
         let Some(pending) = self.pending_hold.take() else {
             return Ok(());
         };
         self.conn.ungrab_pointer(CURRENT_TIME)?;
-        let moved = (i32::from(ev.root_x) - pending.root_x).abs() > HOLD_SLOP
-            || (i32::from(ev.root_y) - pending.root_y).abs() > HOLD_SLOP;
+        let moved = (i32::from(root_x) - pending.root_x).abs() > HOLD_SLOP
+            || (i32::from(root_y) - pending.root_y).abs() > HOLD_SLOP;
         if pending.done || moved {
             return Ok(());
         }
@@ -249,6 +310,7 @@ impl Aurora {
                         action: can_close.then_some(HoldAction::CloseWorkspace(index)),
                         rule_above: false,
                         header: false,
+                        buttons: Vec::new(),
                     },
                 ]
             }
@@ -266,9 +328,22 @@ impl Aurora {
                     action: None,
                     rule_above: false,
                     header: true,
+                    buttons: Vec::new(),
                 }];
-                rows.push(MenuRow::action("Force close", DANGER, HoldAction::ForceClose(client)));
+                rows.push(MenuRow::action("Close window", INK, HoldAction::CloseWindow(client)));
+                rows.push(MenuRow::action("Close app", DANGER, HoldAction::ForceClose(client)));
                 rows.push(MenuRow::action("Restart", INK, HoldAction::Restart(client)));
+                if let Some(here) = self.clients.get(&client).map(|info| info.workspace) {
+                    let mut row = MenuRow::action("Move to", INK, HoldAction::MoveTo(client, here));
+                    row.action = None;
+                    row.buttons = (0..self.workspace_count)
+                        .map(|n| ((n + 1).to_string(), (n != here).then_some(HoldAction::MoveTo(client, n))))
+                        .collect();
+                    if self.workspace_count < MAX_WORKSPACE_COUNT {
+                        row.buttons.push(("+".to_string(), Some(HoldAction::MoveTo(client, self.workspace_count))));
+                    }
+                    rows.push(row);
+                }
                 for (index, level) in Priority::ALL.into_iter().enumerate() {
                     rows.push(MenuRow {
                         label: format!("Priority: {}", level.label()),
@@ -277,6 +352,7 @@ impl Aurora {
                         action: (!class.is_empty()).then_some(HoldAction::SetPriority(client, level)),
                         rule_above: index == 0,
                         header: false,
+                        buttons: Vec::new(),
                     });
                 }
                 rows
@@ -338,6 +414,16 @@ impl Aurora {
             let font = if row.header { &self.bold } else { &self.regular };
             let text_x = if row.check.is_some() { 40 } else { 16 };
             c.draw_text(font, &row.label, text_x, y + 8, 13.0, row.color);
+            for (i, (text, action)) in row.buttons.iter().enumerate() {
+                let (x, bw) = menu_button(i, row.buttons.len());
+                let (fill, ink) = if action.is_some() {
+                    (Color::rgba(176, 198, 210, 110), INK)
+                } else {
+                    (Color::rgba(29, 145, 137, 210), Color::rgb(255, 255, 255))
+                };
+                c.draw_round_rect(x, y + 3, bw, ROW_H - 8, 8, fill);
+                c.draw_text_center(&self.bold, text, x + bw / 2, y + 9, 13.0, ink);
+            }
             match row.check {
                 Some(true) => {
                     c.draw_round_rect(12, y + 8, 16, 16, 5, Color::rgba(29, 145, 137, 210));
@@ -353,7 +439,7 @@ impl Aurora {
         self.upload_canvas(self.ui.hold_menu, &c)
     }
 
-    pub(crate) fn handle_hold_menu_click(&mut self, y: i32) -> AnyResult<()> {
+    pub(crate) fn handle_hold_menu_click(&mut self, x: i32, y: i32) -> AnyResult<()> {
         let Some(open) = self.hold_menu_open else {
             return Ok(());
         };
@@ -362,13 +448,21 @@ impl Aurora {
         }
         let row = ((y - PAD) / ROW_H) as usize;
         let rows = self.hold_menu_rows(open);
-        let Some(action) = rows.get(row).and_then(|item| item.action) else {
+        let Some(action) = rows.get(row).and_then(|item| {
+            let hit = (0..item.buttons.len()).find(|&i| {
+                let (left, width) = menu_button(i, item.buttons.len());
+                (left..left + width + 2).contains(&x)
+            });
+            hit.map_or(item.action, |i| item.buttons[i].1)
+        }) else {
             return Ok(());
         };
         self.hide_hold_menu()?;
         match action {
             HoldAction::NewWorkspace => self.add_workspace()?,
             HoldAction::CloseWorkspace(index) => self.show_workspace_close_confirm(index)?,
+            HoldAction::CloseWindow(client) => self.close_one_window(client)?,
+            HoldAction::MoveTo(client, workspace) => self.move_from_menu(client, workspace)?,
             HoldAction::ForceClose(client) => self.force_close_client(client)?,
             HoldAction::Restart(client) => self.restart_client(client)?,
             HoldAction::SetPriority(client, level) => self.set_client_priority(client, level)?,
@@ -456,6 +550,39 @@ impl Aurora {
             .to_string()
     }
 
+    /// Closes this window alone; its app and the app's other windows go on. A window
+    /// that is still there when it is closed again, or that cannot be asked, is destroyed.
+    fn close_one_window(&mut self, client: Window) -> AnyResult<()> {
+        let protocols = self.atom(b"WM_PROTOCOLS")?;
+        let delete = self.atom(b"WM_DELETE_WINDOW")?;
+        let asks = self
+            .conn
+            .get_property(false, client, protocols, AtomEnum::ATOM, 0, 32)?
+            .reply()
+            .ok()
+            .and_then(|reply| reply.value32().map(|mut atoms| atoms.any(|atom| atom == delete)))
+            .unwrap_or(false);
+        if asks && self.close_asked != Some(client) {
+            self.close_asked = Some(client);
+            return self.close_client(client);
+        }
+        self.close_asked = None;
+        self.conn.destroy_window(client)?;
+        self.flash_notice("Window closed by force")
+    }
+
+    /// Moves a window; the workspace in view stays.
+    fn move_from_menu(&mut self, client: Window, workspace: usize) -> AnyResult<()> {
+        if workspace >= self.workspace_count {
+            let here = self.active_workspace;
+            self.add_workspace()?;
+            self.switch_workspace(here)?;
+        }
+        self.move_client_to_workspace(client, workspace)?;
+        self.redraw_topbar()?;
+        self.flash_notice(format!("Moved to workspace {}", workspace + 1))
+    }
+
     fn force_close_client(&mut self, client: Window) -> AnyResult<()> {
         match self.client_pid(client) {
             Some(pid) => {
@@ -536,6 +663,12 @@ impl Aurora {
         self.topbar_notice = Some((message.into(), Instant::now() + Duration::from_secs(3)));
         self.redraw_topbar()
     }
+}
+
+/// Left edge and width of one of the buttons at the right of a menu row.
+fn menu_button(index: usize, count: usize) -> (i32, i32) {
+    let step = 30.min((MENU_W - 84) / count.max(1) as i32);
+    (MENU_W - 10 - (count - index) as i32 * step + 2, step - 2)
 }
 
 /// The workspace that receives the windows of a closed one (the next, or the previous for the last).

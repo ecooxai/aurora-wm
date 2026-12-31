@@ -537,20 +537,6 @@ impl Aurora {
             .or(Some(0))
     }
 
-    pub(crate) fn build_alt_tab_sequence(
-        &self,
-        windows: &[Window],
-        active: Option<Window>,
-        forward: bool,
-    ) -> Vec<Window> {
-        let Some(start) = self.alt_tab_start_window(windows, active, forward) else {
-            return Vec::new();
-        };
-        (0..windows.len())
-            .map(|offset| windows[(start + offset) % windows.len()])
-            .collect()
-    }
-
     pub(crate) fn switch_running_app(&mut self, forward: bool) -> AnyResult<()> {
         let windows = self.workspace_client_windows();
         if windows.is_empty() {
@@ -569,8 +555,9 @@ impl Aurora {
                 .iter()
                 .any(|window| !windows.contains(window));
         if needs_new_sequence {
-            self.alt_tab_windows = self.build_alt_tab_sequence(&windows, active, forward);
-            self.alt_tab_index = 0;
+            // The apps keep the order of the topbar; only the mark moves.
+            self.alt_tab_index = self.alt_tab_start_window(&windows, active, forward).unwrap_or(0);
+            self.alt_tab_windows = windows;
         } else {
             let len = self.alt_tab_windows.len();
             self.alt_tab_index = if forward {
