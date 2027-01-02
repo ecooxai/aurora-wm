@@ -1534,10 +1534,33 @@ pub(crate) fn draw_switch(c: &mut Canvas, x: i32, y: i32, on: bool) {
 
 /// Small dropdown chevron centred at (cx, cy); points up when open.
 pub(crate) fn draw_chevron(c: &mut Canvas, cx: i32, cy: i32, up: bool, color: Color) {
-    for i in 0..5 {
-        let half = 4 - i;
-        let y = if up { cy + 2 - i } else { cy - 2 + i };
-        c.draw_rect(cx - half, y, half * 2 + 1, 1, color);
+    // Keep the 9x5 footprint and blend across one physical pixel at each 45° edge.
+    let scale = c.s * std::f32::consts::FRAC_1_SQRT_2;
+    c.shade(cx - 4, cy - 2, cx + 5, cy + 3, color, |x, y| {
+        let dx = (x - cx as f32).abs();
+        let dy = if up { cy as f32 - y } else { y - cy as f32 };
+        0.5 + (2.5 - dy - dx) * scale
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn dropdown_chevrons_have_smooth_edges_and_mirror_when_open() {
+    for scale in [1u16, 2] {
+        let (pw, ph) = (11 * scale, 7 * scale);
+        let stride = usize::from(pw) * 4;
+        let render = |up| {
+            let mut c = Canvas {
+                width: 11, height: 7, pw, ph, s: f32::from(scale),
+                data: vec![255; stride * usize::from(ph)], gray: false,
+            };
+            draw_chevron(&mut c, 5, 3, up, Color::rgb(0, 0, 0));
+            c.data
+        };
+        let down = render(false);
+        let up = render(true);
+        assert!(down.chunks_exact(4).any(|p| p[0] > 0 && p[0] < 255));
+        assert!(down.chunks_exact(stride).eq(up.chunks_exact(stride).rev()));
     }
 }
 
