@@ -107,6 +107,14 @@ impl Aurora {
 
     fn handle_button_press_guarded(&mut self, ev: ButtonPressEvent) -> AnyResult<()> {
         let grabbed = ev.event == self.root;
+        // The touch that wakes the screen began on the sleep cover, and its release goes
+        // there too. The cover is gone by now: replayed, the press would reach the window
+        // below without a release, and Chrome then keeps the pointer for good. It only wakes.
+        if grabbed && self.sleep_cover == Some(ev.child) {
+            self.allow_pointer(Allow::ASYNC_POINTER, ev.time)?;
+            self.conn.flush()?;
+            return Ok(());
+        }
         self.pointer_allowed.set(false);
         let result = self.handle_button_press(ev);
         if grabbed && !self.pointer_allowed.get() {

@@ -483,7 +483,8 @@ impl Aurora {
         let is_ffplay = client_is_ffplay(&class, &title);
         let titlebar = !client_uses_own_chrome(&class, &title) && !self.window_wants_csd(window);
         let title_h = if titlebar { TITLEBAR_HEIGHT } else { 0 };
-        let max_w = self.screen_width.saturating_sub(80).max(300);
+        let narrow = self.screen_width < NARROW_SCREEN;
+        let max_w = if narrow { self.screen_width } else { self.screen_width.saturating_sub(80).max(300) };
         let max_h = self
             .screen_height
             .saturating_sub(TOPBAR_HEIGHT + DOCK_HEIGHT + title_h + 62)
@@ -497,9 +498,11 @@ impl Aurora {
             // Already open, as after a restart: keep its size and place.
             adopted_geometry((geom.x, geom.y, geom.width, geom.height), title_h, self.screen_width, self.screen_height)
         } else {
-            let width = geom.width.min(max_w);
+            let fills = narrow && (class.to_lowercase().contains("aurora-picker") || !self.keeps_its_width(window));
+            let width = if fills { max_w } else { geom.width.min(max_w) };
             let height = geom.height.min(max_h);
             let x = if geom.x <= 0 { 42 } else { geom.x.max(16) };
+            let x = if narrow { x.min((max_w - width) as i16) } else { x };
             let y = if geom.y <= 0 {
                 i16::try_from(TOPBAR_HEIGHT + 26).unwrap()
             } else {
@@ -694,6 +697,26 @@ impl Aurora {
         } else {
             (info.x, info.y, info.width, info.height) = (x, y, w, h);
         }
+    }
+
+    /// Dialogs and windows of a fixed size, which a narrow screen does not widen.
+    fn keeps_its_width(&self, window: Window) -> bool {
+        let read = |prop: Atom, kind: Atom| -> Vec<u32> {
+            self.conn.get_property(false, window, prop, kind, 0, 32).ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .and_then(|reply| reply.value32().map(|values| values.collect()))
+                .unwrap_or_default()
+        };
+        if read(AtomEnum::WM_TRANSIENT_FOR.into(), AtomEnum::WINDOW.into()).first().is_some_and(|&owner| owner != 0) {
+            return true;
+        }
+        if let (Ok(prop), Ok(normal)) = (self.atom(b"_NET_WM_WINDOW_TYPE"), self.atom(b"_NET_WM_WINDOW_TYPE_NORMAL")) {
+            let types = read(prop, AtomEnum::ATOM.into());
+            if !types.is_empty() && !types.contains(&normal) {
+                return true;
+            }
+        }
+        fixed_width(&read(AtomEnum::WM_NORMAL_HINTS.into(), AtomEnum::WM_SIZE_HINTS.into()))
     }
 
     fn initial_maximize_axes(&self, window: Window) -> AnyResult<(bool, bool)> {
@@ -1080,6 +1103,15 @@ impl Aurora {
 
 /// Frame position and client size for a window that was open before the WM
 /// started. `geom` is the client itself, so the frame begins a title bar higher.
+/// Screens narrower than this open each app as wide as the screen.
+const NARROW_SCREEN: u16 = 600;
+
+/// WM_NORMAL_HINTS with the same least and greatest width.
+fn fixed_width(hints: &[u32]) -> bool {
+    const MIN_AND_MAX: u32 = 16 | 32;
+    hints.len() >= 9 && hints[0] & MIN_AND_MAX == MIN_AND_MAX && hints[5] == hints[7]
+}
+
 fn adopted_geometry(
     geom: (i16, i16, u16, u16),
     title_h: u16,
@@ -1098,6 +1130,15 @@ fn adopted_geometry(
 #[cfg(test)]
 mod adopted_geometry_tests {
     use super::*;
+
+    #[test]
+    fn only_equal_limits_make_a_width_fixed() {
+        let hints = |flags, min, max| [flags, 0, 0, 0, 0, min, 100, max, 900];
+        assert!(fixed_width(&hints(48, 300, 300)));
+        assert!(!fixed_width(&hints(48, 300, 800)));
+        assert!(!fixed_width(&hints(16, 300, 300)));
+        assert!(!fixed_width(&[]));
+    }
 
     #[test]
     fn restart_keeps_open_windows_where_they_were() {

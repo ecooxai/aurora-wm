@@ -102,6 +102,10 @@ impl App {
         self.edit_prompt = None;
         self.show_hidden = false;
         self.navigate(&path);
+        // The service keeps its window: each time it opens at its first size, also after the screen turned.
+        let screen = self.conn.get_geometry(self.root)?.reply()?;
+        let (width, height) = start_size(screen.width, screen.height, true);
+        self.conn.configure_window(self.window, &ConfigureWindowAux::new().width(u32::from(width)).height(u32::from(height)))?;
         self.conn.map_window(self.window)?;
         self.conn.configure_window(self.window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
         self.conn.flush()?;

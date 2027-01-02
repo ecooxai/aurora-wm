@@ -44,15 +44,16 @@ const RADIUS: i32 = 14;
 const REPEAT_DELAY: Duration = Duration::from_millis(420);
 const REPEAT_RATE: Duration = Duration::from_millis(65);
 const DOUBLE_TAP: Duration = Duration::from_millis(350);
-/// How long a tapped key stays enlarged.
+/// How long a tapped key stays dark.
 const POP: Duration = Duration::from_millis(300);
+/// Size of the text in the strip.
+const TYPED_SIZE: f32 = 24.0;
 /// The finger id of the mouse.
 const MOUSE: u64 = 0;
 
 const PANEL: Color = Color::rgb(236, 241, 245);
 const KEY: Color = Color::rgb(255, 255, 255);
 const KEY_FN: Color = Color::rgb(214, 223, 230);
-const KEY_DOWN: Color = Color::rgb(160, 238, 220);
 const KEY_LATCHED: Color = Color::rgb(116, 213, 198);
 const KEY_SHADOW: Color = Color::rgba(32, 43, 54, 40);
 const KEY_TEXT: Color = Color::rgb(32, 43, 54);
@@ -220,7 +221,9 @@ pub(crate) struct TouchKeyboard {
     symbols: bool,
     /// Fingers (or the mouse) and the keys they hold.
     pressed: Vec<(u64, usize)>,
-    /// Enlarged keys and when they shrink again.
+    /// What was typed since the last space, shown at the left of the strip.
+    typed: String,
+    /// Dark keys and when they get their colour back.
     pops: Vec<(usize, Instant)>,
     /// Finger, its start and the window's position then.
     drag: Option<(u64, i32, i32, i32, i32)>,
@@ -240,7 +243,7 @@ impl TouchKeyboard {
         self.visible && self.window == Some(window)
     }
 
-    /// When the keyboard next has to repeat a key or shrink one.
+    /// When the keyboard next has to repeat a key or give one its colour back.
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.pops
             .iter()
@@ -310,16 +313,22 @@ fn key_at(keys: &[KeyRect], x: i32, y: i32) -> Option<usize> {
         .map(|(idx, _)| idx)
 }
 
-/// A tapped key, one and a half times as large and inside the keyboard. Wide
-/// keys such as Space grow less sideways, to leave their neighbours visible.
-fn grown(k: &KeyRect, w: i32, h: i32) -> KeyRect {
-    let (gw, gh) = (k.w + (k.w / 2).min(k.h), k.h * 3 / 2);
-    KeyRect {
-        act: k.act,
-        x: (k.x + k.w / 2 - gw / 2).clamp(1, (w - gw - 1).max(1)),
-        y: (k.y + k.h / 2 - gh / 2).clamp(1, (h - gh - 3).max(1)),
-        w: gw,
-        h: gh,
+/// The colour of a key while it is touched.
+fn darker(color: Color) -> Color {
+    let dim = |v: u8| (u16::from(v) * 18 / 25) as u8;
+    Color::rgb(dim(color.r), dim(color.g), dim(color.b))
+}
+
+/// What the strip shows after a key: a space or any key that is no character begins anew.
+fn note_typed(typed: &mut String, act: Act, shifted: bool, combined: bool) {
+    match act {
+        _ if combined => {}
+        Act::Char(' ', _) => typed.clear(),
+        Act::Char(a, b) => typed.push(if shifted { b } else { a }),
+        Act::Key(XK_BACKSPACE) => {
+            typed.pop();
+        }
+        _ => typed.clear(),
     }
 }
 
@@ -333,6 +342,11 @@ fn within_reach((x, y): (i32, i32), w: i32, (sw, sh): (i32, i32)) -> (i16, i16) 
         x.clamp(left.min(0), (sw - GRIP_KEPT).max(0)) as i16,
         y.clamp(top, (sh - PAD - GRIP_H).max(top)) as i16,
     )
+}
+
+/// Room for the typed text, left of the pill in the middle.
+fn typed_width(keyboard: i32) -> i32 {
+    (keyboard / 2 - 27 - PAD - 20).max(20)
 }
 
 fn repeats(act: Act) -> bool {
@@ -397,16 +411,29 @@ mod tests {
             for (idx, k) in keys.iter().enumerate() {
                 assert!(k.x >= 0 && k.x + k.w <= w && k.y >= 0 && k.y + k.h <= h);
                 assert_eq!(key_at(&keys, k.x + k.w / 2, k.y + k.h / 2), Some(idx));
-                let g = grown(k, w, h);
-                assert!(g.x >= 0 && g.x + g.w <= w && g.y >= 0 && g.y + g.h <= h);
-                assert_eq!(g.h, k.h * 3 / 2);
             }
             assert_eq!(key_at(&keys, 20, 15), None);
         }
     }
 
     #[test]
-    fn a_key_shrinks_only_after_the_finger_left_it() {
+    fn the_strip_shows_what_was_typed_since_the_last_space() {
+        let mut typed = String::new();
+        let mut key = |act, shifted, combined| {
+            note_typed(&mut typed, act, shifted, combined);
+            typed.clone()
+        };
+        assert_eq!(key(Act::Char('h', 'H'), true, false), "H");
+        assert_eq!(key(Act::Char('i', 'I'), false, false), "Hi");
+        assert_eq!(key(Act::Char('c', 'C'), false, true), "Hi"); // Ctrl+C types nothing
+        assert_eq!(key(Act::Key(XK_BACKSPACE), false, false), "H");
+        assert_eq!(key(Act::Char(' ', ' '), false, false), "");
+        key(Act::Char('a', 'A'), false, false);
+        assert_eq!(key(Act::Key(XK_RETURN), false, false), "");
+    }
+
+    #[test]
+    fn a_key_stays_dark_while_a_finger_holds_it() {
         let until = Instant::now();
         let mut osk = TouchKeyboard { pops: vec![(3, until)], pressed: vec![(9, 3)], ..Default::default() };
         assert_eq!(osk.deadline(), None);
@@ -561,6 +588,7 @@ impl Aurora {
         self.osk_release_modifiers()?;
         self.osk.visible = false;
         self.osk.symbols = false;
+        self.osk.typed.clear();
         self.osk.let_go();
         if let Some(window) = self.osk.window {
             self.conn.unmap_window(window)?;
@@ -669,65 +697,67 @@ impl Aurora {
     }
 
     fn osk_key_color(&self, act: Act, pressed: bool) -> Color {
-        if pressed {
-            return KEY_DOWN;
-        }
         let latched = match act {
             Act::Shift => self.osk.shift != Latch::Off,
             Act::Ctrl => self.osk.ctrl,
             Act::Alt => self.osk.alt,
             Act::Super => self.osk.sup,
-            Act::Layout(compact) => compact == (self.osk_kind() != Kind::Full),
             _ => false,
         };
-        if latched {
+        let color = if latched {
             KEY_LATCHED
         } else if matches!(act, Act::Char(..)) {
             KEY
+        } else if matches!(act, Act::Hide | Act::Layout(_)) {
+            PANEL // only the icon shows
         } else {
             KEY_FN
-        }
+        };
+        if pressed { darker(color) } else { color }
     }
 
-    /// `big`: enlarged one and a half times, icon and text too.
-    fn osk_draw_key(&self, cv: &mut Canvas, k: &KeyRect, ox: i32, oy: i32, big: bool) {
+    fn osk_draw_key(&self, cv: &mut Canvas, k: &KeyRect, ox: i32, oy: i32, pressed: bool) {
         let (x, y, w, h) = (k.x - ox, k.y - oy, k.w, k.h);
-        let m = |v: i32| if big { v * 3 / 2 } else { v };
-        cv.draw_round_rect(x, y + if big { 2 } else { 1 }, w, h, 7, KEY_SHADOW);
-        cv.draw_round_rect(x, y, w, h, 7, self.osk_key_color(k.act, big));
+        let color = self.osk_key_color(k.act, pressed);
+        if color != PANEL {
+            if !matches!(k.act, Act::Hide | Act::Layout(_)) {
+                cv.draw_round_rect(x, y + 1, w, h, 7, KEY_SHADOW);
+            }
+            cv.draw_round_rect(x, y, w, h, 7, color);
+        }
         let cx = x + w / 2;
         let cy = y + h / 2;
         let ink = KEY_TEXT;
         match k.act {
             Act::Key(XK_BACKSPACE) => {
                 // An arrow-shaped tag with a cross.
-                let l = cx - m(13);
-                let r = cx + m(12);
-                cv.draw_line(l, cy, l + m(8), cy - m(8), 2, ink);
-                cv.draw_line(l, cy, l + m(8), cy + m(8), 2, ink);
-                cv.draw_line(l + m(8), cy - m(8), r, cy - m(8), 2, ink);
-                cv.draw_line(l + m(8), cy + m(8), r, cy + m(8), 2, ink);
-                cv.draw_line(r, cy - m(8), r, cy + m(8), 2, ink);
-                cv.draw_line(cx - m(2), cy - m(4), cx + m(6), cy + m(4), 2, ink);
-                cv.draw_line(cx - m(2), cy + m(4), cx + m(6), cy - m(4), 2, ink);
+                let l = cx - 13;
+                let r = cx + 12;
+                cv.draw_line(l, cy, l + 8, cy - 8, 2, ink);
+                cv.draw_line(l, cy, l + 8, cy + 8, 2, ink);
+                cv.draw_line(l + 8, cy - 8, r, cy - 8, 2, ink);
+                cv.draw_line(l + 8, cy + 8, r, cy + 8, 2, ink);
+                cv.draw_line(r, cy - 8, r, cy + 8, 2, ink);
+                cv.draw_line(cx - 2, cy - 4, cx + 6, cy + 4, 2, ink);
+                cv.draw_line(cx - 2, cy + 4, cx + 6, cy - 4, 2, ink);
             }
             Act::Key(XK_RETURN) => {
-                cv.draw_line(cx + m(10), cy - m(8), cx + m(10), cy + m(3), 2, ink);
-                cv.draw_line(cx + m(10), cy + m(3), cx - m(10), cy + m(3), 2, ink);
-                cv.draw_line(cx - m(10), cy + m(3), cx - m(4), cy - m(3), 2, ink);
-                cv.draw_line(cx - m(10), cy + m(3), cx - m(4), cy + m(9), 2, ink);
+                cv.draw_line(cx + 10, cy - 8, cx + 10, cy + 3, 2, ink);
+                cv.draw_line(cx + 10, cy + 3, cx - 10, cy + 3, 2, ink);
+                cv.draw_line(cx - 10, cy + 3, cx - 4, cy - 3, 2, ink);
+                cv.draw_line(cx - 10, cy + 3, cx - 4, cy + 9, 2, ink);
             }
             Act::Shift => {
                 let filled = self.osk.shift == Latch::Locked;
-                cv.draw_line(cx, cy - m(10), cx - m(9), cy, 2, ink);
-                cv.draw_line(cx, cy - m(10), cx + m(9), cy, 2, ink);
-                cv.draw_line(cx - m(9), cy, cx - m(4), cy, 2, ink);
-                cv.draw_line(cx + m(9), cy, cx + m(4), cy, 2, ink);
-                cv.draw_line(cx - m(4), cy, cx - m(4), cy + m(8), 2, ink);
-                cv.draw_line(cx + m(4), cy, cx + m(4), cy + m(8), 2, ink);
-                cv.draw_line(cx - m(4), cy + m(8), cx + m(4), cy + m(8), 2, ink);
+                cv.draw_line(cx, cy - 10, cx - 9, cy, 2, ink);
+                cv.draw_line(cx, cy - 10, cx + 9, cy, 2, ink);
+                cv.draw_line(cx - 9, cy, cx - 4, cy, 2, ink);
+                cv.draw_line(cx + 9, cy, cx + 4, cy, 2, ink);
+                cv.draw_line(cx - 4, cy, cx - 4, cy + 8, 2, ink);
+                cv.draw_line(cx + 4, cy, cx + 4, cy + 8, 2, ink);
+                cv.draw_line(cx - 4, cy + 8, cx + 4, cy + 8, 2, ink);
                 if filled {
-                    cv.draw_rect(cx - m(4), cy + m(11), m(9), 2, ink);
+                    cv.draw_rect(cx - 4, cy + 11, 9, 2, ink);
                 }
             }
             Act::Key(dir @ (XK_LEFT | XK_RIGHT | XK_UP | XK_DOWN)) => {
@@ -737,33 +767,27 @@ impl Aurora {
                     XK_UP => (0, -1),
                     _ => (0, 1),
                 };
-                let tip = (cx + m(dx * 7), cy + m(dy * 7));
-                let a = (cx - m(dx * 4) + m(dy * 7), cy - m(dy * 4) + m(dx * 7));
-                let b = (cx - m(dx * 4) - m(dy * 7), cy - m(dy * 4) - m(dx * 7));
+                let tip = (cx + dx * 7, cy + dy * 7);
+                let a = (cx - dx * 4 + dy * 7, cy - dy * 4 + dx * 7);
+                let b = (cx - dx * 4 - dy * 7, cy - dy * 4 - dx * 7);
                 cv.draw_line(tip.0, tip.1, a.0, a.1, 3, ink);
                 cv.draw_line(tip.0, tip.1, b.0, b.1, 3, ink);
             }
             Act::Hide => {
-                // A small keyboard over a down chevron.
-                cv.draw_round_rect(cx - m(13), cy - m(11), m(26), m(15), 3, ink);
-                for i in 0..4 {
-                    cv.draw_rect(cx - m(9) + m(i * 5), cy - m(8), m(3), m(3), KEY_FN);
-                }
-                cv.draw_rect(cx - m(7), cy - m(2), m(14), 2, KEY_FN);
-                cv.draw_line(cx - m(6), cy + m(7), cx, cy + m(12), 2, ink);
-                cv.draw_line(cx + m(6), cy + m(7), cx, cy + m(12), 2, ink);
+                cv.draw_line(cx - 9, cy - 4, cx, cy + 5, 3, ink);
+                cv.draw_line(cx + 9, cy - 4, cx, cy + 5, 3, ink);
             }
             Act::Layout(compact) => {
-                // A narrow keyboard with few keys, or a wide one with many.
-                let (half, dots) = if compact { (8, 2) } else { (14, 5) };
-                let paper = self.osk_key_color(k.act, big);
-                cv.draw_round_rect(cx - m(half), cy - m(9), m(half * 2), m(18), 3, ink);
+                // A square keyboard with few keys, or a wide one with many; the one in use is dark.
+                let (half, dots) = if compact { (10, 3) } else { (15, 5) };
+                let ink = if compact == (self.osk_kind() != Kind::Full) { KEY_TEXT } else { KEY_HINT };
+                cv.draw_round_rect(cx - half, cy - 10, half * 2, 20, 4, ink);
                 for row in 0..2 {
                     for i in 0..dots {
-                        cv.draw_rect(cx - m(dots * 5 / 2) + m(i * 5 + 1), cy - m(6) + m(row * 5), m(3), m(3), paper);
+                        cv.draw_rect(cx - dots * 5 / 2 + i * 5 + 1, cy - 6 + row * 5, 3, 3, color);
                     }
                 }
-                cv.draw_rect(cx - m(half - 4), cy + m(4), m(half * 2 - 8), 2, paper);
+                cv.draw_rect(cx - half + 5, cy + 4, half * 2 - 10, 2, color);
             }
             Act::Char(' ', _) => {
                 cv.draw_rect(cx - 30, cy + 6, 60, 2, KEY_HINT);
@@ -774,9 +798,6 @@ impl Aurora {
                 let word = label.chars().count() > 1;
                 let font: &Font<'static> = if word { &self.bold } else { &self.regular };
                 let mut size: f32 = if word { 22.5 } else if alpha { 33.0 } else { 30.0 };
-                if big {
-                    size *= 1.5;
-                }
                 size = size.min(h as f32 * 0.8);
                 // Long names in narrow keys shrink to fit.
                 let wide = measure_exact(font, &label, size);
@@ -789,17 +810,17 @@ impl Aurora {
                 let cx = if hint.is_some() { cx - w / 12 } else { cx };
                 cv.draw_text_center(font, &label, cx, ty, size, ink);
                 if let Some(hint) = hint {
-                    let size = (w as f32 * 0.38).min(if big { 27.0 } else { 18.0 });
+                    let size = (w as f32 * 0.38).min(18.0);
                     cv.draw_text_right(&self.regular, &hint, x + w - 4, y + 1, size, KEY_HINT);
                 }
             }
         }
     }
 
-    /// Paint one part of the keyboard: keys first, enlarged keys over them.
+    /// Paint one part of the keyboard: the strip with what was typed, and keys.
     fn osk_paint(&self, x: i32, y: i32, w: i32, h: i32) -> AnyResult<()> {
         let Some(window) = self.osk.window.filter(|_| self.osk.visible) else { return Ok(()) };
-        let (kw, kh) = (i32::from(self.osk.size.0), i32::from(self.osk.size.1));
+        let kw = i32::from(self.osk.size.0);
         let mut cv = Canvas::new(w as u16, h as u16, PANEL);
         // Letters are already sized to their keys.
         cv.exact_text = true;
@@ -807,13 +828,17 @@ impl Aurora {
         cv.draw_round_rect(kw / 2 - 27 - x, PAD + 9 - y, 54, 6, 3, Color::rgb(176, 189, 200));
         let touches = |k: &KeyRect| k.x < x + w && k.x + k.w > x && k.y < y + h && k.y + k.h + 2 > y;
         let keys = self.osk_keys();
-        for k in keys.iter().filter(|k| touches(k)) {
-            self.osk_draw_key(&mut cv, k, x, y, false);
+        for (idx, k) in keys.iter().enumerate().filter(|(_, k)| touches(k)) {
+            let pressed = self.osk.pops.iter().any(|&(dark, _)| dark == idx);
+            self.osk_draw_key(&mut cv, k, x, y, pressed);
         }
-        for big in self.osk.pops.iter().filter_map(|&(idx, _)| keys.get(idx)).map(|k| grown(k, kw, kh)) {
-            if touches(&big) {
-                self.osk_draw_key(&mut cv, &big, x, y, true);
+        if y < PAD + GRIP_H && !self.osk.typed.is_empty() {
+            // The end of a long word stays in sight.
+            let mut shown: &str = &self.osk.typed;
+            while measure_exact(&self.regular, shown, TYPED_SIZE) > typed_width(kw) {
+                shown = &shown[shown.chars().next().map_or(0, char::len_utf8)..];
             }
+            cv.draw_text(&self.regular, shown, PAD + 6 - x, 7 - y, TYPED_SIZE, KEY_TEXT);
         }
         self.upload_canvas_at(window, &cv, x, y)
     }
@@ -823,12 +848,13 @@ impl Aurora {
         self.osk_paint(0, 0, i32::from(w), i32::from(h))
     }
 
-    /// Repaint a key and what its enlarged form covers.
     fn osk_redraw_key(&self, idx: usize) -> AnyResult<()> {
-        let (w, h) = (i32::from(self.osk.size.0), i32::from(self.osk.size.1));
-        let Some(k) = self.osk_keys().get(idx).map(|k| grown(k, w, h)) else { return Ok(()) };
-        let (x, y) = ((k.x - 1).max(0), (k.y - 1).max(0));
-        self.osk_paint(x, y, (k.w + 3).min(w - x), (k.h + 4).min(h - y))
+        let Some(k) = self.osk_keys().get(idx).copied() else { return Ok(()) };
+        self.osk_paint(k.x, k.y, k.w, k.h + 1)
+    }
+
+    fn osk_redraw_typed(&self) -> AnyResult<()> {
+        self.osk_paint(PAD, 4, typed_width(i32::from(self.osk.size.0)) + 10, GRIP_H)
     }
 
     // ------------------------------------------------------------- input
@@ -935,7 +961,7 @@ impl Aurora {
         match self.osk_keys().get(idx).map(|k| k.act) {
             Some(Act::Hide) => self.hide_touch_keyboard(),
             Some(Act::Layout(compact)) => self.osk_pick_layout(compact),
-            _ => Ok(()), // the tick shrinks the key
+            _ => Ok(()), // the tick gives the key its colour back
         }
     }
 
@@ -955,7 +981,7 @@ impl Aurora {
         Ok(())
     }
 
-    /// Shrink enlarged keys and repeat a held Backspace, arrow or Space.
+    /// Give keys their colour back and repeat a held Backspace, arrow or Space.
     /// Returns true when it acted.
     pub(crate) fn touch_keyboard_tick(&mut self) -> AnyResult<bool> {
         let now = Instant::now();
@@ -1099,6 +1125,9 @@ impl Aurora {
         for &mc in mod_codes.iter().rev() {
             self.osk_fake(false, mc)?;
         }
+        let before = self.osk.typed.clone();
+        let combined = self.osk.ctrl || self.osk.alt || self.osk.sup;
+        note_typed(&mut self.osk.typed, act, shifted, combined);
         // One-shot latches end after a real key.
         let relatch = self.osk.ctrl || self.osk.alt || self.osk.sup || self.osk.shift == Latch::Once;
         self.osk.ctrl = false;
@@ -1109,6 +1138,8 @@ impl Aurora {
         }
         if relatch {
             self.redraw_touch_keyboard()?;
+        } else if self.osk.typed != before {
+            self.osk_redraw_typed()?;
         }
         self.conn.flush()?;
         Ok(())

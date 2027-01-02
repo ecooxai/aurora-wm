@@ -546,6 +546,18 @@ fn request_sticky(
     Ok(())
 }
 
+/// 400 x 500; wider when it picks a file for another app. Never larger than the screen.
+fn start_size(screen_w: u16, screen_h: u16, picker: bool) -> (u16, u16) {
+    let width = if !picker {
+        400.min(screen_w)
+    } else if screen_w < 600 {
+        screen_w
+    } else {
+        760.min(screen_w - 24)
+    };
+    (width, 500.min(screen_h.saturating_sub(40)).max(1))
+}
+
 fn run(args: &[String]) -> AnyResult<()> {
     let picker_options = Picker::from_args(args)?;
     let picker_service = args.iter().any(|a| a == "--picker-service");
@@ -569,12 +581,7 @@ fn run(args: &[String]) -> AnyResult<()> {
     screen.width_in_pixels = scale::lg_len(u32::from(screen.width_in_pixels)) as u16;
     screen.height_in_pixels = scale::lg_len(u32::from(screen.height_in_pixels)) as u16;
     let window = conn.generate_id()?;
-    let compact_size = (screen.width_in_pixels / 2)
-        .clamp(540, 750)
-        .min(screen.width_in_pixels.saturating_sub(24));
-    let width = if picker_mode { 760.min(screen.width_in_pixels.saturating_sub(24)) } else { compact_size };
-    let height = if picker_mode { (screen.height_in_pixels * 4 / 5).max(360) } else { 500 }
-        .min(screen.height_in_pixels.saturating_sub(40)).max(1);
+    let (width, height) = start_size(screen.width_in_pixels, screen.height_in_pixels, picker_mode);
     conn.create_window(
         screen.root_depth,
         window,
