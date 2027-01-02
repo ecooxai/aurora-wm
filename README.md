@@ -1,138 +1,150 @@
 # Aurora WM
 
-Aurora WM is an X11 window manager and desktop shell for Linux, written in Rust. It comes with its own top bar, dock, settings, touch keyboard and file manager, and talks to the X server directly instead of using GTK or Qt.
+Aurora WM is a lightweight X11 window manager and desktop shell for Linux, written in Rust. It talks directly to the X server via `x11rb` without GTK or Qt, and bundles its own top bar, dock, app launcher, Settings panel, touch keyboard, clipboard history, screenshot/screen-recording tools, and the **Aurora Files** file manager.
 
-![Aurora desktop with Aurora Files and the Display settings open](docs/screenshot.png)
+![Aurora WM desktop at 1200x900 with Aurora Files and Settings About open](docs/screenshot.png)
 
 ## Features
 
-**Desktop**
-- Workspaces, sticky windows and an Alt+Tab switcher
-- Dock in the top bar or along the bottom of the screen
-- App menu with typo-tolerant search and categories
-- Clipboard history, screenshots, and screen recording with system and microphone audio
-- 1×, 2× and 3× scaling, screen rotation, and settings kept separately for each X display
-- Touch support: on-screen keyboard, press-and-hold menus and touch scrolling
-- Reload in place after an update, with your windows left open
+- **Desktop & Window Manager**: Workspaces, sticky windows, Alt+Tab switcher, top-bar or bottom dock, typo-tolerant app launcher, clipboard history, screenshots, screen recording (system and microphone audio), `1×`/`2×`/`3×` HiDPI scaling, screen rotation, per-display settings, on-screen touch keyboard, press-and-hold menus, and same-PID reload in place after updates.
+- **Settings**: Display, Power, Wallpaper, Audio, Network, Bluetooth, Startup services, Default Apps, Keyboard & Pointer, Multitask, and About (with live software/process info and built-in GitHub updates), plus global Search across all tabs.
+- **Aurora Files**: Tabbed file manager with pinned places, recoverable Trash, XDND drag and drop, built-in PTY terminal, text editor, image viewer, video player, and file picker (with an optional `xdg-desktop-portal` backend).
 
-**Settings**
-- Display, power, wallpaper, audio, network, Bluetooth, default apps, keyboard and pointer, multitasking, startup services and system information
-- Search within each tab
+## Basic Usage
 
-**Aurora Files**
-- Folder tabs, pinned places, recoverable Trash, and drag and drop with other apps
-- Built-in terminal, text editor, image viewer and video player
-- File picker for other programs, with an optional xdg-desktop-portal backend
+### Top Bar, Launcher & Windows
 
-## Install
+- **App launcher & session menu**: Click the **Aurora** icon at the top-left of the top bar to open the launcher, type to search installed apps, or open the **Log out** menu at the top-right of the launcher for *Log out*, *Restart WM*, *Soft reboot*, *Reboot*, *Suspend*, and *Shut down*.
+- **Workspaces & running apps**: Workspace pills and running-app icons sit in the top bar (or in a separate bottom dock when *Merge dock into topbar* is off in **Settings → Multitask**). Click to switch focus; right-click or press-and-hold an icon to close one window, close the app, move a window to another workspace, or change app CPU priority.
+- **Moving & resizing windows**: Drag a window's titlebar to move it. Drag window edges or corners to resize (on touchscreens, hold either bottom corner for 2 seconds and then drag).
+- **Fullscreen top bar**: While an app is fullscreen, move or swipe down 100 px from the top edge to show the top bar for 10 seconds.
+- **Top-bar utilities**: Toggle the on-screen keyboard, clipboard history, screenshot capture, screen recording, audio, Wi-Fi, and Display/Settings from the right side of the top bar. Choose which icons appear in **Settings → Multitask**.
+- **Screenshots & recording**: Press `Ctrl+Alt+S` and drag to select an area, or hold the top-bar camera icon for 2 seconds (or press `Ctrl+Alt+S` again before dragging) to capture the whole screen. Tap the top-bar record button to start or stop recording.
 
-Download the archive for your CPU from the [releases page](https://github.com/ecooxai/aurora-wm/releases).
+### Keyboard Shortcuts
 
-| Archive (v0.6.9) | Requires |
+| Keys | Action |
 | --- | --- |
-| `linux-x86_64` | glibc 2.35 or newer |
-| `linux-aarch64` | glibc 2.30 or newer |
+| `Ctrl+Alt+O` | Open Aurora Files |
+| `Ctrl+Alt+T` | Open terminal |
+| `Ctrl+Alt+V` | Open clipboard history |
+| `Ctrl+Alt+S` | Take a screenshot |
+| `Alt+Tab`, `Alt+Shift+Tab` | Switch running apps |
+| `Super+Left`, `Super+Right` | Switch workspace |
+| `Super+V` | Paste clipboard into focused app (uses `Ctrl+Shift+V` in terminals) |
 
-With the archive and its `.sha256` file in the same directory:
+Customize the `Ctrl+Alt` shortcuts and pointer/scroll speed in **Settings → Keyboard**.
+
+### Updating in Place
+
+Open **Settings → About** and click **Update**. Aurora checks the latest GitHub release, shows the target release and path for confirmation, verifies the SHA-256 checksum and binary architecture, atomically replaces the installed binaries, and reloads Aurora WM in place with your open windows kept running.
+
+## Install Latest Build from GitHub
+
+Prebuilt Linux archives are published on the [GitHub Releases](https://github.com/ecooxai/aurora-wm/releases/latest) page.
+
+| Archive | Architecture | Runtime requirement |
+| --- | --- | --- |
+| `aurora-wm-<tag>-linux-x86_64.tar.gz` | x86-64 | glibc 2.35 or newer |
+| `aurora-wm-<tag>-linux-aarch64.tar.gz` | ARM64 (AArch64) | glibc 2.30 or newer |
+| `aurora-wm-<tag>-linuxonweb-wasm32.tar.gz` | linuxonweb guest | linuxonweb browser Linux guest |
+
+### Download, Verify & Install Latest Release
+
+Run the following in a shell to fetch the latest release for your CPU architecture (`x86_64` or `aarch64`), verify its SHA-256 checksum, and install it:
 
 ```sh
-sha256sum -c aurora-wm-v0.6.9-linux-x86_64.tar.gz.sha256
-tar -xzf aurora-wm-v0.6.9-linux-x86_64.tar.gz
-cd v0.6.9-linux-x86_64
+ARCH="$(uname -m)"
+TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/ecooxai/aurora-wm/releases/latest | sed 's#.*/tag/##')"
+ARCHIVE="aurora-wm-${TAG}-linux-${ARCH}.tar.gz"
+BASE="https://github.com/ecooxai/aurora-wm/releases/download/${TAG}"
+
+curl -fSLO "${BASE}/${ARCHIVE}"
+curl -fSLO "${BASE}/${ARCHIVE}.sha256"
+sha256sum -c "${ARCHIVE}.sha256"
+tar -xzf "${ARCHIVE}"
+cd "${TAG}-linux-${ARCH}"
 NO_RESTART=1 ./install.sh
 ```
 
-The installer uses `sudo` to install to `/usr/local`, adds an Aurora session for your display manager, and makes Aurora Files your default file manager.
+What `./install.sh` does:
+- Atomically installs `aurora-wm`, `aurora-files`, `aurora-renice`, `startxaurora`, bundled Noto Sans JP fonts, and desktop entries under `/usr/local` (using `sudo` when run as a non-root user).
+- Registers the **Aurora WM** display manager session (`/usr/share/xsessions/aurora-wm.desktop`) and sets Aurora Files as the default file manager.
+- Without `NO_RESTART=1`, it also reloads or starts Aurora on display `:11` (override with `RESTART_DISPLAY=:0 ./install.sh`).
 
-Without `NO_RESTART=1`, it also reloads or starts Aurora on display `:11`. Set `RESTART_DISPLAY=:0` to choose another display.
+### Starting or Reloading Aurora WM
 
-### Optional programs
-
-Aurora runs without these, but the matching feature needs them.
-
-| Feature | Programs |
-| --- | --- |
-| Screen recording | `ffmpeg`, `ffprobe`, `pactl` |
-| Video in Aurora Files | `ffmpeg`, `ffprobe` |
-| Wi-Fi | `nmcli` (NetworkManager) |
-| Bluetooth | `bluetoothctl` |
-| Power profiles | `powerprofilesctl` |
-
-## Start
-
-Choose **Aurora WM** on your login screen, or start it from a text console:
+Choose **Aurora WM** on your display manager login screen, or launch from a local text console:
 
 ```sh
 startxaurora --xorg
 ```
 
-Without `--xorg`, `startxaurora` uses the optional [XLibre server](docs/xlibre.md), which is installed separately.
+Without `--xorg`, `startxaurora` launches the optional [XLibre server](docs/xlibre.md) if installed.
 
-After installing an update, reload Aurora from a terminal inside its session:
+After installing an update from the command line, reload a running Aurora session in place without closing open applications:
 
 ```sh
 aurora-wm --restart-wm
 ```
 
-Reopen Aurora Files to use its new version.
+Reopen Aurora Files windows to pick up a newly installed `aurora-files` binary.
 
-## Keyboard shortcuts
+### Optional Runtime Programs
 
-| Keys | Action |
+Aurora WM runs without these, but the corresponding features use them when installed:
+
+| Feature | Programs |
 | --- | --- |
-| Ctrl+Alt+O | Open the file manager |
-| Ctrl+Alt+T | Open a terminal |
-| Ctrl+Alt+V | Clipboard history |
-| Ctrl+Alt+S | Take a screenshot |
-| Alt+Tab, Alt+Shift+Tab | Switch apps |
-| Super+Left, Super+Right | Switch workspace |
-| Super+V | Paste into the focused app |
-
-You can change the Ctrl+Alt shortcuts in Settings → Keyboard.
+| Screen recording | `ffmpeg`, `ffprobe`, `pactl` |
+| Embedded video in Aurora Files | `ffmpeg`, `ffprobe` |
+| Wi-Fi management | `nmcli` (NetworkManager) |
+| Bluetooth management | `bluetoothctl` |
+| Power profiles | `powerprofilesctl` |
 
 ## Configuration
 
-Use Settings for normal changes. They are saved in `~/.config/aurora-wm/`, with one file per display, such as `settings-display-0.conf` for `:0`.
+Settings are saved in `~/.config/aurora-wm/`, with per-display files such as `settings-display-0.conf` for `:0`.
 
-## Build from source
+## Build from Source
 
-You need a Rust toolchain that supports the 2024 edition (1.85 or newer).
+Requires a Rust toolchain supporting the 2024 edition (Rust 1.85 or newer):
 
 ```sh
 git clone https://github.com/ecooxai/aurora-wm.git
 cd aurora-wm
-cargo build --release --locked
 cargo test --locked --all-targets
+cargo build --release --locked
 ```
 
-Running `./install.sh` in the checkout builds and installs Aurora. To try it in a window first, use Xephyr:
+Run `NO_RESTART=1 ./install.sh` from the repository root to build and install from source. To try Aurora WM inside a nested window first, use `Xephyr`:
 
 ```sh
-Xephyr :5 -screen 1280x800 &
+Xephyr :5 -screen 1200x900 &
 DISPLAY=:5 ./target/release/aurora-wm
 ```
 
-`scripts/build-linuxonweb.sh` builds Aurora for linuxonweb, a Linux guest that runs in the browser. It needs that project's toolchain; see the notes in [AGENTS.md](AGENTS.md).
+`scripts/build-linuxonweb.sh` builds Aurora WM and Aurora Files for the `wasm32-unknown-linux-musl` linuxonweb guest (see [AGENTS.md](AGENTS.md) for toolchain notes).
 
-## Project layout
+## Project Layout
 
 | Path | Contents |
 | --- | --- |
-| `src/` | Window manager and desktop shell |
-| `src/bin/aurora-files/` | Aurora Files |
-| `src/bin/aurora-renice.rs` | Helper that sets app priority |
-| `portal/` | File-chooser portal backend, installed manually |
-| `scripts/` | Session launcher, packaging and guest build |
-| `dist/` | Release notes and older builds |
+| `src/` | Aurora WM window manager, shell, Settings, and self-updater |
+| `src/bin/aurora-files/` | Aurora Files standalone file manager, terminal, and media viewers |
+| `src/bin/aurora-renice.rs` | Priority helper for the app hold/right-click menu |
+| `portal/` | Optional `xdg-desktop-portal` file-chooser backend |
+| `scripts/` | `startxaurora`, release packaging, and linuxonweb guest build |
+| `dist/` | Release notes and archived packages |
 
-More documentation: [file picker protocol](PICKER_PROTOCOL.md), [XLibre server](docs/xlibre.md), [v0.6.9 release notes](dist/RELEASE_NOTES_v0.6.9.md).
+Additional documentation: [file picker protocol](PICKER_PROTOCOL.md), [XLibre server](docs/xlibre.md), [v0.6.9 release notes](dist/RELEASE_NOTES_v0.6.9.md).
 
-## Known limits
+## Known Limits
 
 - Aurora is an X11 window manager and does not run as a Wayland compositor.
-- The built-in terminal does not draw italic text.
-- Aurora Files cannot move items to Trash across filesystems. It shows an error and leaves the item in place.
+- The built-in terminal does not render italic text.
+- Aurora Files cannot move items to Trash across filesystems; it shows an error and leaves the item untouched.
 
 ## License
 
-This repository does not include a license file yet. The bundled Noto Sans JP font has its own [license](fonts/NotoSansJP-OFL.txt).
+This repository does not include a top-level license file yet. The bundled Noto Sans JP font is licensed under the SIL Open Font License ([fonts/NotoSansJP-OFL.txt](fonts/NotoSansJP-OFL.txt)).

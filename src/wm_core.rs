@@ -330,6 +330,9 @@ impl Aurora {
             title_menu_workspaces: false,
             confirm_close: None,
             confirm_command: None,
+            confirm_update: None,
+            update_state: crate::update::UpdateState::Idle,
+            update_rx: None,
             app_menu_power_open: false,
             net_restart_rx: None,
             tooltip_shown: None,
@@ -659,6 +662,9 @@ impl Aurora {
             if self.poll_settings_data()? {
                 handled_event = true;
             }
+            if self.poll_wm_update()? {
+                handled_event = true;
+            }
             self.reap_ffplay_process();
 
             if self
@@ -906,7 +912,12 @@ impl Aurora {
                 (self.last_media_tick + Duration::from_millis(250)).saturating_duration_since(now),
             );
         }
-        if self.wallpaper_previews_rx.is_some() || self.settings_data_pending != 0 || self.brightness_writes.busy() || self.audio_queue.busy() {
+        if self.wallpaper_previews_rx.is_some()
+            || self.settings_data_pending != 0
+            || self.brightness_writes.busy()
+            || self.audio_queue.busy()
+            || self.update_rx.is_some()
+        {
             // Background settings loaders are running; wake soon so their
             // results are applied as they arrive.
             timeout = timeout.min(Duration::from_millis(60));

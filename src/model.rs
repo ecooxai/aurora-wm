@@ -1443,6 +1443,12 @@ pub(crate) struct Aurora {
     pub(crate) confirm_close: Option<Window>,
     /// Session/network action awaiting confirmation (shares confirm_dialog).
     pub(crate) confirm_command: Option<crate::session_actions::SessionAction>,
+    /// GitHub release update awaiting confirmation (shares confirm_dialog).
+    pub(crate) confirm_update: Option<crate::update::ReleaseInfo>,
+    /// Self-update status displayed in Settings → About.
+    pub(crate) update_state: crate::update::UpdateState,
+    /// Active background check or install channel for Settings → About Update.
+    pub(crate) update_rx: Option<Receiver<crate::update::UpdateEvent>>,
     /// App menu: the Log out dropdown is open.
     pub(crate) app_menu_power_open: bool,
     /// Running network restart: its result message.

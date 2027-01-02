@@ -98,6 +98,7 @@ const FONT_TERMINAL_BOLD: &[u8] = include_bytes!("../fonts/NotoSansMono-Bold.ttf
 
 mod canvas;
 mod about;
+mod update;
 mod wm_extras;
 mod model;
 mod outputs;

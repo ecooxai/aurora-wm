@@ -16,6 +16,7 @@ pub(crate) struct Entry {
     id: String,
     pub(crate) title: String,
     pub(crate) subtitle: String,
+    pub(crate) extra: String,
     pub(crate) right: String,
     notes: Vec<String>,
     searchable: String,
@@ -36,7 +37,35 @@ impl Entry {
         let title = title.into();
         let subtitle = subtitle.into();
         let searchable = [section, &title, &subtitle, &right, &notes.join(" ")].join(" ").to_lowercase();
-        Arc::new(Self { tab: SettingsTab::Startup, section, id: id.into(), title, subtitle, right, notes, searchable, action })
+        Arc::new(Self { tab: SettingsTab::Startup, section, id: id.into(), title, subtitle, extra: String::new(), right, notes, searchable, action })
+    }
+
+    pub(crate) fn about_row(
+        section: &'static str,
+        id: impl Into<String>,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        extra: impl Into<String>,
+        right: impl Into<String>,
+        notes: Vec<String>,
+    ) -> Arc<Self> {
+        let title = title.into();
+        let subtitle = subtitle.into();
+        let extra = extra.into();
+        let right = right.into();
+        let searchable = [section, &title, &subtitle, &extra, &right, &notes.join(" ")].join(" ").to_lowercase();
+        Arc::new(Self {
+            tab: SettingsTab::About,
+            section,
+            id: id.into(),
+            title,
+            subtitle,
+            extra,
+            right,
+            notes,
+            searchable,
+            action: RowAction::Details,
+        })
     }
 
     fn same_item(&self, other: &Self) -> bool {
@@ -287,7 +316,15 @@ impl Aurora {
     pub(crate) fn list_view(&self) -> Viewport {
         let h = i32::from(self.settings_geometry().3);
         let detail = self.settings.list.detail.is_some();
-        let top = if detail { 96 } else if self.settings.tab == SettingsTab::Startup { 108 } else { 87 };
+        let top = if detail {
+            96
+        } else if self.settings.tab == SettingsTab::Startup
+            || (self.settings.tab == SettingsTab::About && !self.settings.list.searching())
+        {
+            108
+        } else {
+            87
+        };
         Viewport::new(top, h - 30, if detail { 24 } else { 39 })
     }
 
@@ -303,6 +340,7 @@ impl Aurora {
             c.draw_text(&self.bold, "‹  Back", sx, 59, 14.0, MINT_DARK);
             c.draw_text(&self.regular, item.section, sx + 71, 60, 12.0, MUTED);
             let mut parts = vec![item.title.as_str(), item.subtitle.as_str()];
+            if !item.extra.is_empty() && item.notes.is_empty() { parts.push(&item.extra); }
             if !item.right.is_empty() && item.notes.is_empty() { parts.push(&item.right); }
             parts.extend(item.notes.iter().map(String::as_str));
             let lines: Vec<_> = parts.into_iter().filter(|s| !s.is_empty())
@@ -319,6 +357,7 @@ impl Aurora {
         }
 
         let startup = self.settings.tab == SettingsTab::Startup;
+        let about_view = self.settings.tab == SettingsTab::About && !state.searching();
         let loading = startup && self.settings_cache.startup.is_none();
         let here = self.tab_entries(self.settings.tab);
         let mut lines = scoped_rows(&here, &state.query, startup.then_some(self.settings.startup_scope));
@@ -343,6 +382,19 @@ impl Aurora {
                 c.draw_text_center(&self.bold, label, x + (button_w - 4) / 2, y + 11, 13.0,
                     if selected { Color::rgb(255, 255, 255) } else { INK });
             }
+        } else if about_view {
+            let (bx, by, bw, bh) = self.about_update_button_rect();
+            let busy = matches!(
+                self.update_state,
+                crate::update::UpdateState::Checking | crate::update::UpdateState::Updating(_)
+            );
+            let fill = if busy { Color::rgb(168, 204, 202) } else { MINT_DARK };
+            c.draw_round_rect(bx, by, bw, bh, 9, fill);
+            c.draw_text_center(&self.bold, self.about_update_button_label(), bx + bw / 2, by + 9, 13.0, Color::rgb(255, 255, 255));
+            let (status, status_color) = self.about_update_status();
+            let status_x = bx + bw + 12;
+            let status_w = (right - status_x).max(20);
+            c.draw_text(&self.regular, &fit(&self.regular, &status, 12.0, status_w), status_x, by + 10, 12.0, status_color);
         }
         draw_card(c, sx, view.top - 6, width, (view.rows as i32 * view.step + 12).max(35));
         if lines.is_empty() {
@@ -363,14 +415,42 @@ impl Aurora {
                     if cursor == Some(offset + slot) {
                         c.draw_round_rect(sx + 6, y, width - 20, view.step - 1, 5, Color::rgb(200, 234, 225));
                     }
-                    let has_right = !item.right.is_empty();
-                    let left_w = if has_right { (width * 54 / 100 - 18).max(30) } else { width - 42 };
-                    let left = fit(&self.bold, &item.title, 13.0, left_w);
-                    c.draw_text(&self.bold, &left, sx + 14, y + 4, 13.0, INK);
-                    c.draw_text(&self.regular, &fit(&self.regular, &item.subtitle, 11.0, left_w), sx + 14, y + 22, 11.0, MUTED);
-                    if has_right {
-                        let shown = fit(&self.regular, &item.right, 11.5, width - left_w - 55);
-                        c.draw_text_right(&self.regular, &shown, right - 21, y + 11, 11.5, MINT_DARK);
+                    if about_view {
+                        let label_w = if width < 360 { 76 } else { 88 };
+                        let right_edge = right - 21;
+                        let mid_right = if !item.right.is_empty() {
+                            let max_right_w = (width * 36 / 100).max(54);
+                            let shown = fit(&self.bold, &item.right, 12.0, max_right_w);
+                            let right_w = measure_text(&self.bold, &shown, 12.0);
+                            c.draw_text_right(&self.bold, &shown, right_edge, y + 11, 12.0, MINT_DARK);
+                            right_edge - right_w - 12
+                        } else {
+                            right_edge
+                        };
+                        c.draw_text(&self.bold, &fit(&self.bold, &item.title, 12.5, label_w), sx + 14, y + 11, 12.5, INK);
+                        let mid_x = sx + 14 + label_w + 8;
+                        let mid_w = (mid_right - mid_x).max(20);
+                        if !item.extra.is_empty() {
+                            c.draw_text(&self.regular, &fit(&self.regular, &item.subtitle, 12.0, mid_w), mid_x, y + 4, 12.0, INK);
+                            c.draw_text(&self.regular, &fit(&self.regular, &item.extra, 11.0, mid_w), mid_x, y + 21, 11.0, MUTED);
+                        } else {
+                            c.draw_text(&self.regular, &fit(&self.regular, &item.subtitle, 12.0, mid_w), mid_x, y + 11, 12.0, SOFT_INK);
+                        }
+                    } else {
+                        let has_right = !item.right.is_empty();
+                        let left_w = if has_right { (width * 54 / 100 - 18).max(30) } else { width - 42 };
+                        let left = fit(&self.bold, &item.title, 13.0, left_w);
+                        c.draw_text(&self.bold, &left, sx + 14, y + 4, 13.0, INK);
+                        let sub = if item.extra.is_empty() {
+                            item.subtitle.clone()
+                        } else {
+                            format!("{} {}", item.subtitle, item.extra)
+                        };
+                        c.draw_text(&self.regular, &fit(&self.regular, &sub, 11.0, left_w), sx + 14, y + 22, 11.0, MUTED);
+                        if has_right {
+                            let shown = fit(&self.regular, &item.right, 11.5, width - left_w - 55);
+                            c.draw_text_right(&self.regular, &shown, right - 21, y + 11, 11.5, MINT_DARK);
+                        }
                     }
                 }
             }
@@ -548,6 +628,13 @@ impl Aurora {
                 self.redraw_settings()?;
             }
             return Ok(true);
+        }
+        if self.settings.tab == SettingsTab::About && !self.settings.list.searching() {
+            let (bx, by, bw, bh) = self.about_update_button_rect();
+            if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
+                self.trigger_about_update_button()?;
+                return Ok(true);
+            }
         }
         let n = self.settings.list.lines.len();
         if (right - 17..right).contains(&x) && (view.top..view.top + view.rows as i32 * view.step).contains(&y) {

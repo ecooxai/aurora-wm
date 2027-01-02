@@ -110,13 +110,34 @@ impl Aurora {
             }
             SettingsTab::About => {
                 let about = self.settings_cache.about.as_ref();
-                info(&mut rows, "Session", "Window manager version", concat!("Aurora WM ", env!("CARGO_PKG_VERSION")));
-                info(&mut rows, "Session", "Window manager executable", about.map_or("Reading…", |a| a.wm_path.as_str()));
-                info(&mut rows, "Session", "X server version", about.map_or("Reading…", |a| a.server_version.as_str()));
-                info(&mut rows, "Session", "X server executable", about.map_or("Reading…", |a| a.server_path.as_str()));
-                info(&mut rows, "Session", "Display", &self.display);
-                info(&mut rows, "Session", "System uptime", crate::about::uptime());
-                info(&mut rows, "Session", "Date", crate::about::date());
+                let wm_ver = concat!("v", env!("CARGO_PKG_VERSION"));
+                let wm_path = about.map_or("Reading…", |a| a.wm_path.as_str());
+                let wm_args = about.map_or("", |a| a.wm_args.as_str());
+                let mut wm_notes = vec![format!("Window manager · Aurora WM {wm_ver}")];
+                if !wm_args.is_empty() {
+                    wm_notes.push(format!("Parameters: {wm_args}"));
+                }
+                rows.push(Entry::about_row("Session", "aurora-wm", "Aurora WM", wm_path, wm_args, wm_ver, wm_notes));
+
+                let x_name = about.map_or("X11", |a| a.server_name.as_str());
+                let x_path = about.map_or("Reading…", |a| a.server_path.as_str());
+                let x_args = about.map_or("", |a| a.server_args.as_str());
+                let x_ver = about.map_or("", |a| a.server_version.as_str());
+                let mut x_notes = Vec::new();
+                if let Some(a) = about {
+                    x_notes.push(format!("X server · {}", a.server_version_full));
+                    if a.server_path_from_launch {
+                        x_notes.push("Executable path from launch command (procfs hid /exe)".into());
+                    }
+                    if !a.server_args.is_empty() {
+                        x_notes.push(format!("Parameters: {}", a.server_args));
+                    }
+                }
+                rows.push(Entry::about_row("Session", "x-server", x_name, x_path, x_args, x_ver, x_notes));
+
+                rows.push(Entry::about_row("Session", "Display", "Display", &self.display, "", "", vec![]));
+                rows.push(Entry::about_row("Session", "Uptime", "Uptime", crate::about::uptime(), "", "", vec![]));
+                rows.push(Entry::about_row("Session", "Date", "Date", crate::about::date(), "", "", vec![]));
                 self.add_hardware_entries(&mut rows, tab);
             }
             SettingsTab::Startup => rows.extend(cache.startup.iter().flatten().cloned()),
@@ -126,6 +147,39 @@ impl Aurora {
 
     fn add_hardware_entries(&self, rows: &mut Entries, tab: SettingsTab) {
         let m = &self.metrics;
+        if tab == SettingsTab::About {
+            rows.push(Entry::about_row(
+                "Computer",
+                "CPU",
+                "CPU",
+                &m.cpu_model,
+                "",
+                clock_and_load(m.cpu_mhz, m.cpu_status.clone()),
+                vec![],
+            ));
+            for gpu in &m.gpu_usage {
+                let source = match gpu.load {
+                    GpuLoad::Percent(_) => "Device utilization reported by the graphics driver.",
+                    GpuLoad::VisibleEngines(_) => GPU_ESTIMATE_HINT,
+                    GpuLoad::Sleeping => "The adapter is runtime-suspended.",
+                    GpuLoad::Unavailable => "The driver did not provide a usable activity reading.",
+                };
+                let kind = gpu.kind_label();
+                let extra = if kind == "GPU" { "" } else { kind };
+                rows.push(Entry::about_row(
+                    "Computer",
+                    &gpu.name,
+                    "GPU",
+                    &gpu.name,
+                    extra,
+                    gpu.status(),
+                    vec![format!("{kind} · {}", gpu.status()), source.to_owned()],
+                ));
+            }
+            let nics = if m.nics.is_empty() { "None".to_owned() } else { m.nics.join(", ") };
+            rows.push(Entry::about_row("Computer", "NIC", "NIC", nics, "", "", vec![]));
+            return;
+        }
         info(rows, "Computer", "CPU", format!("{} · {}", m.cpu_model, clock_and_load(m.cpu_mhz, m.cpu_status.clone())));
         if tab == SettingsTab::Power {
             info(rows, "Computer", "RAM", format!("{} / {}", format_kib(m.ram_used_kb), format_kib(m.ram_total_kb)));

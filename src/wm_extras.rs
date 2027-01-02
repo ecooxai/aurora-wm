@@ -659,12 +659,18 @@ impl Aurora {
     // -------------------------------------------------------------- confirm
 
     pub(crate) fn confirm_open(&self) -> bool {
-        self.confirm_close.is_some() || self.confirm_command.is_some() || self.confirm_workspace.is_some()
+        self.confirm_close.is_some()
+            || self.confirm_command.is_some()
+            || self.confirm_workspace.is_some()
+            || self.confirm_update.is_some()
     }
 
     pub(crate) fn confirm_geometry(&self) -> (i16, i16, u16, u16) {
         if let Some(action) = self.confirm_command {
             return self.command_confirm_geometry(action);
+        }
+        if let Some(info) = self.confirm_update.as_ref() {
+            return self.update_confirm_geometry(info);
         }
         let x = ((self.screen_width.saturating_sub(CONFIRM_W)) / 2) as i16;
         let y = ((self.screen_height.saturating_sub(CONFIRM_H)) / 3) as i16;
@@ -674,6 +680,7 @@ impl Aurora {
     pub(crate) fn show_close_confirm(&mut self, client: Window) -> AnyResult<()> {
         self.confirm_command = None;
         self.confirm_workspace = None;
+        self.confirm_update = None;
         self.confirm_close = Some(client);
         let (x, y, w, h) = self.confirm_geometry();
         self.conn.configure_window(
@@ -693,7 +700,8 @@ impl Aurora {
     pub(crate) fn hide_close_confirm(&mut self) -> AnyResult<()> {
         let command = self.confirm_command.take().is_some();
         let workspace = self.confirm_workspace.take().is_some();
-        if self.confirm_close.take().is_some() || command || workspace {
+        let update = self.confirm_update.take().is_some();
+        if self.confirm_close.take().is_some() || command || workspace || update {
             self.conn.unmap_window(self.ui.confirm_dialog)?;
         }
         Ok(())
@@ -702,6 +710,9 @@ impl Aurora {
     pub(crate) fn redraw_close_confirm(&self) -> AnyResult<()> {
         if self.confirm_command.is_some() {
             return self.redraw_command_confirm();
+        }
+        if self.confirm_update.is_some() {
+            return self.redraw_update_confirm();
         }
         if let Some(index) = self.confirm_workspace {
             return self.redraw_workspace_confirm(index);
@@ -746,6 +757,9 @@ impl Aurora {
     pub(crate) fn handle_confirm_click(&mut self, x: i32, y: i32) -> AnyResult<()> {
         if self.confirm_command.is_some() {
             return self.handle_command_confirm_click(x, y);
+        }
+        if self.confirm_update.is_some() {
+            return self.handle_update_confirm_click(x, y);
         }
         if let Some(index) = self.confirm_workspace {
             return self.handle_workspace_confirm_click(index, x, y);
